@@ -26,8 +26,9 @@ jobs:
 
       # With the web extra: the web back end's tests (most of the page's logic) run here too,
       # instead of skipping for lack of FastAPI.
+      # The libraries kite update and the bootstrap install (requirements.lock), not whatever is newest today.
       - name: Install package and test dependencies
-        run: python -m pip install -e ".[test,web]"
+        run: python -m pip install -e ".[test,web]" -c requirements.lock
 
       - name: Check bootstrap shell syntax
         run: bash -n poc/kaggle_worker/bootstrap.sh
@@ -145,7 +146,12 @@ jobs:
             "DOCKER_GID=$(getent group docker | cut -d: -f3)" > /tmp/kite-smoke/stack.env
       - name: Stack starts and is healthy
         run: |
-          docker compose run --rm --no-deps -T gateway kite stack init --public-url https://localhost:8443
+          # The tasks' network, made as kite-stack makes it before every start: the gateway also listens on
+          # the host's address there, and stops when it cannot.
+          read -r network subnet address < <(python3 -c 'import sys; sys.path.insert(0, "deploy/stack"); import kite_stack as k; print(k.SANDBOX_NETWORK, k.SANDBOX_SUBNET, k.SANDBOX_GATEWAY)')
+          docker network create --internal --subnet "$subnet" --gateway "$address" "$network"
+          docker compose run --rm --no-deps -T gateway kite stack init --public-url https://localhost:8443 \
+            --sandbox-gateway "$address"
           docker compose up -d --wait --wait-timeout 900
           curl -fsS http://127.0.0.1:8790/api/health
       - name: Logs of a failed start

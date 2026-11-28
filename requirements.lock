@@ -113,6 +113,7 @@ kagglesdk==0.1.38
     # via kaggle
 lxml==6.1.3
     # via
+    #   kite-coding-agent (pyproject.toml)
     #   markitdown
     #   python-pptx
 magika==1.0.3
