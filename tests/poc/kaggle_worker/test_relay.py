@@ -338,6 +338,76 @@ def test_a_claude_stream_closed_before_its_end_is_an_error_not_an_answer():
     assert asyncio.run(scenario()) is False              # the client already has part of it
 
 
+def test_thinking_memory_finds_a_turn_by_its_tool_calls_or_text_and_forgets_idle_ones():
+    from poc.kaggle_worker.relay import ThinkingMemory
+
+    now = [0.0]
+    memory = ThinkingMemory(ttl=60, size=2, clock=lambda: now[0])
+    thinking = {"type": "thinking", "thinking": "", "signature": "c2ln"}
+    tool_turn = [thinking, {"type": "text", "text": "Đọc"}, {"type": "tool_use", "id": "tu_1", "name": "read",
+                                                              "input": {}}]
+    memory.remember(tool_turn)
+    memory.remember([{"type": "text", "text": "không có thinking"}])            # nothing to keep
+    memory.remember([thinking, {"type": "text", "text": "Xong."}])
+    assert memory.recall({"role": "assistant", "content": "Đọc", "tool_calls": [{"id": "tu_1"}]}) == tool_turn
+    assert memory.recall({"role": "assistant", "content": [{"type": "text", "text": "Xong."}]})[1]["text"] == "Xong."
+    assert memory.recall({"role": "assistant", "content": "không có thinking"}) is None
+    assert memory.recall({"role": "assistant", "content": "", "tool_calls": [{"id": "tu_1"}, {"id": "tu_2"}]}) is None
+    now[0] = 50
+    assert memory.recall({"role": "assistant", "content": "Đọc", "tool_calls": [{"id": "tu_1"}]})   # its hour restarts
+    now[0] = 100                                     # 50 s after its last use: kept; "Xong." is 100 s old: gone
+    assert memory.recall({"role": "assistant", "content": "Đọc", "tool_calls": [{"id": "tu_1"}]})
+    assert memory.recall({"role": "assistant", "content": "Xong."}) is None
+    memory.remember([thinking, {"type": "tool_use", "id": "tu_2"}])
+    memory.remember([thinking, {"type": "tool_use", "id": "tu_3"}])             # size 2: the oldest goes
+    assert memory.recall({"role": "assistant", "tool_calls": [{"id": "tu_1"}]}) is None
+
+
+def test_claudes_thinking_goes_back_unchanged_in_the_tool_loop_and_never_into_the_journal():
+    async def scenario():
+        seen, records = [], []
+        first = {"id": "m1", "stop_reason": "tool_use", "usage": {"input_tokens": 10, "output_tokens": 5},
+                 "content": [{"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
+                             {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+                             {"type": "tool_use", "id": "toolu_9", "name": "read", "input": {"path": "a.py"}}]}
+        done = {"id": "m2", "stop_reason": "end_turn", "usage": {"input_tokens": 20, "output_tokens": 5},
+                "content": [{"type": "text", "text": "Xong"}]}
+        upstream = TestServer(fake_provider([(200, first), (200, done)], seen))
+        await upstream.start_server()
+        gateway = ModelGateway([WorkerAuth("claude-api", TOKEN, ("claude",))])
+        relay = RelayWorker(spec(str(upstream.make_url("")).rstrip("/"), worker_id="claude-api", kind="anthropic",
+                                 models=("claude",), upstream={}, keep_thinking=True), gateway, SpendLedger(),
+                            journal=lambda name, record: records.append((name, record)))
+        task = asyncio.create_task(relay.run(beat_every=0.05))
+        ask = [{"role": "user", "content": "đọc a.py"}]
+        job = await gateway.submit({"model": "claude", "messages": ask}, tag="t-1")
+        answer = (await asyncio.wait_for(job.future, 5))["choices"][0]["message"]
+        job = await gateway.submit({"model": "claude", "messages": ask + [
+            answer, {"role": "tool", "tool_call_id": "toolu_9", "content": "print(1)"}]}, tag="t-1")
+        await asyncio.wait_for(job.future, 5)
+        task.cancel()
+        await upstream.close()
+        return seen, records, answer
+
+    seen, records, answer = asyncio.run(scenario())
+    assert "c2lnbmF0dXJl" not in json.dumps(answer)                  # the client never sees the signature
+    for _path, headers, body in seen:
+        assert headers["anthropic-beta"] == "thinking-binding-controls-2026-08-01"
+        assert body["thinking"] == {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+    assistant = seen[1][2]["messages"][1]
+    assert assistant == {"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
+        {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+        {"type": "tool_use", "id": "toolu_9", "name": "read", "input": {"path": "a.py"}}]}
+    assert "c2lnbmF0dXJl" not in json.dumps(records)
+
+
+def test_without_keep_thinking_claude_turns_are_rebuilt_as_before():
+    plain = spec("https://api.anthropic.com", kind="anthropic", models=("claude",), upstream={})
+    body = anthropic_body(plain, {"model": "claude", "messages": [{"role": "user", "content": "hi"}]})
+    assert "thinking" not in body
+
+
 def test_a_worker_at_its_cap_stops_taking_jobs_another_takes_them_and_the_owner_is_told_once():
     async def scenario():
         told, records = [], []
@@ -519,7 +589,7 @@ def test_relay_providers_in_the_config(tmp_path):
     assert (relay.stream, relay.max_tokens) == (False, 8192)
     raw["providers"][-1] = relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={})
     [relay] = relay_specs(validate_config(raw))
-    assert (relay.stream, relay.max_tokens) == (True, 32768)       # Claude: thinking counts as output
+    assert (relay.stream, relay.max_tokens, relay.keep_thinking) == (True, 32768, True)   # Claude 5.5 defaults
     raw["providers"][-1] = relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={}, stream=False,
                                           cache_ttl="1h")
     [relay] = relay_specs(validate_config(raw))
@@ -527,6 +597,11 @@ def test_relay_providers_in_the_config(tmp_path):
     for bad in ({"kind": "anthropic", "base_url": None, "upstream": {}, "cache_ttl": "2h"}, {"cache_ttl": "1h"}):
         raw["providers"][-1] = relay_provider(tmp_path, **bad)
         with pytest.raises(ConfigError, match="cache_ttl is 5m or 1h"):
+            validate_config(raw)
+    for bad in ({"kind": "anthropic", "base_url": None, "upstream": {}, "keep_thinking": "no"},
+                {"keep_thinking": True}):
+        raw["providers"][-1] = relay_provider(tmp_path, **bad)
+        with pytest.raises(ConfigError, match="keep_thinking is true or false, for Anthropic"):
             validate_config(raw)
     for bad, message in (({"base_url": "http://openrouter.ai/v1"}, "must use https"),
                          ({"price": {"input": 1, "cached": -1}}, "non-negative"),

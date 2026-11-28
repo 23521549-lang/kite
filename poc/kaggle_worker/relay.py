@@ -25,7 +25,9 @@ Keys never reach a log, the journal or a prompt.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
 import json
 import secrets as token_secrets
 import time
@@ -34,6 +36,9 @@ from typing import Any, Callable
 KINDS = ("openai", "anthropic")
 # 2026-10-21 rejects temperature, top_p and top_k on every model (docs: API versions).
 ANTHROPIC_VERSION = "2026-10-21"
+# Thinking blocks sent back after the conversation's prefix changed (OpenCode compacts it) are dropped
+# instead of failing the request with a 400 (docs: preserved thinking, block_binding).
+THINKING_BETA = "thinking-binding-controls-2026-08-01"
 # reasoning_effort (OpenAI) -> output_config.effort (Anthropic); other values are dropped.
 EFFORTS = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
 # Parameters an OpenAI-style API accepts; llama-server extras (top_k, min_p, chat_template_kwargs,
@@ -101,6 +106,7 @@ class RelaySpec:
     price_cached: float | None = None   # per million prompt tokens read from the cache; None: price_in
     price_cache_write: float | None = None   # per million written to it (Anthropic); None: see below
     cache_ttl: str = "5m"               # Anthropic prompt cache lifetime: 5m or 1h (writes cost 1.25x or 2x)
+    keep_thinking: bool = False         # Anthropic: send Claude's thinking blocks back (ThinkingMemory)
     daily_cap: float | None = None      # USD
     monthly_cap: float | None = None    # USD
     timeout: float = 600.0
@@ -311,6 +317,56 @@ async def openai_call(spec: RelaySpec, body: dict[str, Any], session, sink: Chun
 
 
 # ---------------------------------------------------------------- Anthropic
+def _turn_key(tool_ids: list[str], text: str) -> str | None:
+    """One assistant turn: its tool calls' ids, or for a turn without tool calls a hash of its text."""
+    if tool_ids:
+        return "tools:" + ",".join(sorted(tool_ids))
+    return "text:" + hashlib.sha256(text.encode()).hexdigest() if text else None
+
+
+class ThinkingMemory:
+    """Claude's assistant turns as it sent them, thinking blocks and their signatures included.
+
+    In a tool loop the thinking blocks must go back unchanged with the tool calls they came with, and on
+    Claude 5.5 every earlier turn's thinking stays in context (docs: thinking); the OpenAI format the
+    client keeps the conversation in has no place for them. So each turn with thinking is kept here,
+    found again by its tool calls' ids (or its text), and sent as it was. In memory only: never in a
+    log, the journal or a prompt. A gateway restart empties it; turns are then rebuilt from the
+    client's copy as before, and the API drops the thinking it can no longer match (THINKING_BETA).
+    A turn found again stays (its hour starts again), so a long task keeps its whole history.
+    shortcut: an hour and 2000 turns per worker are Kite's guesses; measure before changing them.
+    """
+
+    def __init__(self, *, ttl: float = 3600.0, size: int = 2000, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ttl, self.size, self.clock = ttl, size, clock
+        self._turns: OrderedDict[str, tuple[list[dict], float]] = OrderedDict()
+
+    def remember(self, content: list[dict]) -> None:
+        if not any(block.get("type") in ("thinking", "redacted_thinking") for block in content):
+            return                                  # rebuilding it loses nothing
+        key = _turn_key([b.get("id", "") for b in content if b.get("type") == "tool_use"],
+                        "".join(b.get("text", "") for b in content if b.get("type") == "text"))
+        if key is None:
+            return
+        now = self.clock()
+        self._turns[key] = (content, now)
+        self._turns.move_to_end(key)
+        # Oldest use first: drop past the size, and the turns nobody used for an hour.
+        while len(self._turns) > self.size or now - next(iter(self._turns.values()))[1] > self.ttl:
+            self._turns.popitem(last=False)
+
+    def recall(self, message: dict) -> list[dict] | None:
+        """The turn Claude sent for this OpenAI assistant message, or None to rebuild it."""
+        key = _turn_key([str(call.get("id") or "") for call in message.get("tool_calls") or []],
+                        _text(message.get("content")))
+        found = self._turns.get(key) if key else None
+        if found is None or self.clock() - found[1] > self.ttl:
+            return None
+        self._turns[key] = (found[0], self.clock())
+        self._turns.move_to_end(key)
+        return list(found[0])
+
+
 def _text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -333,8 +389,9 @@ def _image_block(part: dict) -> dict | None:
     return None
 
 
-def anthropic_body(spec: RelaySpec, body: dict[str, Any]) -> dict[str, Any]:
-    """An OpenAI chat request as an Anthropic Messages request."""
+def anthropic_body(spec: RelaySpec, body: dict[str, Any], memory: ThinkingMemory | None = None) -> dict[str, Any]:
+    """An OpenAI chat request as an Anthropic Messages request; assistant turns ``memory`` still has are
+    sent as Claude sent them."""
     system: list[str] = []
     messages: list[dict] = []
 
@@ -361,6 +418,8 @@ def anthropic_body(spec: RelaySpec, body: dict[str, Any]) -> dict[str, Any]:
                 elif isinstance(part, dict):
                     blocks.append({"type": "text", "text": part.get("text", "")})
             add("user", blocks)
+        elif role == "assistant" and memory is not None and (kept := memory.recall(message)) is not None:
+            add("assistant", kept)
         elif role == "assistant":
             blocks = [{"type": "text", "text": _text(content)}]
             for call in message.get("tool_calls") or []:
@@ -385,6 +444,9 @@ def anthropic_body(spec: RelaySpec, body: dict[str, Any]) -> dict[str, Any]:
         # next turn reads the conversation so far at a tenth of the input price or less (docs: prompt caching).
         "cache_control": {"type": "ephemeral", **({"ttl": "1h"} if spec.cache_ttl == "1h" else {})},
     }
+    if spec.keep_thinking:
+        # Adaptive is the default on Claude 5.5 and Fable 5.2, and block_binding needs it on Sonnet and Haiku.
+        out["thinking"] = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
     if any(system):
         out["system"] = "\n\n".join(s for s in system if s)
     effort = EFFORTS.get(str(body.get("reasoning_effort") or ""))
@@ -440,15 +502,21 @@ def anthropic_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
                       "prompt_tokens_details": {"cached_tokens": read}, "cache_creation_input_tokens": written}}
 
 
-async def anthropic_call(spec: RelaySpec, body: dict[str, Any], session, sink: ChunkSink | None = None) -> dict[str, Any]:
+async def anthropic_call(spec: RelaySpec, body: dict[str, Any], session, sink: ChunkSink | None = None,
+                         memory: ThinkingMemory | None = None) -> dict[str, Any]:
     headers = {"Content-Type": "application/json", "anthropic-version": ANTHROPIC_VERSION}
     if spec.api_key:
         headers["x-api-key"] = spec.api_key
-    url, payload, model = spec.base_url.rstrip("/") + "/v1/messages", anthropic_body(spec, body), str(body.get("model", ""))
+    if spec.keep_thinking:
+        headers["anthropic-beta"] = THINKING_BETA
+    url, model = spec.base_url.rstrip("/") + "/v1/messages", str(body.get("model", ""))
+    payload = anthropic_body(spec, body, memory)
     if spec.stream:
         data = await _anthropic_stream(session, url, {**payload, "stream": True}, headers, spec.timeout, sink, model)
     else:
         data = await _post(session, url, payload, headers, spec.timeout)
+    if memory is not None:
+        memory.remember(data.get("content") or [])
     return anthropic_to_openai(data, model)
 
 
@@ -622,6 +690,7 @@ class RelayWorker:
         # gateway sees no worker for its models and may start it.
         self.available = available
         self.beating = False
+        self.memory = ThinkingMemory() if spec.kind == "anthropic" and spec.keep_thinking else None
         self.active = 0                       # jobs being answered now
         self.last_active = clock()            # when the last job started or ended (idle stop)
 
@@ -689,7 +758,8 @@ class RelayWorker:
 
         for attempt in range(2):
             try:
-                response = await call(self.spec, job.body, session, sink)
+                response = await call(self.spec, job.body, session, sink,
+                                      **({"memory": self.memory} if self.memory is not None else {}))
                 break
             except RelayCancelled:
                 self.ledger.release(reservation)
@@ -784,7 +854,7 @@ def relay_specs(config) -> list[RelaySpec]:
         specs.append(RelaySpec(p.effective_worker_id, r.kind, r.base_url, key, p.model_ids, dict(r.upstream),
                                slots=p.concurrency, price_in=r.price_in, price_out=r.price_out,
                                price_cached=r.price_cached, price_cache_write=r.price_cache_write,
-                               cache_ttl=r.cache_ttl,
+                               cache_ttl=r.cache_ttl, keep_thinking=r.keep_thinking,
                                daily_cap=r.daily_cap, monthly_cap=r.monthly_cap, timeout=r.timeout,
                                stream=r.stream, pod=r.pod, max_tokens=r.max_tokens))
     return specs
