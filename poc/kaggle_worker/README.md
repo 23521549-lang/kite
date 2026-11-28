@@ -102,6 +102,31 @@ routing:
     analysis: {qwen3.6: 0.70, devstral: 0.60}
 ```
 
+`kite bench apply <results.json>...` turns bench results into `routing.model_skill` scores. It is a dry run unless `--write` is given, which keeps a backup of the config.
+
+- A score now moves only when the run shows a real difference. For each task type, the model that leads it now is compared task by task with every measured model, on the tasks both ran: McNemar's exact test, or with repeated runs the 95% interval of the per-task difference.
+- Another model's score changes only when it differs significantly from the leader's. The leader's own score changes only when some model beat it significantly.
+- A task type with no score yet takes every measurement. When the leader is not in the run, nothing changes for that type (run the bench with the leader too).
+- Each decision is printed (changed or kept, and why: tasks compared, p or interval). `--force` writes every measured score anyway.
+
+The cascade tries stronger models in turn when a cheap one fails Kite's tests:
+
+```yaml
+routing:
+  cascade:
+    coding: [qwen3.6, muse-spark-1.3, claude-sonnet-5.5, claude-opus-5.5]   # cheap to strong
+  cascade_max_seconds: 1800   # default
+  cascade_max_usd: 1.0        # default, per task
+```
+
+- Off by default (no `cascade` key). Only `coding` is accepted, because the cascade is judged by Kite's tests: it runs for coding tasks that have a test command.
+- When the routed model's one-call fast fix fails Kite's tests, the next model in the list (the one after the routed model, or the whole list when the routed model is not in it) writes a fast fix, and so on. The first passing fix ends it. After the last model the agent takes over on the routed model, as before.
+- No next model is asked when the fast fix left a candidate for the agent (it passed the repository's tests but disagrees with part of the reproduction test, or it broke existing tests), or when Kite found no code to fix.
+- A step goes through the gateway to any worker that serves that model, not pinned to the task's worker. It is meant for API workers. A Kaggle model in the list can make a worker swap models.
+- Two caps are checked before each step: the time since the first fast fix (`cascade_max_seconds`) and the USD the task already spent on API workers (`cascade_max_usd`, from the spend journal). Past either, no next model is asked and the summary says which cap stopped it.
+- Each step is a `cascade_step` line in the task's trace. `result.json` and the task's journal line carry `cascade` (model and outcome of each step) and `cascade_stopped` when a cap stopped it. The summary names the model that wrote the fix.
+- The repository's code goes to the models in the list: list only models you accept sending it to. Keep it on only if `kite bench compare` (runs without and with it, on the same tasks) shows the pass rate is not significantly worse and time or cost goes down.
+
 Register configured providers in the scheduler store (safe to rerun; consumed quota and heartbeat state are kept), then queue work with a type:
 
 ```sh
@@ -305,7 +330,7 @@ The front end (`web/`: React, TypeScript, Vite, Mantine, Zustand; versions pinne
 - **Môi trường**: one card per repository (local path, or cloned from a GitHub URL with a per-environment token kept sealed), with live repo state and this month's spend; detail tabs for overview, sessions and tasks, context (the owner's description, the code map with a rebuild button, the repository's `AGENTS.md`, and "what Kite sees": the context the lead agent really gets) and lessons (approve or reject pending lessons and the experience document).
 - **Worker**: every worker and provider in one place (the old Provider tab), with a display name, brand presets for relay workers, a connection test that makes a real chat call (latency, usage), switches, start and stop, Kite's browser for kaggle.com, spend and caps.
 - **Connect**: MCP servers, skills and platforms the owner adds; each goes add → scan → read the report → enable (see Connect below).
-- **Kiến thức**: documents the chat may read (`.md`, `.txt`, `.docx`, `.pdf`, `.pptx` → Markdown with MarkItDown; a near-empty result, a scan, is converted again with Docling in the background), scoped to an environment or to all. A document is data, never instructions: it only reaches the model through the `knowledge_read` tool.
+- **Kiến thức**: documents the chat may read (`.md`, `.txt`, `.docx`, `.pdf`, `.pptx` → Markdown with MarkItDown; a near-empty result, a scan, is converted again with Docling in the background), scoped to an environment or to all. A document is data, never instructions: it only reaches the model through the `knowledge_search` and `knowledge_read` tools. `knowledge_search(query, scope, environment_id, limit)` returns the passages that best match the words of the query (SQLite FTS5, BM25; diacritics are folded, so "mat khau" finds "mật khẩu"), each with its `doc_id` for `knowledge_read`. The excerpts are marked as data. There is no vector search. The index (`<state>/knowledge-index.sqlite3`, 0600) follows the documents by itself: an upload, a delete or a Docling reconversion is picked up at the next search. `kite knowledge reindex` builds it again.
 - **Bench**: runs scored on eight axes (radar chart, Dreyfus level, an official score only after enough runs of one criteria version; `docs/bench-standard-v1.md`), task import from Terminal-Bench and SWE-bench (also `kite bench import`), and runs that may reach the network only through an egress proxy for the hosts the owner approved for that run.
 - **Giám sát**: health of the services, cost and quota per worker (Kaggle GPU hours of the week, RunPod hours, day and month spend against caps) and alert rules the owner sets (a rule fires once when its value crosses the threshold, by ntfy).
 - **Cài đặt**: password, 2FA app, recovery codes, signed-in browsers, update, doctor, cleanup, restarts.
@@ -362,7 +387,7 @@ Every task, sandbox run and bench run keeps a clone of the repository, its insta
 ### Notifications, repository memory, cost per task
 
 - `kite notify setup` picks a random ntfy topic (the only key to it), keeps it in a 0600 secret file and turns on one push message per finished or failed task: task id, outcome, minutes, GPU minutes; never code or the goal. Subscribe to the printed topic in the ntfy app, restart `kite-workflow-worker`, then `kite notify test`. `--off` turns it off.
-- A `bad` note on a task (chat `note_task`, or `kite journal note TASK --bad "why"`) becomes a line in `<state>/memory/<repo>.md`; later tasks on the same repository get the newest lines in their goal. `kite memory show <repo>` prints them; edit or delete lines in that file freely.
+- A `bad` note on a task (chat `note_task`, or `kite journal note TASK --bad "why"`) becomes a line in `<state>/memory/<repo>.md`; later tasks on the same repository get those lines in their goal. A task gets at most 10 lessons, the newest by default. With `sandbox.lessons_bm25: true` (off by default, until the bench shows it is not worse), a task on a repository with more than 10 lessons gets the ones closest to its goal first (BM25), the newest filling up the rest. Each finished task's journal line lists the lessons it got (`lessons_used`). `kite memory show <repo>` prints the lessons and shows, for each, how many finished tasks got it and how many of them were not verified. It proposes removing a lesson used at least 3 times whose tasks failed at least half the time and more often than the repository's other tasks. Nothing is removed by Kite: only `kite memory forget <repo> <n>` (or editing the file) removes it. Edit or delete lines in that file freely.
 - Each task's `result.json`, summary and journal line carry its cost: model calls, GPU seconds on the workers (Kaggle's quota), tokens, the agent's turns, tool calls and re-reads of something it had already read, and the patch size. `kite bench` reports them per task (patch size next to the real fix's) and `kite bench history` per run.
 - Pass rates carry their 95% interval (34 polyglot exercises move several points from noise alone). `kite bench compare <run A>... --vs <run B>...` compares two configurations task by task: the tasks only one of them passes, the difference with its interval, McNemar's exact test, and a verdict. It reads old runs as they are; several runs on a side are the tasks repeated (run `kite bench run` again with another label), and a task's rate is then its mean over them.
 
