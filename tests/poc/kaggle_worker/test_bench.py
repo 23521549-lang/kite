@@ -234,9 +234,65 @@ def test_suggest_turns_measurements_into_routing_scores():
     assert s["lead_model"] == "qwen3.6-fast"            # same passes and score, 8x faster
 
     cfg = {"routing": {"model_skill": {"coding": {"qwen3.6": 0.75, "old": 0.3}, "vision": {"qwen3.6": 0.7}}}}
-    out = bench.apply_suggestion(cfg, s)["routing"]
+    bench.apply_suggestion(cfg, s, models, force=True)
+    out = cfg["routing"]
     assert out["model_skill"]["coding"] == {"qwen3.6": 0.5, "old": 0.3, "devstral": 0.0}
     assert out["model_skill"]["vision"]["qwen3.6"] == 0.7 and out["chat_only"] == ["deepseek-r1-32b", "devstral"]
+
+
+def coded(model_results):
+    return {model: {"code": [{"id": f"t{i}", "passed": bool(p), "agent_seconds": 1} for i, p in enumerate(rs)]}
+            for model, rs in model_results.items()}
+
+
+def test_bench_apply_moves_a_routing_score_only_on_a_significant_difference():
+    # 34 tasks: "lead" passes the first 17. "near" passes one more task (noise); "far" passes 30.
+    models = coded({"lead": [i < 17 for i in range(34)], "near": [i < 18 for i in range(34)],
+                    "far": [i < 30 for i in range(34)]})
+    cfg = {"routing": {"model_skill": {"coding": {"lead": 0.6, "near": 0.4}}}}
+    decisions = bench.apply_suggestion(cfg, bench.suggest(models), models)
+    coding = cfg["routing"]["model_skill"]["coding"]
+    by_model = {d["model"]: d for d in decisions if d["task_type"] == "coding"}
+    assert coding["near"] == 0.4 and not by_model["near"]["changed"]          # 18/34 vs 17/34 is noise
+    assert "McNemar p = 1.000" in by_model["near"]["why"]
+    assert coding["far"] == 0.88 and by_model["far"]["changed"]              # 13 tasks only "far" passes
+    assert coding["lead"] == 0.5 and by_model["lead"]["changed"]             # beaten: its own run counts too
+    # Without a clear winner the leader keeps its place, and its old score.
+    cfg = {"routing": {"model_skill": {"coding": {"lead": 0.6, "near": 0.4}}}}
+    near_only = {k: v for k, v in models.items() if k != "far"}
+    bench.apply_suggestion(cfg, bench.suggest(near_only), near_only)
+    assert cfg["routing"]["model_skill"]["coding"] == {"lead": 0.6, "near": 0.4}
+    # --force writes what was measured; a leader missing from the run blocks every change.
+    bench.apply_suggestion(cfg, bench.suggest(near_only), near_only, force=True)
+    assert cfg["routing"]["model_skill"]["coding"] == {"lead": 0.5, "near": 0.53}
+    cfg = {"routing": {"model_skill": {"coding": {"absent": 0.9}}}}
+    kept = bench.apply_suggestion(cfg, bench.suggest(near_only), near_only)
+    assert cfg["routing"]["model_skill"]["coding"] == {"absent": 0.9}
+    coding = [d for d in kept if d["task_type"] == "coding"]
+    assert coding and all(not d["changed"] and "absent (đang dẫn) không có" in d["why"] for d in coding)
+    # A type nobody scored yet takes the first measurement as it is.
+    assert all(d["changed"] and d["why"] == "chưa có điểm cho loại này" for d in kept if d["task_type"] == "analysis")
+
+
+def test_kite_bench_apply_shows_each_decision_and_writes_only_with_write(tmp_path, capsys):
+    from poc.kaggle_worker import cli
+    from tests.poc.kaggle_worker.test_launcher import raw_config
+
+    raw = raw_config(tmp_path)
+    raw["routing"] = {"model_skill": {"coding": {"lead": 0.6, "near": 0.4}}}
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(raw))
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"models": coded({"lead": [i < 17 for i in range(34)],
+                                                    "near": [i < 18 for i in range(34)]})}))
+    assert cli.main(["--config", str(config), "bench", "apply", str(results)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["written"] is False and json.loads(config.read_text()) == raw
+    assert {(d["model"], d["changed"]) for d in shown["decisions"] if d["task_type"] == "coding"} \
+        == {("lead", False), ("near", False)}
+    assert cli.main(["--config", str(config), "bench", "apply", str(results), "--write", "--force"]) == 0
+    assert json.loads(capsys.readouterr().out)["written"] is True
+    assert json.loads(config.read_text())["routing"]["model_skill"]["coding"] == {"lead": 0.5, "near": 0.53}
 
 
 def test_merge_results_combines_lead_and_code_runs(tmp_path):

@@ -1821,16 +1821,65 @@ def suggest(models: dict[str, dict], *, aliases=()) -> dict:
                              for p, sc, sec, m in lead_rank]}
 
 
-def apply_suggestion(cfg: dict, suggestion: dict) -> dict:
-    """Write measured scores into a raw config dict; models not measured keep their old scores."""
+def _type_rates(entry: dict, task_type: str) -> dict[str, float]:
+    """Per-task outcomes behind one routing score (see ``suggest``): the code tasks for coding, the
+    lead scenarios too for the types that average both."""
+    suites = ("code",) if task_type == "coding" else ("lead", "code")
+    return bench_stats.task_rates([{suite: entry.get(suite) for suite in suites}])
+
+
+def _evidence(result: dict) -> str:
+    if not result["tasks"]:
+        return "không có bài chung để so"
+    if result["mcnemar_p"] is not None:
+        return f"{result['tasks']} bài, McNemar p = {result['mcnemar_p']:.3f}"
+    ci = result["diff_ci95"]
+    return f"{result['tasks']} bài, CI 95% " + (f"{ci[0] * 100:+.1f} đến {ci[1] * 100:+.1f} điểm" if ci else "chưa có")
+
+
+def apply_suggestion(cfg: dict, suggestion: dict, models: dict[str, dict], *, force: bool = False) -> list[dict]:
+    """Write measured scores into a raw config dict, only where this bench run shows a real difference,
+    so routing does not swing between models on noise. For each task type the model that leads it now
+    is the yardstick: another model's score changes only when it differs from the leader's on the same
+    tasks with significance (bench_stats.paired: McNemar exact, or the 95% interval with repeated runs);
+    the leader's own score changes only when some model beat it so. With no leader yet, or ``force``,
+    every measured score is written. Models not measured keep their scores. Returns, per task type and
+    model, whether the score changed and why."""
     routing = cfg.setdefault("routing", {})
     skill = routing.setdefault("model_skill", {})
+    decisions, written_coding = [], set()
     for task_type, scores in suggestion["model_skill"].items():
-        skill.setdefault(task_type, {}).update(scores)
-    for model in suggestion["model_skill"].get("coding", {}):
+        old = skill.setdefault(task_type, {})
+        leader = min(old, key=lambda m: (-old[m], m)) if old else None       # routing's pick on a tie too
+        verdicts: dict[str, tuple[bool, str]] = {}
+        if force or leader is None:
+            verdicts = {model: (True, "--force" if force else "chưa có điểm cho loại này") for model in scores}
+        elif leader not in models:
+            verdicts = {model: (False, f"{leader} (đang dẫn) không có trong lần chạy này để so") for model in scores}
+        else:
+            base, beaten = _type_rates(models[leader], task_type), False
+            for model in scores:
+                if model == leader:
+                    continue
+                result = bench_stats.paired(base, _type_rates(models[model], task_type))
+                beaten = beaten or (result["significant"] and result["diff"] > 0)
+                verdicts[model] = (result["significant"],
+                                   f"{'khác' if result['significant'] else 'chưa khác'} {leader} (đang dẫn) "
+                                   f"có ý nghĩa: {_evidence(result)}")
+            if leader in scores:
+                verdicts[leader] = (beaten, "đang dẫn; " + ("có model hơn nó có ý nghĩa" if beaten
+                                                            else "không model nào hơn nó có ý nghĩa"))
+        for model, (change, why) in verdicts.items():
+            decisions.append({"task_type": task_type, "model": model, "old": old.get(model),
+                              "measured": scores[model], "changed": change, "why": why})
+            if change:
+                old[model] = scores[model]
+                if task_type == "coding":
+                    written_coding.add(model)
+    for model in written_coding:
         for task_type in skill:
             skill[task_type].setdefault(model, 0.0)
     routing["chat_only"] = sorted(set(routing.get("chat_only", [])) | set(suggestion["chat_only"]))
     if not routing["chat_only"]:
         routing.pop("chat_only")
-    return cfg
+    return decisions

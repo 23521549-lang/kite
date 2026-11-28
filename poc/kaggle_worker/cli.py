@@ -459,6 +459,8 @@ def _parser() -> argparse.ArgumentParser:
     bench_apply.add_argument("results", nargs="+", type=Path, help="results.json files (lead, code...)")
     bench_apply.add_argument("--write", action="store_true", help="write routing.model_skill / chat_only "
                                                                   "into the config (a backup is kept)")
+    bench_apply.add_argument("--force", action="store_true", help="write every measured score, even where "
+                                                                  "the run shows no significant difference")
     bench_import = bench_commands.add_parser("import", help="import an external bench task into <state>/bench-tasks "
                                                            "(validated against bench-standard v1)")
     import_commands = bench_import.add_subparsers(dest="import_source", required=True)
@@ -2126,15 +2128,13 @@ def _bench_command(args: argparse.Namespace) -> int:
     if args.bench_command == "apply":
         import yaml
 
-        suggestion = bench.suggest(bench.merge_results(args.results), aliases=set(config.gateway.aliases))
-        result = {"suggestion": suggestion, "written": False}
+        models = bench.merge_results(args.results)
+        suggestion = bench.suggest(models, aliases=set(config.gateway.aliases))
+        updated = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+        decisions = bench.apply_suggestion(updated, suggestion, models, force=args.force)
+        result = {"suggestion": suggestion, "decisions": decisions, "written": False}
         if args.write:
-            raw = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-            updated = bench.apply_suggestion(raw, suggestion)
-            validate_config(updated)
-            backup = args.config.with_name(f"{args.config.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-            shutil.copy2(args.config, backup)
-            args.config.write_text(yaml.safe_dump(updated, sort_keys=False, allow_unicode=True), encoding="utf-8")
+            backup = _save_config(args.config, updated)
             result.update(written=True, backup=str(backup),
                           next="kite provider sync; sudo systemctl restart kite-gateway kite-workflow-worker")
         _emit(result)
