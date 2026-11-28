@@ -118,7 +118,8 @@ def _parser() -> argparse.ArgumentParser:
     memory_reject = memory_commands.add_parser("reject", help="reject one pending memory entry (dropped)")
     memory_reject.add_argument("entry_id", help="the id shown by `memory list-pending`")
     knowledge_parser = commands.add_parser("knowledge", help="documents in the Knowledge store: convert "
-                                                            "a scanned document again with Docling")
+                                                            "a scanned document again with Docling, rebuild "
+                                                            "the search index")
     knowledge_commands = knowledge_parser.add_subparsers(dest="knowledge_command", required=True)
     reconvert = knowledge_commands.add_parser("reconvert", help="convert one document again with Docling "
                                                                "(the fallback for scanned PDFs)")
@@ -128,6 +129,8 @@ def _parser() -> argparse.ArgumentParser:
     reconvert.add_argument("--lock-token", default=None,
                            help="one-time token of a lock already held by the requester "
                                 "(internal: used by the detached job request_reconvert spawns)")
+    knowledge_commands.add_parser("reindex", help="build the search index (knowledge_search) again from the "
+                                                  "documents; it otherwise follows them by itself")
     codemap_parser = commands.add_parser("codemap", help="code map of a repository (graphify): rebuild the graph "
                                                          "an environment's Context tab shows")
     codemap_commands = codemap_parser.add_subparsers(dest="codemap_command", required=True)
@@ -1620,6 +1623,14 @@ def _knowledge_command(args: argparse.Namespace) -> int:
     """Reconvert one Knowledge document with Docling (Gói 6). The conversion
     itself runs in this process; ``request_reconvert`` (web) spawns this
     command detached. A failed reconvert prints its error and exits 1."""
+    if args.knowledge_command == "reindex":
+        from . import knowledge_index
+
+        try:
+            _emit(knowledge_index.rebuild(args.config.parent))
+        except knowledge_index.SearchUnavailable as exc:
+            raise ConfigError(str(exc)) from exc
+        return 0
     from .web.docling_job import run_reconvert
 
     result = run_reconvert(args.config.parent, args.doc_id, reason=args.reason,
