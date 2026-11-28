@@ -12,9 +12,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
+import time
 from typing import Any, Callable
 
 from .config import KiteConfig
@@ -127,6 +129,44 @@ def gpu_quota(p: Probes, command: str, token_file: str) -> tuple[str, str, str]:
         low = False
     return (WARN if low else OK), f"còn {remaining} / {total}{refresh}", (
         "gần hết: bộ đo dài (polyglot ~7–11 giờ) để tuần sau" if low else "")
+
+
+def mtp_datasets(notebook: Path) -> list[str]:
+    """The MTP datasets the worker notebook's ROSTER knows (a model with a draft head uses MTP when its
+    dataset is attached, ngram-mod otherwise)."""
+    try:
+        cells = json.loads(Path(notebook).read_text(encoding="utf-8"))["cells"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    text = "\n".join("".join(cell.get("source") or []) for cell in cells if isinstance(cell, dict))
+    return sorted(set(re.findall(r'"mtp_dataset":\s*"([^"]+)"', text)))
+
+
+def kernel_datasets(p: Probes, command: str, token_file: str, kernel: str) -> list[str] | None:
+    """The datasets attached to the worker's notebook on Kaggle (``kaggle kernels pull -m``), or None."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="kite-kaggle-") as config_dir, \
+            tempfile.TemporaryDirectory(prefix="kite-meta-") as folder:
+        code, _output = p.run(["env", f"KAGGLE_CONFIG_DIR={config_dir}", f"KAGGLE_API_TOKEN={token_file}",
+                               command, "kernels", "pull", kernel, "-p", folder, "-m"], 60)
+        try:
+            meta = json.loads((Path(folder) / "kernel-metadata.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    sources = meta.get("dataset_sources") if isinstance(meta, dict) else None
+    return [str(source) for source in sources] if code == 0 and isinstance(sources, list) else None
+
+
+def mtp_check(slugs: list[str], attached: list[str] | None) -> tuple[str, str, str]:
+    if attached is None:
+        return SKIP, "không đọc được danh sách dataset của notebook trên Kaggle", ""
+    names = {source.rsplit("/", 1)[-1] for source in attached}
+    on, off = [s for s in slugs if s in names], [s for s in slugs if s not in names]
+    return OK, "; ".join(
+        ([f"đã gắn {', '.join(on)}: model đó đoán token bằng MTP"] if on else [])
+        + ([f"chưa gắn {', '.join(off)}: model đó đoán bằng ngram-mod (gắn ở Add Input nếu muốn thử MTP, "
+            "rồi so tỷ lệ token được nhận ở dòng đoán trước)"] if off else [])), ""
 
 
 def browser_missing() -> str:
@@ -285,6 +325,19 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
             reference = provider.secrets.get("kaggle_api_token", "")
             if found and reference.startswith("file:"):
                 add(f"quota GPU {wid}", *gpu_quota(p, command, reference[5:]))
+                from .launcher import NOTEBOOK
+
+                if slugs := mtp_datasets(NOTEBOOK):
+                    add(f"MTP {wid}", *mtp_check(slugs, kernel_datasets(p, command, reference[5:],
+                                                                         provider.launch.kernel)))
+
+    # ---- speculative decoding: the share of drafted tokens each model accepted (last 7 days)
+    from .journal import Journal, draft_acceptance
+
+    week = Journal(state_dir / "journal").read("gateway", since=time.time() - 7 * 86400)
+    for model, row in sorted(draft_acceptance(week).items()):
+        add(f"đoán trước {model}", OK, f"model nhận {row['rate']:.0%} số token đoán trước "
+            f"({row['accepted']}/{row['drafted']}, {row['requests']} request trong 7 ngày)")
 
     # ---- Temporal
     host, port = _host_port(config.temporal_endpoint, 7233)

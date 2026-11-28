@@ -197,6 +197,38 @@ def test_autostart_checks_the_token_mode_and_reads_the_gpu_quota(tmp_path):
     assert quota.status == "warn" and quota.detail == "còn 2.50h / 30.00h, làm mới 2026-11-28T00:00"
 
 
+def test_doctor_shows_the_share_of_drafted_tokens_and_whether_the_mtp_dataset_is_attached(tmp_path):
+    from poc.kaggle_worker.journal import Journal, draft_acceptance
+
+    raw, path = config_for(tmp_path, launch=True)
+    gateway = Journal(tmp_path / "journal")
+    for model, drafted, accepted in (("qwen3.6", 100, 60), ("qwen3.6", 50, 30), ("devstral", 40, 10),
+                                     ("claude-opus-5.5", None, None), ("qwen3.6", 0, 0)):
+        gateway.write("gateway", {"model": model, "draft_n": drafted, "draft_accepted": accepted})
+    assert draft_acceptance(gateway.read("gateway")) == {
+        "qwen3.6": {"requests": 2, "drafted": 150, "accepted": 90, "rate": 0.6},
+        "devstral": {"requests": 1, "drafted": 40, "accepted": 10, "rate": 0.25}}
+    fake, _ = probes(gateway={"workers": [{"worker_id": "kaggle-han", "alive": False, "launch": {"state": "idle"}}]})
+    plain_run, attached = fake.run, []
+
+    def run(command, timeout):
+        if command[0] == "env" and "pull" in command:
+            folder = Path(command[command.index("-p") + 1])
+            (folder / "kernel-metadata.json").write_text(json.dumps({"dataset_sources": attached}))
+            return 0, "Metadata file written"
+        if command[0] == "env" and command[-2:] == ["quota", "-v"]:
+            return 0, "resource,used,remaining,total\nGPU,10h,20h,30h\n"
+        return plain_run(command, timeout)
+
+    fake.run = run
+    named = by_name(run_checks(validate_config(raw), path, fake))
+    assert named["đoán trước qwen3.6"].detail.startswith("model nhận 60% số token đoán trước (90/150, 2 request")
+    assert named["đoán trước devstral"].status == "ok" and "claude" not in " ".join(named)
+    assert named["MTP kaggle-han"].status == "ok" and "chưa gắn kite-gguf-qwen3-6-mtp" in named["MTP kaggle-han"].detail
+    attached[:] = ["hanle/kite-gguf-qwen3-6-mtp", "hanle/kite-llama-bin"]
+    assert "đã gắn kite-gguf-qwen3-6-mtp" in by_name(run_checks(validate_config(raw), path, fake))["MTP kaggle-han"].detail
+
+
 def test_opencode_missing_names_the_command_instead_of_echoing_it(tmp_path):
     raw, path = config_for(tmp_path)
     fake, _ = probes(gateway={"workers": []})

@@ -260,6 +260,24 @@ def spend_summary(records: list[dict]) -> dict:
     return out
 
 
+def draft_acceptance(records: list[dict]) -> dict[str, dict]:
+    """Speculative decoding per model, from llama-server's timings in the gateway journal: tokens
+    drafted, how many the model accepted, and the share. Lines without both numbers (API workers,
+    decoding off) are skipped. A low share is the reason to look at the decoding settings again."""
+    rows: dict[str, dict] = {}
+    for record in records:
+        drafted, accepted = record.get("draft_n"), record.get("draft_accepted")
+        if not isinstance(drafted, int) or not isinstance(accepted, int) or drafted <= 0:
+            continue
+        row = rows.setdefault(str(record.get("model") or "?"), {"requests": 0, "drafted": 0, "accepted": 0})
+        row["requests"] += 1
+        row["drafted"] += drafted
+        row["accepted"] += accepted
+    for row in rows.values():
+        row["rate"] = round(row["accepted"] / row["drafted"], 3)
+    return rows
+
+
 def launch_summary(records: list[dict]) -> dict:
     """Kite starting Kaggle notebooks: how often, how long Kaggle queued them, how many connected."""
     def minutes(values) -> dict:
