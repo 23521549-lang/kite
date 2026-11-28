@@ -719,6 +719,7 @@ class SandboxActivityBackend:
         usage = task_usage(self.journal, clean_tag(task.task_id) or slug)
         lines.append(f"Cost: {usage['model_requests']} model calls, {round(usage['gpu_seconds'] / 60, 1)} GPU "
                      f"minutes, {usage['prompt_tokens']} prompt + {usage['completion_tokens']} generated tokens"
+                     + (f", {usage['usd']:.4f} USD on API workers" if usage["usd"] else "")
                      + (f"; agent: {tools['tool_calls']} tool calls, {tools['repeat_reads']} re-reads"
                         if tools["tool_calls"] else "")
                      + f"; patch +{added}/-{removed} lines.")

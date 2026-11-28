@@ -592,6 +592,7 @@ def test_backend_uses_repo_lessons_reports_cost_and_notifies_when_done(tmp_path)
     gateway = Journal(backend.state_dir / "journal")
     for tag, run_s in (("task-cost", 120.0), ("task-cost-b2", 30.0), ("other", 999.0)):
         gateway.write("gateway", {"tag": tag, "run_s": run_s, "prompt_tokens": 1000, "completion_tokens": 50})
+    gateway.write("spend", {"tag": "task-cost-b2", "worker": "claude", "usd": 0.0123})   # the helper ran on an API
     task = make_task(store, repo, head, "task-cost")
 
     async def scenario():
@@ -607,7 +608,8 @@ def test_backend_uses_repo_lessons_reports_cost_and_notifies_when_done(tmp_path)
     saved = json.loads((backend.task_dir("task-cost") / "result.json").read_text())
     assert (saved["gpu_seconds"], saved["model_requests"], saved["prompt_tokens"]) == (150.0, 2, 2000)
     assert saved["agent_steps"] == 0 and saved["tool_calls"] == 0 and saved["patch_added"] >= 1   # fake agent: no tools
-    assert "Cost: 2 model calls, 2.5 GPU minutes" in result.summary
+    assert "Cost: 2 model calls, 2.5 GPU minutes" in result.summary and "0.0123 USD on API workers" in result.summary
+    assert saved["usd"] == 0.0123
     (run,) = read_jsonl(backend.state_dir / "journal" / "tasks.jsonl")
     assert run["wall_seconds"] >= 0 and run["gpu_seconds"] == 150.0
     (title, message, kw), = sent

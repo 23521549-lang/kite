@@ -49,8 +49,9 @@ def test_task_usage_sums_the_task_and_its_helpers_only(tmp_path):
     for tag, run_s, tokens in (("t1", 60.0, 100), ("t1-b2", 30.0, 50), ("t10", 500.0, 9), ("t1x", 1.0, 1)):
         journal.write("gateway", {"tag": tag, "run_s": run_s, "prompt_tokens": tokens, "completion_tokens": 1,
                                   "cached_tokens": 10})
+        journal.write("spend", {"tag": tag, "worker": "claude", "usd": 0.25})
     assert task_usage(journal, "t1") == {"model_requests": 2, "gpu_seconds": 90.0, "prompt_tokens": 150,
-                                         "completion_tokens": 2, "cached_tokens": 20}
+                                         "completion_tokens": 2, "cached_tokens": 20, "usd": 0.5}
 
 
 def test_repo_memory_keeps_the_newest_lessons_per_repository(tmp_path):

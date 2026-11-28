@@ -82,6 +82,17 @@ def test_compare_old_runs_task_by_task_without_running_anything(tmp_path, capsys
     _, first = bench.compare([both], [both], model_a="qwen3.6", model_b="gemma4-26b", metric="pass_1")
     assert first["b_better"] == ["P-a"]
 
+    # Money: what each side's API workers charged over all its runs, and per task passed.
+    cheap = write_run(tmp_path, "muse", {"muse": {"code": [{"id": "P-a", "passed": False, "usd": 0.01},
+                                                           {"id": "P-b", "passed": True, "usd": 0.01}]}})
+    strong = write_run(tmp_path, "opus", {"opus": {"code": [{"id": "P-a", "passed": True, "usd": 0.2},
+                                                            {"id": "P-b", "passed": True, "usd": 0.2}]}})
+    text, money = bench.compare([cheap], [strong])
+    assert (money["a"]["code_usd"], money["a"]["code_usd_per_pass"]) == (0.02, 0.02)
+    assert (money["b"]["code_usd"], money["b"]["code_usd_per_pass"]) == (0.4, 0.2)
+    assert "| Tiền API (mọi lần chạy) | A: 0.0200 USD, 0.02 mỗi task đạt; B: 0.4000 USD, 0.2 mỗi task đạt |" in text
+    assert "Tiền API" not in bench.compare([v6], [v6b])[0]                 # Kaggle runs: no money line
+
     assert cli.main(["--config", str(tmp_path / "config.yaml"), "bench", "compare", str(v6), "--vs", str(v6b),
                      "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["b"]["runs"] == ["v6b"]

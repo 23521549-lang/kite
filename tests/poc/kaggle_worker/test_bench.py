@@ -403,7 +403,8 @@ def test_polyglot_second_try_starts_from_the_first_and_sees_the_test_errors(tmp_
         failed = len(calls) == 1
         return workspace, {"hidden_exit_code": 1 if failed else 0, "wall_seconds": 10.0 * len(calls),
                            "hidden_output_tail": "E   assert 1 == 'One for you, one for me.'" if failed else "",
-                           "agent_status": "ok", "task_id": task_id}
+                           "agent_status": "ok", "task_id": task_id, "usd": 0.01 * len(calls),
+                           "gpu_seconds": None}
 
     result = bench.run_polyglot(task, repo, "bench-q-p-two-fer-1", attempt, log=lambda line: None)
     assert [c[1] for c in calls] == ["bench-q-p-two-fer-1", "bench-q-p-two-fer-1-t2"]
@@ -414,6 +415,7 @@ def test_polyglot_second_try_starts_from_the_first_and_sees_the_test_errors(tmp_
     assert goal.endswith("See the testing errors above.\nThe tests are correct, don't try and change them.\n"
                          "Fix the code in two_fer.py to resolve the errors.\n")
     assert result["tries"] == 2 and result["pass_1"] is False and result["wall_seconds"] == 30.0
+    assert result["usd"] == 0.03 and result["gpu_seconds"] is None        # both tries cost; none ran on Kaggle
     assert result["first_try"]["hidden_exit_code"] == 1 and bench.score_code(task, result)["passed"]
 
     calls.clear()
@@ -473,9 +475,18 @@ def test_cost_columns_show_gpu_time_tool_calls_and_patch_size_against_the_real_f
     assert (outcome["patch_lines"], outcome["gpu_seconds"], outcome["repeat_reads"]) == (5, 150.0, 3)
     results = {"started": "x", "models": {"qwen3.6": {"code": [outcome]}}}
     report = bench.render_report(results)
-    assert "## Chi phí từng task code" in report and "| `qwen3.6` | R0 | 2.5 | 11 | 90000 + 3000 | 9 | 12 (3) | 5 (2) |" in report
+    assert "## Chi phí từng task code" in report and "| `qwen3.6` | R0 | 2.5 | - | 11 | 90000 + 3000 | 9 | 12 (3) | 5 (2) |" in report
     summary = bench.summarize(results["models"]["qwen3.6"])
     assert summary["code_gpu_minutes_median"] == 2.5 and summary["code_tokens"] == 93000
+    assert (summary["code_usd"], summary["code_usd_per_pass"]) == (0, None) and "## Tiền API" not in report
+
+    # An API worker: USD per task, and per task passed — a failed task's money still counts.
+    paid = [bench.score_code(task, {**run, "gpu_seconds": None, "usd": 0.3}),
+            {**bench.score_code(task, {**run, "usd": 0.1, "verified": False}), "id": "R1"}]
+    results = {"started": "x", "models": {"claude": {"code": paid}}}
+    report = bench.render_report(results)
+    assert "| `claude` | R0 | - | 0.3000 | 11 |" in report
+    assert "## Tiền API" in report and "| `claude` | 0.4000 | 1/2 | 0.4 |" in report
 
 
 def test_a_second_measurement_run_is_refused_while_one_is_going(tmp_path):

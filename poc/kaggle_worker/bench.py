@@ -1148,6 +1148,10 @@ def run_polyglot(task: PolyglotTask, repo: Path, task_id: str,
                         f"{task_id}-t2")
     second.update(tries=2, pass_1=False, first_try=first,
                   wall_seconds=round((first["wall_seconds"] or 0) + (second.get("wall_seconds") or 0), 1))
+    # The exercise cost both tries (the second runs as task_id-t2, its own journal tag).
+    for key in ("usd", "gpu_seconds", "model_requests", "prompt_tokens", "completion_tokens"):
+        if result.get(key) is not None or second.get(key) is not None:
+            second[key] = round((result.get(key) or 0) + (second.get(key) or 0), 6)
     return second
 
 
@@ -1267,7 +1271,8 @@ def score_code(task, run: dict) -> dict:
             if run.get("patch_added") is not None else None,
             "reference_lines": run.get("reference_lines"),
             "gpu_seconds": run.get("gpu_seconds"), "model_requests": run.get("model_requests"),
-            "prompt_tokens": run.get("prompt_tokens"), "completion_tokens": run.get("completion_tokens")}
+            "prompt_tokens": run.get("prompt_tokens"), "completion_tokens": run.get("completion_tokens"),
+            "usd": run.get("usd")}
 
 
 # --------------------------------------------------------------------------------------- v1 tasks
@@ -1470,6 +1475,15 @@ def rate_ci(passed: int, total: int) -> str:
     return f"{passed}/{total} ({interval[0] * 100:.0f}–{interval[1] * 100:.0f}%)" if interval else "-"
 
 
+def usd_per_pass(items) -> dict:
+    """What the API workers charged for these tasks, and per task passed (None: nothing passed, or no
+    task ran on a paid worker). A Kaggle task costs 0 USD; its price is GPU minutes."""
+    items = list(items)
+    usd = round(sum(float(item.get("usd") or 0) for item in items), 4)
+    passed = sum(bool(item.get("passed")) for item in items)
+    return {"code_usd": usd, "code_usd_per_pass": round(usd / passed, 4) if passed and usd else None}
+
+
 def summarize(entry: dict) -> dict:
     lead, code, speed = entry.get("lead") or [], entry.get("code") or [], entry.get("speed") or {}
     by_category: dict[str, list[float]] = {}
@@ -1491,6 +1505,7 @@ def summarize(entry: dict) -> dict:
         "code_tool_calls": sum(item.get("tool_calls") or 0 for item in code),
         "code_repeat_reads": sum(item.get("repeat_reads") or 0 for item in code),
         "code_tokens": sum((item.get("prompt_tokens") or 0) + (item.get("completion_tokens") or 0) for item in code),
+        **usd_per_pass(code),
         "polyglot_total": len(polyglot := [item for item in code if item.get("polyglot")]),
         "polyglot_pass_1": sum(bool(item.get("pass_1")) for item in polyglot),
         "polyglot_pass_2": sum(bool(item.get("passed")) for item in polyglot),
@@ -1570,16 +1585,26 @@ def render_report(results: dict) -> str:
         lines += ["", "## Chi phí từng task code", "",
                   "Phút GPU: thời gian worker bỏ ra cho các lần gọi model của task (quota Kaggle tính theo giờ GPU). "
                   "Đọc lại: lần agent đọc lại đúng thứ đã đọc. Dòng patch so với bản sửa thật (nếu có).", "",
-                  "| Model | Task | Phút GPU | Lần gọi model | Token (vào + sinh) | Lượt agent | Gọi tool (đọc lại) "
-                  "| Dòng patch (bản thật) |", "|---|---|---|---|---|---|---|---|"]
+                  "| Model | Task | Phút GPU | USD | Lần gọi model | Token (vào + sinh) | Lượt agent | Gọi tool (đọc lại) "
+                  "| Dòng patch (bản thật) |", "|---|---|---|---|---|---|---|---|---|"]
         for model, item in costed:
             gpu = round(item["gpu_seconds"] / 60, 1) if item.get("gpu_seconds") is not None else "-"
             tokens = (f"{item.get('prompt_tokens') or 0} + {item.get('completion_tokens') or 0}"
                       if item.get("model_requests") else "-")
             reference = f" ({item['reference_lines']})" if item.get("reference_lines") is not None else ""
-            lines.append(f"| `{model}` | {item['id']} | {gpu} | {item.get('model_requests') or '-'} | {tokens} "
+            usd = f"{item['usd']:.4f}" if item.get("usd") else "-"
+            lines.append(f"| `{model}` | {item['id']} | {gpu} | {usd} | {item.get('model_requests') or '-'} | {tokens} "
                          f"| {item.get('agent_steps') or 0} | {item.get('tool_calls') or 0} "
                          f"({item.get('repeat_reads') or 0}) | {item.get('patch_lines', '-')}{reference} |")
+    paid = {model: summarize(entry) for model, entry in results["models"].items()}
+    paid = {model: s for model, s in paid.items() if s["code_usd"]}
+    if paid:
+        lines += ["", "## Tiền API", "",
+                  "USD mà worker API tính cho các task code (worker Kaggle: 0 USD, chi phí là phút GPU).", "",
+                  "| Model | USD | Task đạt | USD mỗi task đạt |", "|---|---|---|---|"]
+        for model, s in paid.items():
+            lines.append(f"| `{model}` | {s['code_usd']:.4f} | {s['code_passed']}/{s['code_total']} "
+                         f"| {s['code_usd_per_pass'] if s['code_usd_per_pass'] is not None else '-'} |")
     lines += ["", "## Kịch bản sai", ""]
     for model, entry in results["models"].items():
         for item in entry.get("lead") or []:
@@ -1710,6 +1735,10 @@ def compare(a: list[Path], b: list[Path], *, model_a: str | None = None, model_b
     result = bench_stats.paired(bench_stats.task_rates(entries_a, metric=metric),
                                 bench_stats.task_rates(entries_b, metric=metric))
     result.update(a={"runs": labels_a, "model": name_a}, b={"runs": labels_b, "model": name_b}, metric=metric)
+    # Money over all runs of a side: what the API workers charged, and per task passed.
+    for side, entries in (("a", entries_a), ("b", entries_b)):
+        result[side].update(usd_per_pass(item for entry in entries for suite in ("code", "v1")
+                                         for item in entry.get(suite) or []))
 
     def pct(value):
         return "-" if value is None else f"{value * 100:.1f}%"
@@ -1728,6 +1757,11 @@ def compare(a: list[Path], b: list[Path], *, model_a: str | None = None, model_b
              f"| Bài A tốt hơn | {tasks(result['a_better'])} |", f"| Bài B tốt hơn | {tasks(result['b_better'])} |"]
     if result["mcnemar_p"] is not None:
         lines.append(f"| McNemar chính xác (hai phía) | p = {result['mcnemar_p']:.3f} |")
+    if result["a"]["code_usd"] or result["b"]["code_usd"]:
+        def usd(side):
+            per = result[side]["code_usd_per_pass"]
+            return f"{result[side]['code_usd']:.4f} USD" + (f", {per} mỗi task đạt" if per is not None else "")
+        lines.append(f"| Tiền API (mọi lần chạy) | A: {usd('a')}; B: {usd('b')} |")
     if result["only_in_a"] or result["only_in_b"]:
         lines.append(f"| Bài chỉ một bên chạy (không tính) | A: {tasks(result['only_in_a'])}; "
                      f"B: {tasks(result['only_in_b'])} |")
