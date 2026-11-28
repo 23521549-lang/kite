@@ -21,6 +21,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from ..config import ConfigError, validate_config
+from ..relay import ANTHROPIC_VERSION
 
 TYPES = ("kaggle", "openai", "anthropic", "runpod")
 _ID = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
@@ -403,7 +404,7 @@ async def test_connection(body: dict, *, session_factory=None, runner=None) -> d
             base = str(body.get("base_url") or ("https://api.anthropic.com" if kind == "anthropic" else "")).rstrip("/")
             if not base.startswith(("https://", "http://")):
                 return {"ok": False, "detail": "cần base URL dạng https://..."}
-            headers = ({"x-api-key": str(body.get("api_key") or ""), "anthropic-version": "2023-06-01"}
+            headers = ({"x-api-key": str(body.get("api_key") or ""), "anthropic-version": ANTHROPIC_VERSION}
                        if kind == "anthropic" else
                        ({"Authorization": f"Bearer {body['api_key']}"} if body.get("api_key") else {}))
             url = base + ("/v1/models" if kind == "anthropic" else "/models")

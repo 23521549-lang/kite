@@ -81,7 +81,8 @@ def test_an_openai_compatible_worker_answers_counts_the_cost_and_keeps_the_key_o
 
 
 def test_anthropic_requests_and_answers_are_translated():
-    body = {"model": "claude", "max_tokens": 1024, "temperature": 0.2, "stop": "END", "tool_choice": "required",
+    body = {"model": "claude", "max_tokens": 1024, "temperature": 0.2, "top_p": 0.9, "stop": "END",
+            "tool_choice": "required", "reasoning_effort": "minimal",
             "messages": [
                 {"role": "system", "content": "Bạn là Kite."},
                 {"role": "user", "content": [{"type": "text", "text": "đọc file"},
@@ -95,7 +96,13 @@ def test_anthropic_requests_and_answers_are_translated():
     out = anthropic_body(spec("https://api.anthropic.com", kind="anthropic", upstream={"claude": "claude-up"},
                               models=("claude",)), body)
     assert out["model"] == "claude-up" and out["system"] == "Bạn là Kite." and out["max_tokens"] == 1024
-    assert out["stop_sequences"] == ["END"] and out["tool_choice"] == {"type": "any"}
+    assert out["stop_sequences"] == ["END"]
+    # Current Claude models answer 400 to sampling parameters and to a forced tool: neither is sent.
+    assert not {"temperature", "top_p", "top_k", "tool_choice"} & set(out)
+    assert out["output_config"] == {"effort": "low"}                 # OpenAI's "minimal" is Claude's "low"
+    for effort, sent in (("xhigh", {"effort": "xhigh"}), ("none", None), (None, None)):
+        assert anthropic_body(spec("https://api.anthropic.com", kind="anthropic"),
+                              {**body, "reasoning_effort": effort}).get("output_config") == sent
     assert [m["role"] for m in out["messages"]] == ["user", "assistant", "user"]   # tool results merged
     assert out["messages"][0]["content"][1]["source"] == {"type": "base64", "media_type": "image/png", "data": "QUJD"}
     assert out["messages"][1]["content"] == [{"type": "tool_use", "id": "call_1", "name": "read",
@@ -121,20 +128,26 @@ def test_an_anthropic_worker_sends_its_key_and_version_header():
         upstream = TestServer(fake_provider([(200, reply)], seen))
         await upstream.start_server()
         gateway = ModelGateway([WorkerAuth("claude-api", TOKEN, ("claude",))])
+        records = []
         relay = RelayWorker(spec(str(upstream.make_url("")).rstrip("/"), worker_id="claude-api", kind="anthropic",
-                                 models=("claude",), upstream={}), gateway, SpendLedger())
+                                 models=("claude",), upstream={}), gateway, SpendLedger(),
+                            journal=lambda name, record: records.append((name, record)))
         task = asyncio.create_task(relay.run(beat_every=0.05))
-        job = await gateway.submit({"model": "claude", "messages": [{"role": "user", "content": "hi"}]}, tag="chat")
+        job = await gateway.submit({"model": "claude", "messages": [{"role": "user", "content": "hi"}],
+                                    "tools": [{"type": "function", "function": {"name": "read"}}],
+                                    "tool_choice": "required"}, tag="chat")
         result = await asyncio.wait_for(job.future, 5)
         task.cancel()
         await upstream.close()
-        return seen, result
+        return seen, result, records
 
-    seen, result = asyncio.run(scenario())
+    seen, result, records = asyncio.run(scenario())
     path, headers, body = seen[0]
     assert path == "/v1/messages" and headers["x-api-key"] == "sk-secret-key"
-    assert headers["anthropic-version"] == "2023-06-01" and body["model"] == "claude"
+    assert headers["anthropic-version"] == "2026-10-21" and body["model"] == "claude"
     assert result["choices"][0]["message"]["content"] == "OK"
+    # The forced tool was left out; the journal says so, because the model may then answer in text.
+    assert "tool_choice" not in body and [r for n, r in records if n == "spend"][0]["tool_choice_dropped"] is True
 
 
 def test_a_worker_at_its_cap_stops_taking_jobs_another_takes_them_and_the_owner_is_told_once():

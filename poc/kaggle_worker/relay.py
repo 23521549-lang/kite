@@ -31,7 +31,10 @@ import time
 from typing import Any, Callable
 
 KINDS = ("openai", "anthropic")
-ANTHROPIC_VERSION = "2023-06-01"
+# 2026-10-21 rejects temperature, top_p and top_k on every model (docs: API versions).
+ANTHROPIC_VERSION = "2026-10-21"
+# reasoning_effort (OpenAI) -> output_config.effort (Anthropic); other values are dropped.
+EFFORTS = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
 # Parameters an OpenAI-style API accepts; llama-server extras (top_k, min_p, chat_template_kwargs,
 # cache_prompt...) from Kite's aliases are dropped: OpenAI answers 400 to arguments it does not know.
 OPENAI_PARAMS = ("model", "messages", "tools", "tool_choice", "temperature", "top_p", "max_tokens",
@@ -320,9 +323,9 @@ def anthropic_body(spec: RelaySpec, body: dict[str, Any]) -> dict[str, Any]:
     }
     if any(system):
         out["system"] = "\n\n".join(s for s in system if s)
-    for key in ("temperature", "top_p"):
-        if isinstance(body.get(key), (int, float)):
-            out[key] = body[key]
+    effort = EFFORTS.get(str(body.get("reasoning_effort") or ""))
+    if effort:
+        out["output_config"] = {"effort": effort}
     stop = body.get("stop")
     if stop:
         out["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
@@ -334,11 +337,14 @@ def anthropic_body(spec: RelaySpec, body: dict[str, Any]) -> dict[str, Any]:
                          "input_schema": (t.get("function") or {}).get("parameters")
                          or {"type": "object", "properties": {}}}
                         for t in tools if isinstance(t, dict)]
-        if choice == "required":
-            out["tool_choice"] = {"type": "any"}
-        elif isinstance(choice, dict) and (choice.get("function") or {}).get("name"):
-            out["tool_choice"] = {"type": "tool", "name": choice["function"]["name"]}
+        # A forced tool is left out (= auto): Opus 5.5, Sonnet 5.5 and Fable 5.2 answer 400 to it.
+        # shortcut: Haiku 5.5 accepts it but loses it too; keep it for Haiku if a caller ever needs it.
     return out
+
+
+def forced_tool(body: dict[str, Any]) -> bool:
+    choice = body.get("tool_choice")
+    return choice == "required" or (isinstance(choice, dict) and bool((choice.get("function") or {}).get("name")))
 
 
 STOP_REASONS = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "tool_use": "tool_calls",
@@ -543,11 +549,14 @@ class RelayWorker:
                 self.ledger.release(reservation)
         elif usd:
             self.ledger.add(self.spec.worker_id, usd, self.clock())
-        self._record("spend", {"worker": self.spec.worker_id, "model": job.model,
-                               "upstream": self.spec.upstream_model(job.model), "tag": job.tag,
-                               "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                               "completion_tokens": int(usage.get("completion_tokens") or 0),
-                               "usd": round(usd, 6), "estimated": at_estimate})
+        record = {"worker": self.spec.worker_id, "model": job.model,
+                  "upstream": self.spec.upstream_model(job.model), "tag": job.tag,
+                  "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                  "completion_tokens": int(usage.get("completion_tokens") or 0),
+                  "usd": round(usd, 6), "estimated": at_estimate}
+        if self.spec.kind == "anthropic" and forced_tool(job.body):
+            record["tool_choice_dropped"] = True      # the model may answer in text where a tool was forced
+        self._record("spend", record)
         self.gateway.complete(self.spec.worker_id, job.job_id, {"status": "ok", "response": response})
         if self.ledger.over_cap(self.spec, self.clock()):
             await self.beat()             # stop taking jobs now, not at the next heartbeat
