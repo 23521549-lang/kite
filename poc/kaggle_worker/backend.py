@@ -27,7 +27,7 @@ import re
 import shutil
 import sys
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 import urllib.request
 
 from temporalio.exceptions import ApplicationError
@@ -418,19 +418,20 @@ class SandboxActivityBackend:
         # otherwise the raw lessons stay as the fallback (the lessons file is never deleted).
         from . import experience_store
 
-        lessons = memory.lessons_note(self.state_dir, task.repo_path)
         experience = experience_store.experience_note(self.state_dir, task.repo_path)
-        goal += experience if experience else lessons
+        lessons = [] if experience else memory.lessons(
+            self.state_dir, task.repo_path, goal=task.goal if self.settings.lessons_bm25 else None)
+        goal += experience or memory.lessons_block(lessons)
 
         graph = await asyncio.to_thread(sbx.code_graph, self.settings, work, root / "graph")
         context = await asyncio.to_thread(sbx.repo_context, work, goal, graph=graph)
         self._trace(task.task_id, "run_start", model=route.model_id, worker=route.worker_id, lease=route.lease_id,
                     task_type=task.task_type, instruction=short(instruction, 1000), context_chars=len(context),
                     code_map=len(graph.symbols) if graph is not None else None,
-                    lessons=lessons.count("\n- ") or None)
+                    lessons=len(lessons) or None)
         try:
             return await self._run_agent(task, route, work, root, slug, deps, patch_base, config_file, goal,
-                                         instruction, context, session_id, heartbeat, graph)
+                                         instruction, context, session_id, heartbeat, graph, lessons)
         except TaskCancelled:
             self._trace(task.task_id, "run_cancelled")
             self.journal.write("tasks", {"task_id": task.task_id, "task_type": task.task_type,
@@ -452,7 +453,8 @@ class SandboxActivityBackend:
     async def _run_agent(self, task: CodingTaskInput, route: RouteLease, work: Path, root: Path, slug: str,
                          deps: Path, patch_base: str, config_file: Path, goal: str, instruction: str,
                          context: str, session_id: str, heartbeat: Callable[[dict], None],
-                         graph: sbx.codemap.CodeGraph | None = None) -> CodingRunResult:
+                         graph: sbx.codemap.CodeGraph | None = None,
+                         lessons: Sequence[str] = ()) -> CodingRunResult:
         # The repo's .kite.yml, or the config Kite keeps for it (already validated in setup).
         settings = sbx.repo_settings(self.settings, work, memory.repo_config_path(self.state_dir, task.repo_path))
         template = sbx.quick_template(settings)
@@ -799,7 +801,8 @@ class SandboxActivityBackend:
                "verified_reason": verified_reason,
                "changed_files": changed, "lines_added": added, "lines_removed": removed,
                "context_chars": len(context), **tools, **usage, **({"cascade": cascade} if cascade else {}),
-               **({"cascade_stopped": capped} if capped else {})}
+               **({"cascade_stopped": capped} if capped else {}),
+               **({"lessons_used": list(lessons)} if lessons else {})}
         trace = read_jsonl(root / "trace.jsonl")          # the whole task, setup included
         if trace and isinstance(trace[0].get("ts"), (int, float)):
             run["wall_seconds"] = round(self.clock() - trace[0]["ts"], 1)

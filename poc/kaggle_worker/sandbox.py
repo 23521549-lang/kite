@@ -171,6 +171,9 @@ class SandboxSettings:
     cascade: tuple[str, ...] = ()
     cascade_max_seconds: float = 1800.0
     cascade_max_usd: float = 1.0
+    # A task's lessons (memory.lessons): the closest to its goal by BM25 instead of the newest. Off until
+    # the bench shows it is not worse.
+    lessons_bm25: bool = False
 
 
 @dataclass

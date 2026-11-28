@@ -61,7 +61,9 @@ def test_the_cascade_is_off_unless_listed_and_only_for_coding():
     assert (routing.cascade_max_seconds, routing.cascade_max_usd) == (1800.0, 0.5)
     raw["sandbox"] = {}
     settings = sandbox_settings_from_config(validate_config(raw))
-    assert settings.cascade == routing.cascade and settings.cascade_max_usd == 0.5
+    assert settings.cascade == routing.cascade and settings.cascade_max_usd == 0.5 and not settings.lessons_bm25
+    raw["sandbox"] = {"lessons_bm25": True}                     # item 5's switch, off by default too
+    assert sandbox_settings_from_config(validate_config(raw)).lessons_bm25
     for wrong, message in (({"cascade": {"analysis": ["qwen3.6"]}}, "only takes coding"),
                            ({"cascade": {"coding": "qwen3.6"}}, "must be a list of model IDs"),
                            ({"cascade_max_usd": -1}, "at least 0")):

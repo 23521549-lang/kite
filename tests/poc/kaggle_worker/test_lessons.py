@@ -74,6 +74,49 @@ def test_repo_memory_keeps_the_newest_lessons_per_repository(tmp_path):
     assert path and memory.lessons(state, other)[0].endswith("(t-new): Quên cập nhật README")
 
 
+def test_bm25_lessons_pick_the_closest_to_the_goal_and_failing_ones_are_proposed_for_removal(tmp_path, capsys,
+                                                                                             monkeypatch):
+    state, repo = tmp_path, tmp_path / "repo"                       # _config puts the state folder here
+    repo.mkdir()
+    for i in range(3):
+        memory.remember(state, repo, f"t{i}", f"bài học chung số {i}")
+    memory.remember(state, repo, "t-old", "Migrations: không sửa file trong thư mục migrations")
+    for i in range(12):
+        memory.remember(state, repo, f"n{i}", f"bài học sau số {i}")
+    newest = memory.lessons(state, repo)
+    assert not any("migrations" in line for line in newest)          # off: the 10 newest
+    close = memory.lessons(state, repo, goal="Thêm cột vào bảng, viết migrations")
+    assert "migrations" in close[0] and len(close) == 10            # on: the closest first, newest filling up
+    assert close[1:] == list(reversed(newest))[:9]
+    few = tmp_path / "few"
+    few.mkdir()
+    memory.remember(state, few, "t1", "một")
+    assert memory.lessons(state, few, goal="không liên quan") == memory.lessons(state, few)   # few: all of them
+    from poc.kaggle_worker import knowledge_index
+
+    def no_fts5(*_args):
+        raise knowledge_index.SearchUnavailable("no FTS5")
+
+    monkeypatch.setattr(knowledge_index, "rank", no_fts5)        # a task never fails for it: the newest instead
+    assert memory.lessons(state, repo, goal="viết migrations") == newest
+
+    # Which lessons the tasks got and how they ended: proposals only, nothing is removed.
+    lines = memory.lesson_lines(state, repo)
+    bad, good = lines[3], lines[0]
+    journal = Journal(state / "journal")
+    for i, (used, verified) in enumerate([([bad], False), ([bad], False), ([bad, good], True), ([good], True),
+                                          ([], True)]):
+        journal.write("tasks", {"task_id": f"r{i}", "repo": str(repo), "status": "finished",
+                                "lessons_used": used, "verified": verified})
+    usage = {row["lesson"]: row for row in memory.lesson_usage(state, repo)}
+    assert (usage[bad]["used"], usage[bad]["failed"], usage[bad]["propose_forget"]) == (3, 2, True)
+    assert (usage[good]["used"], usage[good]["failed"], usage[good]["propose_forget"]) == (2, 0, False)
+    assert cli.main(["--config", str(_config(tmp_path)), "memory", "show", str(repo)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["propose_forget"] == [4] and "kite memory forget" in shown["next"]
+    assert len(memory.lesson_lines(state, repo)) == 16
+
+
 def test_notifications_carry_no_code_and_never_break_a_task():
     assert notify.split_url("https://ntfy.sh/kite-abc") == ("https://ntfy.sh", "kite-abc")
     with pytest.raises(ValueError):

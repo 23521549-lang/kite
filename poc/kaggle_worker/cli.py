@@ -105,7 +105,8 @@ def _parser() -> argparse.ArgumentParser:
     notify_commands.add_parser("test", help="send a test notification")
     memory_parser = commands.add_parser("memory", help="lessons Kite keeps per repository (from your bad notes)")
     memory_commands = memory_parser.add_subparsers(dest="memory_command", required=True)
-    memory_show = memory_commands.add_parser("show", help="the lessons for one repository and their file")
+    memory_show = memory_commands.add_parser("show", help="the lessons for one repository, their file, how often "
+                                                          "tasks got each one and failed, and which to remove")
     memory_show.add_argument("repo", help="path of the repository")
     memory_forget = memory_commands.add_parser("forget", help="remove one lesson (its number in `memory show`)")
     memory_forget.add_argument("repo", help="path of the repository")
@@ -1600,9 +1601,13 @@ def _memory_command(args: argparse.Namespace) -> int:
             raise ConfigError(f"không có lưu ý số {args.number} trong {path}")
         _emit({"file": str(path), "removed": removed})
         return 0
+    usage = memory.lesson_usage(args.config.parent, args.repo)
+    proposed = [row["number"] for row in usage if row["propose_forget"]]
     _emit({"repo": str(Path(args.repo).expanduser().resolve()), "file": str(path),
            "lessons": memory.lessons(args.config.parent, args.repo, limit=1000, chars=10**9),
-           "used_in_tasks": memory.lessons(args.config.parent, args.repo)})
+           "used_in_tasks": memory.lessons(args.config.parent, args.repo), "usage": usage,
+           **({"propose_forget": proposed, "next": f"kite memory forget {args.repo} <number> (only if you agree)"}
+              if proposed else {})})
     return 0
 
 

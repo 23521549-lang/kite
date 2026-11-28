@@ -675,6 +675,7 @@ def test_backend_uses_repo_lessons_reports_cost_and_notifies_when_done(tmp_path)
     assert saved["usd"] == 0.0123
     (run,) = read_jsonl(backend.state_dir / "journal" / "tasks.jsonl")
     assert run["wall_seconds"] >= 0 and run["gpu_seconds"] == 150.0
+    assert run["lessons_used"] == memory.lesson_lines(backend.state_dir, repo) and run["verified"]
     (title, message, kw), = sent
     assert title == "Kite: task xong, test qua" and "task-cost" in message and "2.5 phút GPU" in message
     assert "average" not in message and kw["tags"] == ("white_check_mark",)       # no code, no goal text

@@ -24,9 +24,10 @@ import uuid
 from . import joblock
 from .journal import read_jsonl
 
-MEMORY_LINES = 10            # the newest lines that go into a task
+MEMORY_LINES = 10            # the lines that go into a task: the newest, or the closest to its goal
 MEMORY_CHARS = 1500
 LINE_CHARS = 400
+FORGET_MIN_USES = 3          # a lesson proposed for removal: used this often, failing more than the rest
 
 
 def repo_key(repo: str | Path) -> str:
@@ -53,28 +54,60 @@ def remember(state_dir: Path, repo: str | Path, task_id: str, text: str, *, cloc
     return path
 
 
-def lessons(state_dir: Path, repo: str | Path, *, limit: int = MEMORY_LINES, chars: int = MEMORY_CHARS) -> list[str]:
-    """The newest lessons for ``repo``, oldest first, within ``chars``."""
-    path = memory_path(state_dir, repo)
-    try:
-        lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("- ")]
-    except OSError:
-        return []
-    kept: list[str] = []
-    for line in reversed(lines[-limit:]):
-        if sum(len(x) for x in kept) + len(line) > chars:
+def lessons(state_dir: Path, repo: str | Path, *, goal: str | None = None, limit: int = MEMORY_LINES,
+            chars: int = MEMORY_CHARS) -> list[str]:
+    """The lessons a task on ``repo`` gets, within ``chars``. With ``goal`` (sandbox.lessons_bm25) and more
+    lessons than ``limit``: the ones closest to the goal first (BM25, knowledge_index.rank), the newest
+    filling up the rest; otherwise the newest, oldest first."""
+    lines = lesson_lines(state_dir, repo)
+    order = list(range(len(lines) - 1, -1, -1))                      # newest first
+    relevant = goal is not None and len(lines) > limit
+    if relevant:
+        from .knowledge_index import SearchUnavailable, rank
+
+        try:
+            close = rank([line.split("): ", 1)[-1] for line in lines], goal, limit)
+            order = close + [i for i in order if i not in close]
+        except SearchUnavailable:                  # SQLite without FTS5: the newest, as with the switch off
+            relevant = False
+    kept: list[int] = []
+    for i in order[:limit]:
+        if sum(len(lines[k]) for k in kept) + len(lines[i]) > chars:
             break
-        kept.insert(0, line)
-    return kept
+        kept.append(i)
+    return [lines[i] for i in (kept if relevant else sorted(kept))]
 
 
-def lessons_note(state_dir: Path, repo: str | Path) -> str:
+def lessons_block(found: list[str]) -> str:
     """The block a task's goal gets, or "" when there is nothing to remember."""
-    found = lessons(state_dir, repo)
     if not found:
         return ""
     return ("\n\nLưu ý từ người dùng ở các task trước trên repo này (nhận xét khi kết quả chưa đạt; làm theo, "
             "trừ khi yêu cầu ở trên nói khác):\n" + "\n".join(found))
+
+
+def lessons_note(state_dir: Path, repo: str | Path) -> str:
+    return lessons_block(lessons(state_dir, repo))
+
+
+def lesson_usage(state_dir: Path, repo: str | Path, *, min_uses: int = FORGET_MIN_USES) -> list[dict]:
+    """Each lesson of ``repo`` (numbered as `kite memory forget` counts them) with the finished tasks that
+    got it (the journal's ``lessons_used``) and how many of them were not verified. A lesson used at least
+    ``min_uses`` times whose tasks failed at least half the time, and more often than the repository's
+    other tasks, is proposed for removal: only the owner removes it."""
+    key = repo_key(repo)
+    runs = [r for r in read_jsonl(Path(state_dir) / "journal" / "tasks.jsonl")
+            if r.get("status") == "finished" and r.get("repo") and repo_key(r["repo"]) == key]
+    report = []
+    for number, line in enumerate(lesson_lines(state_dir, repo), 1):
+        used = [r for r in runs if line in (r.get("lessons_used") or [])]
+        others = [r for r in runs if line not in (r.get("lessons_used") or [])]
+        failed = sum(not r.get("verified") for r in used)
+        baseline = sum(not r.get("verified") for r in others) / len(others) if others else 0.0
+        report.append({"number": number, "lesson": line, "used": len(used), "failed": failed,
+                       "propose_forget": len(used) >= min_uses and failed * 2 >= len(used)
+                       and failed / len(used) > baseline})
+    return report
 
 
 def repo_of_task(state_dir: Path, task_id: str) -> str | None:
