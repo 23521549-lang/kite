@@ -6,7 +6,8 @@ SHA-256 and stats there, and gets a short-lived code per action. The code is bou
 (action, task_id, patch_sha256), expires after 15 minutes and is consumed by the first successful
 use. Only the code's SHA-256 digest is kept on disk (``<state>/confirmations.json``, mode 0600),
 so reading the state directory does not hand out usable codes. The lead model cannot mint codes:
-issuing one is a CLI action, not an MCP tool.
+issuing one is a CLI action (or the web page's, behind a fresh password + 2FA, once the owner turned
+that on with ``kite tasks web-codes on``), never an MCP tool.
 """
 
 from __future__ import annotations
@@ -67,6 +68,27 @@ def issue_code(state_dir: Path, action: str, task_id: str, patch_hash: str, *,
                                   "created_at": now, "expires_at": now + CODE_TTL_SECONDS, "used": False}
         _save(state_dir, records)
     return code
+
+
+def issue_task_codes(state_dir: Path, task_id: str, *, clock=time.time) -> dict:
+    """What the owner sees before approving a finished task: its patch's hash and stats, and one
+    code per action. The same answer for `kite tasks confirm` and the web page's step-up."""
+    from .backend import task_slug
+
+    patch_path = Path(state_dir) / "tasks" / task_slug(task_id) / "result.patch"
+    if not patch_path.is_file() or patch_path.stat().st_size == 0:
+        raise ConfirmError(f"task {task_id} chưa có patch kết quả ở {patch_path}")
+    patch = patch_path.read_bytes()
+    digest = patch_sha256(patch)
+    lines = patch.decode("utf-8", errors="replace").splitlines()
+    files = [line.split(" b/", 1)[-1] for line in lines if line.startswith("diff --git ")]
+    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    return {"task_id": task_id, "patch_sha256": digest, "patch_file": str(patch_path),
+            "files": files, "lines": f"+{added}/-{removed}",
+            "apply_code": issue_code(state_dir, "apply", task_id, digest, clock=clock),
+            "commit_code": issue_code(state_dir, "commit", task_id, digest, clock=clock),
+            "expires_in_minutes": CODE_TTL_SECONDS // 60}
 
 
 def _record(state_dir: Path, code: str) -> tuple[dict, dict]:

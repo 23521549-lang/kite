@@ -160,6 +160,9 @@ def _parser() -> argparse.ArgumentParser:
         "confirm", help="show a finished task's patch hash and mint the one-time codes the chat needs "
                         "for apply_result / commit_result (15 minutes, single use)")
     tasks_confirm.add_argument("task_id")
+    tasks_web = tasks_commands.add_parser(
+        "web-codes", help="let the web page mint those codes too, after a fresh password + 2FA (default off)")
+    tasks_web.add_argument("state", choices=("on", "off"))
     update = commands.add_parser("update", help="update Kite on this machine: git pull, run the tests, restart the "
                                                 "services (the old commit comes back if the tests fail)")
     update.add_argument("--yes", action="store_true", help="do it (default: only show what is new)")
@@ -1543,28 +1546,31 @@ def _notify_command(args: argparse.Namespace) -> int:
 
 def _tasks_confirm(args: argparse.Namespace) -> int:
     """The owner's side of the apply/commit gate: show the patch's hash and stats, then mint the
-    one-time codes. Run by the person in their own terminal — never by the chat model."""
+    one-time codes. Run by the person in their own terminal — never by the chat model. `web-codes`
+    lets the web page mint them too, behind a fresh password + 2FA (off until the owner turns it on
+    here, on the machine: a switch the web could flip itself would protect nothing)."""
     from . import confirm
-    from .backend import task_slug
 
-    state_dir = args.config.parent
-    root = state_dir / "tasks" / task_slug(args.task_id)
-    patch_path = root / "result.patch"
-    if not patch_path.is_file() or patch_path.stat().st_size == 0:
-        raise ConfigError(f"task {args.task_id} chưa có patch kết quả ở {patch_path}")
-    patch = patch_path.read_bytes()
-    digest = confirm.patch_sha256(patch)
-    text = patch.decode("utf-8", errors="replace")
-    files = [line.split(" b/", 1)[-1] for line in text.splitlines() if line.startswith("diff --git ")]
-    added = sum(1 for line in text.splitlines() if line.startswith("+") and not line.startswith("+++"))
-    removed = sum(1 for line in text.splitlines() if line.startswith("-") and not line.startswith("---"))
-    _emit({"task_id": args.task_id, "patch_sha256": digest, "patch_file": str(patch_path),
-           "files": files, "lines": f"+{added}/-{removed}",
-           "apply_code": confirm.issue_code(state_dir, "apply", args.task_id, digest),
-           "commit_code": confirm.issue_code(state_dir, "commit", args.task_id, digest),
-           "expires_in_minutes": confirm.CODE_TTL_SECONDS // 60,
-           "note": "mỗi mã dùng 1 lần cho đúng thao tác của nó; đưa mã cho chat sau khi bạn đã xem patch "
-                   "và đối chiếu patch_sha256 với task_result"})
+    if args.tasks_command == "web-codes":
+        import yaml
+
+        raw = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+        if args.state == "on":
+            raw["web"] = {"confirm_codes": True}     # the web section has no other key
+        else:
+            raw.pop("web", None)
+        backup = _save_config(args.config, raw)
+        _emit({"web_confirm_codes": args.state, "backup": str(backup),
+               "note": ("trang web cấp mã apply/commit sau khi nhập lại mật khẩu + mã 2FA; mỗi lần cấp có "
+                        "trong nhật ký web" if args.state == "on" else
+                        "mã apply/commit chỉ còn cấp bằng `kite tasks confirm` trên máy")})
+        return 0
+    try:
+        report = confirm.issue_task_codes(args.config.parent, args.task_id)
+    except confirm.ConfirmError as exc:
+        raise ConfigError(str(exc)) from exc
+    _emit({**report, "note": "mỗi mã dùng 1 lần cho đúng thao tác của nó; đưa mã cho chat sau khi bạn đã xem "
+                             "patch và đối chiếu patch_sha256 với task_result"})
     return 0
 
 

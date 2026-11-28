@@ -1,4 +1,19 @@
-import { Alert, Badge, Button, Card, Group, Stack, Tabs, Text, Timeline } from '@mantine/core'
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Code,
+  CopyButton,
+  Group,
+  Modal,
+  PasswordInput,
+  Stack,
+  Tabs,
+  Text,
+  TextInput,
+  Timeline,
+} from '@mantine/core'
 import { get, post } from '../api'
 import { ConfirmButton, DiffView, Empty, JsonView, KeyValue, Loading, StateBadge } from '../components/common'
 import { go } from '../router'
@@ -14,11 +29,23 @@ export type Detail = {
   environment_id?: string | null
   chat_session_id?: string | null
   last_apply_error?: { code: string; head: string; failed_files: string[]; at: number; task_id: string } | null
+  confirm_codes_on_web?: boolean
+}
+
+// What POST /api/tasks/{id}/confirm-codes answers (confirm.issue_task_codes).
+type Codes = {
+  patch_sha256: string
+  files: string[]
+  lines: string
+  apply_code: string
+  commit_code: string
+  expires_in_minutes: number
 }
 
 export default function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged: () => void }) {
   const t = useT()
   const [rerunning, setRerunning] = useState(false)
+  const [minted, setMinted] = useState<{ taskId: string; codes: Codes } | null>(null)
   const { data, error, reload } = useLoad(
     () => get<Detail>(`/api/tasks/${encodeURIComponent(taskId)}`),
     [taskId],
@@ -62,6 +89,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
   const applyError = data.last_apply_error
   const showApplyError = applyError?.code === 'apply_conflict'
   const patch = patchText.data ?? ''
+  const codes = minted?.taskId === taskId ? minted.codes : null    // never another task's codes
   return (
     <Stack>
       <Card withBorder>
@@ -151,6 +179,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
               askCode
               codeLabel={t('tasks.detail.apply-code-label')}
               codePlaceholder={t('tasks.detail.apply-code-placeholder')}
+              codeDefault={codes?.apply_code}
               confirmLabel={t('tasks.detail.apply')}
               onConfirm={(_text, code) => act('apply', { confirmation_code: code ?? '' }, t('tasks.detail.applied'))}
             />
@@ -171,12 +200,14 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
               askCode
               codeLabel={t('tasks.detail.commit-code-label')}
               codePlaceholder={t('tasks.detail.commit-code-placeholder')}
+              codeDefault={codes?.commit_code}
               confirmLabel={t('tasks.detail.commit-button')}
               onConfirm={(message, code) =>
                 act('commit', { message, confirmation_code: code ?? '' }, t('tasks.detail.committed'))
               }
             />
           ) : null}
+          {done && patch && data.confirm_codes_on_web ? <WebCodes taskId={taskId} onCodes={(c) => setMinted({ taskId, codes: c })} /> : null}
           {running ? (
             <>
               <Button size="xs" variant="light" onClick={() => act('pause', {}, t('tasks.detail.paused'))}>
@@ -235,6 +266,20 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
             </>
           ) : null}
         </Group>
+        {codes ? (
+          <Alert color="teal" mt="sm" title={t('tasks.detail.web-codes-shown', { minutes: codes.expires_in_minutes })} withCloseButton onClose={() => setMinted(null)}>
+            <Stack gap={6}>
+              <Text size="sm" style={{ wordBreak: 'break-all' }}>
+                {t('tasks.detail.web-codes-patch', { sha: codes.patch_sha256, lines: codes.lines, files: codes.files.join(', ') })}
+              </Text>
+              <CodeLine label={t('tasks.detail.apply-code-label')} value={codes.apply_code} />
+              <CodeLine label={t('tasks.detail.commit-code-label')} value={codes.commit_code} />
+              <Text size="xs" c="dimmed">
+                {t('tasks.detail.web-codes-note')}
+              </Text>
+            </Stack>
+          </Alert>
+        ) : null}
       </Card>
       {showApplyError && applyError ? (
         <Alert color="red" title={t('tasks.detail.apply-error-title')}>
@@ -367,5 +412,89 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
         </Tabs.Panel>
       </Tabs>
     </Stack>
+  )
+}
+
+// The owner proves both factors again; the codes come back once and are never stored by the page.
+function WebCodes({ taskId, onCodes }: { taskId: string; onCodes: (codes: Codes) => void }) {
+  const t = useT()
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [password, setPassword] = useState('')
+  const [code, setCode] = useState('')
+  const close = () => {
+    setOpen(false)
+    setPassword('')
+    setCode('')
+  }
+  return (
+    <>
+      <Button size="xs" variant="light" onClick={() => setOpen(true)}>
+        {t('tasks.detail.web-codes')}
+      </Button>
+      <Modal opened={open} onClose={close} title={t('tasks.detail.web-codes-title')} centered>
+        <Stack gap="xs">
+          <Text size="sm">{t('tasks.detail.web-codes-message')}</Text>
+          <PasswordInput
+            label={t('settings.totp.password')}
+            value={password}
+            onChange={(e) => setPassword(e.currentTarget.value)}
+            autoComplete="current-password"
+          />
+          <TextInput
+            label={t('settings.totp.current-code')}
+            value={code}
+            onChange={(e) => setCode(e.currentTarget.value)}
+            maxLength={6}
+            inputMode="numeric"
+            autoComplete="one-time-code"
+          />
+          <Group justify="flex-end">
+            <Button variant="default" onClick={close}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              loading={busy}
+              disabled={!password || code.length !== 6}
+              onClick={async () => {
+                setBusy(true)
+                try {
+                  const res = await attempt(() =>
+                    post<Codes>(`/api/tasks/${encodeURIComponent(taskId)}/confirm-codes`, { password, code }),
+                  )
+                  if (res) {
+                    onCodes(res)
+                    close()
+                  }
+                } finally {
+                  setBusy(false)
+                }
+              }}
+            >
+              {t('tasks.detail.web-codes-get')}
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+    </>
+  )
+}
+
+function CodeLine({ label, value }: { label: string; value: string }) {
+  const t = useT()
+  return (
+    <Group gap="xs" wrap="nowrap">
+      <Text size="sm" style={{ minWidth: 0 }}>
+        {label}:
+      </Text>
+      <Code>{value}</Code>
+      <CopyButton value={value}>
+        {({ copied, copy }) => (
+          <Button size="compact-xs" variant="light" onClick={copy}>
+            {copied ? t('settings.totp.copied') : t('settings.totp.copy')}
+          </Button>
+        )}
+      </CopyButton>
+    </Group>
   )
 }

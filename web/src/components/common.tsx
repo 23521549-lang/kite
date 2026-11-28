@@ -158,6 +158,7 @@ export function ConfirmButton({
   askCode,
   codeLabel,
   codePlaceholder,
+  codeDefault = '',
   color,
   ...props
 }: {
@@ -172,6 +173,7 @@ export function ConfirmButton({
   askCode?: boolean
   codeLabel?: string
   codePlaceholder?: string
+  codeDefault?: string
 } & ButtonProps) {
   const t = useT()
   const [open, setOpen] = useState(false)
@@ -185,7 +187,7 @@ export function ConfirmButton({
         {...props}
         onClick={() => {
           setText(textDefault)
-          setCode('')
+          setCode(codeDefault)
           setOpen(true)
         }}
       >

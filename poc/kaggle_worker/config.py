@@ -388,6 +388,8 @@ class KiteConfig:
     # Shell of the chat's lead agent, which runs on the host: "deny" (its work goes through Kite's tools),
     # or "ask" (each command waits for approval; mcp_server.LEAD_BASH_PERMISSION).
     lead_shell: str = "deny"
+    # The web page may mint the apply/commit codes behind a fresh password + 2FA (`kite tasks web-codes on`).
+    web_confirm_codes: bool = False
 
 
 @dataclass(frozen=True)
@@ -547,9 +549,13 @@ def validate_config(raw: Any, *, known_adapters: set[str] | None = None) -> Kite
     gateway = _validate_gateway(root.get("gateway", {}))
     _check_meta_efforts(providers, gateway)
     sandbox = _validate_sandbox(root.get("sandbox"))
+    web = _mapping(root.get("web", {}), "web")
+    if set(web) - {"confirm_codes"} or not isinstance(web.get("confirm_codes", False), bool):
+        raise ConfigError("web accepts only confirm_codes: true or false")
     return KiteConfig(1, endpoint, queue, executable, host, port, checkout, harness_cli,
                       tuple(providers), routing=routing, gateway=gateway, sandbox=sandbox,
-                      notify=_validate_notify(root.get("notify", {})), lead_shell=lead_shell)
+                      notify=_validate_notify(root.get("notify", {})), lead_shell=lead_shell,
+                      web_confirm_codes=web.get("confirm_codes", False))
 
 
 def _check_meta_efforts(providers, gateway: "GatewayConfig") -> None:
@@ -972,4 +978,5 @@ def redact_config(config: KiteConfig) -> dict[str, Any]:
                     "heartbeat_timeout_seconds": config.gateway.heartbeat_timeout_seconds,
                     "aliases": config.gateway.aliases},
         "sandbox": sandbox,
+        "web": {"confirm_codes": config.web_confirm_codes},
     }

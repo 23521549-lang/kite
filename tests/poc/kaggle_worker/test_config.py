@@ -39,6 +39,17 @@ def test_rejects_malformed_provider_fields(field, value):
         validate_config(raw)
 
 
+def test_the_web_section_takes_only_the_confirm_codes_switch():
+    raw = valid_config()
+    assert validate_config(raw).web_confirm_codes is False             # off unless the owner turns it on
+    raw["web"] = {"confirm_codes": True}
+    assert validate_config(raw).web_confirm_codes is True
+    for wrong in ({"confirm_code": True}, {"confirm_codes": "yes"}):
+        raw["web"] = wrong
+        with pytest.raises(ConfigError, match="web accepts only confirm_codes"):
+            validate_config(raw)
+
+
 def test_rejects_unknown_adapter_and_missing_secret_reference():
     raw = valid_config()
     raw["providers"][0]["adapter"] = "mystery"

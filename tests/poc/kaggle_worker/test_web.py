@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -555,8 +556,9 @@ def test_apply_and_commit_forward_the_code_and_fail_closed_without_it(site):
 
 
 def test_apply_commit_end_to_end_with_real_codes(tmp_path):
-    """Hợp nhất web + ops thật: mã do `kite tasks confirm` cấp (issue_code)
-    đi qua endpoint web rồi áp/commit được; mã thiếu/sai/dùng lại đều rớt 400.
+    """Hợp nhất web + ops thật: mã do `kite tasks confirm` cấp (issue_code) và mã
+    trang web cấp sau mật khẩu + 2FA đi qua endpoint web rồi áp/commit được;
+    mã thiếu/sai/dùng lại đều rớt 400.
     Đây là test duy nhất đi hết đường UI → endpoint → _check_confirmation
     với mã thật (test trên chỉ bắt chước luật kiểm bằng stub)."""
     from tests.poc.kaggle_worker.test_mcp_server import FakeClient, finished_task, make_ops, make_repo, owner_code
@@ -568,10 +570,11 @@ def test_apply_commit_end_to_end_with_real_codes(tmp_path):
     ops = make_ops(tmp_path, client)
     task_id = finished_task(tmp_path, client, ops, repo, head)
     raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
+    raw["web"] = {"confirm_codes": True}
     (tmp_path / "secrets" / "worker_token_kaggle-han").write_text("w" * 32 + "\n")
-    config_path = tmp_path / "config.json"
+    config_path = ops.state_dir / "config.json"          # as on the machine: the state folder holds the config
     config_path.write_text(json.dumps(raw))
-    clock = {"now": NOW}
+    clock = {"now": time.time()}            # the real ops check codes against the real clock
     store = Store(connect(sqlite_url(tmp_path / "web.sqlite3")), clock=lambda: clock["now"])
     store.migrate()
     sealer = sec.Sealer(tmp_path / "secrets" / "web_key")
@@ -595,13 +598,78 @@ def test_apply_commit_end_to_end_with_real_codes(tmp_path):
     # Mã đã dùng không dùng lại được.
     reused = web.post(apply_url, headers=headers, json={"confirmation_code": apply_code})
     assert reused.status_code == 400 and "đã được dùng" in reused.json()["error"]
-    # Mã commit (khác mã áp) thì commit được đúng các file của patch.
+    # Mã commit (khác mã áp), lấy trên web sau mật khẩu + 2FA, thì commit được đúng các file của patch.
+    clock["now"] += 30
+    minted = web.post(f"/api/tasks/{task_id}/confirm-codes", headers=headers,
+                      json={"password": PASSWORD, "code": code(clock)})
+    assert minted.status_code == 200, minted.text
     committed = web.post(commit_url, headers=headers,
-                         json={"message": "Apply calc fix",
-                               "confirmation_code": owner_code(ops, "commit", task_id)})
+                         json={"message": "Apply calc fix", "confirmation_code": minted.json()["commit_code"]})
     assert committed.status_code == 200 and committed.json()["committed"] is True
     assert subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
                           capture_output=True, text=True).stdout.strip() != head
+
+
+def finished_patch(site, task_id="chat-1"):          # FakeOps resolves every task to chat-1
+    from poc.kaggle_worker.backend import task_slug
+
+    root = site["path"] / "tasks" / task_slug(task_id)
+    root.mkdir(parents=True)
+    (root / "result.patch").write_text("diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n"
+                                       "@@ -1 +1 @@\n-x = 1\n+x = 2\n")
+    return task_id, root / "result.patch"
+
+
+def test_the_web_mints_apply_commit_codes_only_when_turned_on_and_behind_both_factors(site, capsys):
+    from poc.kaggle_worker import confirm
+
+    headers = signed_in(site)
+    client, clock, state = site["client"], site["clock"], site["path"]
+    task_id, patch = finished_patch(site)
+    url = f"/api/tasks/{task_id}/confirm-codes"
+    clock["now"] += 30
+    off = client.post(url, headers=headers, json={"password": PASSWORD, "code": code(clock)})
+    assert off.status_code == 403 and "web-codes on" in off.json()["error"]
+    assert not (state / "confirmations.json").exists()
+    assert cli.main(["--config", str(site["config"]), "tasks", "web-codes", "on"]) == 0
+    assert json.loads(capsys.readouterr().out)["web_confirm_codes"] == "on"
+    assert client.get("/api/settings").json()["confirm_codes_on_web"] is True
+    bad = client.post(url, headers=headers, json={"password": PASSWORD, "code": code(clock, 5)})
+    assert bad.status_code == 403 and not (state / "confirmations.json").exists()
+    ok = client.post(url, headers=headers, json={"password": PASSWORD, "code": code(clock)})
+    assert ok.status_code == 200, ok.text
+    shown, digest, now = ok.json(), confirm.patch_sha256(patch.read_bytes()), lambda: clock["now"]
+    assert shown["patch_sha256"] == digest and shown["files"] == ["calc.py"] and shown["lines"] == "+1/-1"
+    confirm.check_code(state, "apply", task_id, digest, shown["apply_code"], clock=now)
+    confirm.check_code(state, "commit", task_id, digest, shown["commit_code"], clock=now)
+    with pytest.raises(confirm.ConfirmError, match="không khớp"):
+        confirm.check_code(state, "commit", task_id, digest, shown["apply_code"], clock=now)
+    with pytest.raises(confirm.ConfirmError, match="hết hạn"):
+        confirm.check_code(state, "apply", task_id, digest, shown["apply_code"], clock=lambda: clock["now"] + 901)
+    # The 2FA code is spent: the same one mints nothing more.
+    assert client.post(url, headers=headers, json={"password": PASSWORD, "code": code(clock)}).status_code == 403
+    rows = [r for r in site["store"].audit_rows() if r["action"] == "confirm_codes"]
+    assert len(rows) == 4 and [r["detail"] for r in rows if r["ok"]] == [{"patch_sha256": digest}]
+    audit_text = json.dumps(site["store"].audit_rows())
+    assert shown["apply_code"] not in audit_text and shown["commit_code"] not in audit_text
+    assert cli.main(["--config", str(site["config"]), "tasks", "web-codes", "off"]) == 0
+    clock["now"] += 30
+    assert client.post(url, headers=headers, json={"password": PASSWORD, "code": code(clock)}).status_code == 403
+
+
+def test_wrong_guesses_for_the_web_codes_lock_the_account(site):
+    headers = signed_in(site)
+    task_id, _patch = finished_patch(site)
+    assert cli.main(["--config", str(site["config"]), "tasks", "web-codes", "on"]) == 0
+    url = f"/api/tasks/{task_id}/confirm-codes"
+    for _ in range(5):
+        site["clock"]["now"] += 30
+        assert site["client"].post(url, headers=headers,
+                                   json={"password": "sai-mat-khau", "code": code(site["clock"])}).status_code == 403
+    site["clock"]["now"] += 30
+    assert site["client"].post(url, headers=headers,
+                               json={"password": PASSWORD, "code": code(site["clock"])}).status_code == 429
+    assert not (site["path"] / "confirmations.json").exists()
 
 
 def test_task_detail_returns_trace_and_persistent_apply_error(site):

@@ -64,6 +64,10 @@ export default function Settings() {
                       t('settings.machine.ntfy-off')
                     ),
                   ],
+                  [
+                    t('settings.machine.web-codes'),
+                    s.confirm_codes_on_web ? t('settings.machine.web-codes-on') : t('settings.machine.web-codes-off'),
+                  ],
                 ]}
               />
             )}

@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -252,7 +253,8 @@ class PasswordIn(BaseModel):
     code: str = Field(max_length=12)
 
 
-class TotpBeginIn(BaseModel):
+class ReauthIn(BaseModel):
+    """A fresh password + the current 2FA code (a new 2FA key, or the apply/commit codes)."""
     password: str = Field(max_length=200)
     code: str = Field(max_length=12)
 
@@ -705,7 +707,7 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
         return {"ok": True, "other_sessions_closed": dropped}
 
     @app.post("/api/auth/totp/begin")
-    async def totp_begin(body: TotpBeginIn, request: Request):
+    async def totp_begin(body: ReauthIn, request: Request):
         session = auth(request)
         counter = await asyncio.to_thread(check_second_factor, session, body.password, body.code)
         secret = sec.new_totp_secret()
@@ -912,6 +914,7 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
         report["environment_id"] = report["status"].get("environment_id")
         report["chat_session_id"] = report["status"].get("chat_session_id")
         report["last_apply_error"] = report["status"].get("last_apply_error")
+        report["confirm_codes_on_web"] = ctx.config().web_confirm_codes
         from ..journal import show_task
         from ..backend import task_slug
 
@@ -981,6 +984,39 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
         # body cũ không bị 422 trước khi tới được ops.
         code = body.confirmation_code if body is not None else ""
         return await task_action(request, task_id, "apply_result", code, audited=True)
+
+    # One at a time, so the same 2FA code cannot pass twice at once. shortcut: per process, right for the
+    # one `kite web serve` process; several processes would need the check-and-store in the database.
+    step_up = threading.Lock()
+
+    @app.post("/api/tasks/{task_id}/confirm-codes")
+    async def task_confirm_codes(task_id: str, body: ReauthIn, request: Request):
+        """The apply/commit codes of `kite tasks confirm`, on the web behind a fresh password + 2FA.
+        Off until the owner runs `kite tasks web-codes on` on the machine. The audit keeps the patch
+        hash, never a code."""
+        from .. import confirm
+
+        session = auth(request)
+
+        def mint() -> dict:
+            if not ctx.config().web_confirm_codes:
+                raise HTTPException(403, "trang web chưa được cấp mã apply/commit: chủ máy bật bằng "
+                                         "`kite tasks web-codes on`, hoặc lấy mã bằng `kite tasks confirm` trên máy")
+            resolved = ctx.ops().resolve(task_id)        # the ID apply/commit will check the code against
+            with step_up:
+                counter = check_second_factor(session, body.password, body.code)
+                ctx.store.update_user(session.user.id, totp_last=counter)
+            return confirm.issue_task_codes(ctx.state_dir, resolved, clock=ctx.clock)
+
+        try:
+            report = await asyncio.to_thread(mint)
+        except (HTTPException, KiteToolError, confirm.ConfirmError) as exc:
+            audit(session, "confirm_codes", task_id, False, {"error": str(getattr(exc, "detail", exc))[:300]})
+            if isinstance(exc, confirm.ConfirmError):
+                raise HTTPException(409, str(exc)) from exc
+            raise
+        audit(session, "confirm_codes", report["task_id"], detail={"patch_sha256": report["patch_sha256"]})
+        return report
 
     @app.post("/api/tasks/{task_id}/rerun")
     async def task_rerun(task_id: str, request: Request):
@@ -1795,7 +1831,7 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
                        "date": os.environ.get("KITE_VERSION_DATE", "")}
         return {"ntfy": bool(config.notify.ntfy), "gateway": {"host": config.gateway.host, "port": config.gateway.port,
                                                              "public_url": config.gateway.public_url},
-                "version": version, "state_dir": str(ctx.state_dir),
+                "version": version, "state_dir": str(ctx.state_dir), "confirm_codes_on_web": config.web_confirm_codes,
                 "chat_preferences": (await ctx.ops().memory_show(""))["chat"]}
 
     @app.post("/api/settings/ntfy/test")
