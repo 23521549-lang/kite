@@ -142,6 +142,9 @@ def test_anthropic_requests_and_answers_are_translated():
     # Current Claude models answer 400 to sampling parameters and to a forced tool: neither is sent.
     assert not {"temperature", "top_p", "top_k", "tool_choice"} & set(out)
     assert out["output_config"] == {"effort": "low"}                 # OpenAI's "minimal" is Claude's "low"
+    assert out["cache_control"] == {"type": "ephemeral"}             # automatic caching, 5 minutes
+    hour = anthropic_body(spec("https://api.anthropic.com", kind="anthropic", cache_ttl="1h"), body)
+    assert hour["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
     for effort, sent in (("xhigh", {"effort": "xhigh"}), ("none", None), (None, None)):
         assert anthropic_body(spec("https://api.anthropic.com", kind="anthropic"),
                               {**body, "reasoning_effort": effort}).get("output_config") == sent
@@ -179,6 +182,8 @@ def test_cache_reads_and_writes_are_priced_apart_and_unset_prices_err_high():
         (10000 * 1.25 + 100 * 4.25) / 1e6)
     plain = spec("https://api.anthropic.com", kind="anthropic", price_in=4.0, price_out=20.0)
     assert plain.cost({"prompt_tokens": 1000, "cache_creation_input_tokens": 1000}) == pytest.approx(1000 * 5 / 1e6)
+    hour = spec("https://api.anthropic.com", kind="anthropic", price_in=4.0, price_out=20.0, cache_ttl="1h")
+    assert hour.cost({"prompt_tokens": 1000, "cache_creation_input_tokens": 1000}) == pytest.approx(1000 * 8 / 1e6)
     assert plain.cost({"prompt_tokens": 10, "prompt_tokens_details": None}) == pytest.approx(10 * 4 / 1e6)
     assert plain.cost(None) == 0.0
     # The hold before a call assumes the whole prompt may be written to the cache.
@@ -515,8 +520,14 @@ def test_relay_providers_in_the_config(tmp_path):
     raw["providers"][-1] = relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={})
     [relay] = relay_specs(validate_config(raw))
     assert (relay.stream, relay.max_tokens) == (True, 32768)       # Claude: thinking counts as output
-    raw["providers"][-1] = relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={}, stream=False)
-    assert relay_specs(validate_config(raw))[0].stream is False
+    raw["providers"][-1] = relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={}, stream=False,
+                                          cache_ttl="1h")
+    [relay] = relay_specs(validate_config(raw))
+    assert (relay.stream, relay.cache_ttl) == (False, "1h")
+    for bad in ({"kind": "anthropic", "base_url": None, "upstream": {}, "cache_ttl": "2h"}, {"cache_ttl": "1h"}):
+        raw["providers"][-1] = relay_provider(tmp_path, **bad)
+        with pytest.raises(ConfigError, match="cache_ttl is 5m or 1h"):
+            validate_config(raw)
     for bad, message in (({"base_url": "http://openrouter.ai/v1"}, "must use https"),
                          ({"price": {"input": 1, "cached": -1}}, "non-negative"),
                          ({"price": {"input": 1, "cache_read": 1}}, "price takes input/output/cached/cache_write"),

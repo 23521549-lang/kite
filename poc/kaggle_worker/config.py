@@ -86,6 +86,7 @@ class RelayConfig:
     max_tokens: int = 8192               # ceiling for one answer; sizes the spend reservation (relay.py)
     price_cached: float | None = None    # USD per million prompt tokens read from the cache (None: input)
     price_cache_write: float | None = None   # per million written to it (None: Anthropic's 1.25x input)
+    cache_ttl: str = "5m"                # Anthropic prompt cache: 5m, or 1h (writes cost 2x input)
 
 
 POD_PROVIDERS = ("runpod",)
@@ -129,7 +130,7 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
 
     r = _mapping(raw, where)
     unknown = set(r) - {"kind", "base_url", "upstream", "price", "caps", "timeout_seconds", "stream", "pod",
-                        "max_tokens", "allow_training_on_my_data"}
+                        "max_tokens", "allow_training_on_my_data", "cache_ttl"}
     if unknown:
         raise ConfigError(f"{where} has unsupported fields: {', '.join(sorted(unknown))}")
     kind = r.get("kind")
@@ -195,10 +196,13 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
     max_tokens = r.get("max_tokens", 32768 if kind == "anthropic" else 8192)
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or not 16 <= max_tokens <= 1_000_000:
         raise ConfigError(f"{where}.max_tokens must be an integer between 16 and 1000000")
+    cache_ttl = r.get("cache_ttl", "5m")
+    if cache_ttl not in ("5m", "1h") or (kind != "anthropic" and "cache_ttl" in r):
+        raise ConfigError(f"{where}.cache_ttl is 5m or 1h, for Anthropic (other APIs cache by themselves)")
     return RelayConfig(kind, base_url.rstrip("/"), tuple((k, v.strip()) for k, v in upstream.items()),
                        numbers["price_in"], numbers["price_out"], numbers["daily_cap"], numbers["monthly_cap"],
                        numbers["timeout"], stream or pod is not None, pod, max_tokens,
-                       numbers["price_cached"], numbers["price_cache_write"])
+                       numbers["price_cached"], numbers["price_cache_write"], cache_ttl)
 
 
 @dataclass(frozen=True)

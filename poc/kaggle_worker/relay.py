@@ -100,6 +100,7 @@ class RelaySpec:
     price_out: float = 0.0              # USD per million completion tokens
     price_cached: float | None = None   # per million prompt tokens read from the cache; None: price_in
     price_cache_write: float | None = None   # per million written to it (Anthropic); None: see below
+    cache_ttl: str = "5m"               # Anthropic prompt cache lifetime: 5m or 1h (writes cost 1.25x or 2x)
     daily_cap: float | None = None      # USD
     monthly_cap: float | None = None    # USD
     timeout: float = 600.0
@@ -120,10 +121,12 @@ class RelaySpec:
 
     @property
     def cache_write_price(self) -> float:
-        """Unset: Anthropic's price for a 5-minute cache write, 1.25x input. Only Anthropic bills writes."""
+        """Unset: Anthropic's price for a cache write, 1.25x input (2x for an hour). Only Anthropic bills writes."""
         if self.price_cache_write is not None:
             return self.price_cache_write
-        return self.price_in * 1.25 if self.kind == "anthropic" else self.price_in
+        if self.kind != "anthropic":
+            return self.price_in
+        return self.price_in * (2.0 if self.cache_ttl == "1h" else 1.25)
 
     def cost(self, usage: dict[str, Any] | None) -> float:
         """Prompt tokens are priced by where they came from: read from the cache, written to it, or neither.
@@ -378,6 +381,9 @@ def anthropic_body(spec: RelaySpec, body: dict[str, Any]) -> dict[str, Any]:
         "messages": messages,
         "max_tokens": min(int(body.get("max_tokens") or body.get("max_completion_tokens") or 8192),
                           spec.max_tokens),
+        # Automatic prompt caching: the API puts the breakpoint on the last block it can cache, so an agent's
+        # next turn reads the conversation so far at a tenth of the input price or less (docs: prompt caching).
+        "cache_control": {"type": "ephemeral", **({"ttl": "1h"} if spec.cache_ttl == "1h" else {})},
     }
     if any(system):
         out["system"] = "\n\n".join(s for s in system if s)
@@ -778,6 +784,7 @@ def relay_specs(config) -> list[RelaySpec]:
         specs.append(RelaySpec(p.effective_worker_id, r.kind, r.base_url, key, p.model_ids, dict(r.upstream),
                                slots=p.concurrency, price_in=r.price_in, price_out=r.price_out,
                                price_cached=r.price_cached, price_cache_write=r.price_cache_write,
+                               cache_ttl=r.cache_ttl,
                                daily_cap=r.daily_cap, monthly_cap=r.monthly_cap, timeout=r.timeout,
                                stream=r.stream, pod=r.pod, max_tokens=r.max_tokens))
     return specs
