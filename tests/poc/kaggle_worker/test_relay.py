@@ -412,8 +412,33 @@ def test_the_journal_summary_shows_spend_per_worker(tmp_path):
 
 def test_openai_body_keeps_only_standard_arguments():
     body = openai_body(spec("https://x/v1"), {"model": "gpt", "messages": [], "stream": True, "min_p": 0.1,
-                                              "tools": [], "max_tokens": 9})
-    assert body == {"model": "gpt-up", "messages": [], "tools": [], "max_tokens": 9, "stream": False}
+                                              "tools": [], "max_tokens": 9, "prompt_cache_key": "kite-agent"})
+    assert body == {"model": "gpt-up", "messages": [], "tools": [], "max_tokens": 9, "stream": False,
+                    "prompt_cache_key": "kite-agent"}
+
+
+def test_a_contributor_model_needs_the_owners_consent_and_muse_refuses_no_reasoning(tmp_path):
+    raw = raw_config(tmp_path)
+    (tmp_path / "secrets" / "worker_token_kaggle-han").write_text("w" * 40 + "\n")
+    meta = {"base_url": "https://api.meta.ai/v1", "upstream": {"gpt": "muse-spark-1.3-contributor"}}
+    raw["providers"].append(relay_provider(tmp_path, **meta))
+    with pytest.raises(ConfigError, match="contributor model"):
+        validate_config(raw)
+    raw["providers"][-1] = relay_provider(tmp_path, **meta, allow_training_on_my_data="yes")
+    with pytest.raises(ConfigError, match="true or false"):
+        validate_config(raw)
+    raw["providers"][-1] = relay_provider(tmp_path, **meta, allow_training_on_my_data=True)
+    validate_config(raw)
+    raw["providers"][-1] = relay_provider(tmp_path, base_url="https://api.meta.ai/v1",
+                                          upstream={"gpt": "muse-spark-1.3"})
+    raw.setdefault("gateway", {})["aliases"] = {"gpt-quick": {"model": "gpt", "params": {"reasoning_effort": "low",
+                                                                                         "prompt_cache_key": "kite"}}}
+    validate_config(raw)
+    raw["gateway"]["aliases"]["gpt-quick"]["params"]["reasoning_effort"] = "none"
+    with pytest.raises(ConfigError, match="refuse reasoning_effort none"):
+        validate_config(raw)
+    raw["providers"][-1] = relay_provider(tmp_path)                     # OpenRouter: "none" is its business
+    validate_config(raw)
 
 
 def test_worker_add_api_and_spend_commands(tmp_path, monkeypatch, capsys):

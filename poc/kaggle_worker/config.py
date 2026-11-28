@@ -129,7 +129,7 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
 
     r = _mapping(raw, where)
     unknown = set(r) - {"kind", "base_url", "upstream", "price", "caps", "timeout_seconds", "stream", "pod",
-                        "max_tokens"}
+                        "max_tokens", "allow_training_on_my_data"}
     if unknown:
         raise ConfigError(f"{where} has unsupported fields: {', '.join(sorted(unknown))}")
     kind = r.get("kind")
@@ -165,6 +165,16 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
             raise ConfigError(f"{where}.upstream names {name}, which is not one of this provider's models")
         if not isinstance(target, str) or not target.strip() or len(target) > 200:
             raise ConfigError(f"{where}.upstream.{name} must be the provider's model name")
+    allow_training = r.get("allow_training_on_my_data", False)
+    if not isinstance(allow_training, bool):
+        raise ConfigError(f"{where}.allow_training_on_my_data must be true or false")
+    # shortcut: Meta's naming today; a contributor model named otherwise is not caught.
+    training = next((name for name in (str(upstream.get(m, m)).strip() for m in models)
+                     if name.endswith("-contributor")), None)
+    if training and not allow_training:
+        raise ConfigError(f"{where}: {training} is a contributor model: the provider may train its models on "
+                          "your prompts, code and answers. Use the standard model (without -contributor), or "
+                          "set allow_training_on_my_data: true if you agree to that")
     price = _mapping(r.get("price", {}), f"{where}.price")
     caps = _mapping(r.get("caps", {}), f"{where}.caps")
     numbers = {}
@@ -519,10 +529,23 @@ def validate_config(raw: Any, *, known_adapters: set[str] | None = None) -> Kite
         raise ConfigError("provider worker IDs must be unique")
     routing = _validate_routing(root.get("routing", {}))
     gateway = _validate_gateway(root.get("gateway", {}))
+    _check_meta_efforts(providers, gateway)
     sandbox = _validate_sandbox(root.get("sandbox"))
     return KiteConfig(1, endpoint, queue, executable, host, port, checkout, harness_cli,
                       tuple(providers), routing=routing, gateway=gateway, sandbox=sandbox,
                       notify=_validate_notify(root.get("notify", {})))
+
+
+def _check_meta_efforts(providers, gateway: "GatewayConfig") -> None:
+    """Muse models are reasoning models: Meta answers 400 to reasoning_effort "none" (use minimal or low)."""
+    from urllib.parse import urlparse
+
+    meta = {m for p in providers if p.relay is not None and urlparse(p.relay.base_url).hostname == "api.meta.ai"
+            for m in p.model_ids}
+    for name, alias in gateway.aliases.items():
+        if alias["model"] in meta and alias["params"].get("reasoning_effort") == "none":
+            raise ConfigError(f"gateway.aliases.{name}: Meta's Muse models refuse reasoning_effort none; "
+                              "use minimal or low")
 
 
 def _validate_notify(raw: Any) -> NotifyConfig:

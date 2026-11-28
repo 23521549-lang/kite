@@ -40,7 +40,7 @@ EFFORTS = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "
 OPENAI_PARAMS = ("model", "messages", "tools", "tool_choice", "temperature", "top_p", "max_tokens",
                  "max_completion_tokens", "stop", "response_format", "seed", "n", "presence_penalty",
                  "frequency_penalty", "parallel_tool_calls", "user", "logprobs", "top_logprobs",
-                 "reasoning_effort")
+                 "reasoning_effort", "prompt_cache_key")
 RETRYABLE = (408, 409, 425, 429, 500, 502, 503, 504, 529)
 # A provider that asks for a longer wait (Retry-After) is not tried again: the request fails at once and
 # the client's next one goes on, instead of holding a slot that long. shortcut: 60 s is Kite's choice.

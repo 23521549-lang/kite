@@ -11,6 +11,9 @@ from __future__ import annotations
 
 CATALOG_DATE = "2026-11-25"
 _REFERENCE = "Giá tham chiếu, cập nhật 25/11/2026 — kiểm tra lại trên trang hãng trước khi dùng."
+# Anthropic and Meta were read again for the API workers (pricing and models pages of both).
+API_WORKERS_DATE = "2026-11-27"
+_API_REFERENCE = "Giá tham chiếu, cập nhật 27/11/2026 — kiểm tra lại trên trang hãng trước khi dùng."
 
 PROVIDER_PRESETS: list[dict] = [
     {
@@ -122,11 +125,27 @@ PROVIDER_PRESETS: list[dict] = [
         "type": "anthropic",
         "base_url": "https://api.anthropic.com",
         "models": [
-            {"id": "claude-sonnet-4-5", "price_in": 3.0, "price_out": 15.0, "context": 200000},
-            {"id": "claude-opus-4-5", "price_in": 5.0, "price_out": 25.0, "context": 200000},
-            {"id": "claude-haiku-4-5", "price_in": 1.0, "price_out": 5.0, "context": 200000},
+            {"id": "claude-opus-5-5", "price_in": 4.0, "price_cached": 0.2, "price_out": 20.0, "context": 1000000},
+            {"id": "claude-sonnet-5-5", "price_in": 2.0, "price_cached": 0.1, "price_out": 10.0, "context": 1000000},
+            {"id": "claude-haiku-5-5", "price_in": 0.5, "price_cached": 0.05, "price_out": 2.5, "context": 1000000},
+            {"id": "claude-fable-5-2", "price_in": 8.0, "price_cached": 0.2, "price_out": 40.0, "context": 1000000},
         ],
-        "note": f"API riêng của Anthropic (không phải chuẩn OpenAI). {_REFERENCE}",
-        "catalog_date": CATALOG_DATE,
+        "note": "API riêng của Anthropic (không phải chuẩn OpenAI). Haiku 5.5 điền giá của prompt trên 100.000 "
+                "token (ước cao; prompt ngắn hơn rẻ hơn 5 lần). Fable 5.2 là Covered Model: Anthropic lưu dữ "
+                f"liệu 30 ngày. {_API_REFERENCE}",
+        "catalog_date": API_WORKERS_DATE,
+    },
+    {
+        "brand": "meta",
+        "label": "Meta (Muse)",
+        "type": "openai",
+        "base_url": "https://api.meta.ai/v1",
+        "models": [
+            {"id": "muse-spark-1.3", "price_in": 1.25, "price_cached": 0.15, "price_out": 4.25, "context": 1048576},
+            {"id": "muse-wonder-1.0", "price_in": 4.0, "price_cached": 0.2, "price_out": 20.0, "context": 1048576},
+        ],
+        "note": "Meta Model API (bản xem trước, tương thích OpenAI). Chỉ có model Standard: bản -contributor rẻ hơn "
+                f"nhưng Meta được dùng code của bạn để huấn luyện, Kite từ chối nó. {_API_REFERENCE}",
+        "catalog_date": API_WORKERS_DATE,
     },
 ]

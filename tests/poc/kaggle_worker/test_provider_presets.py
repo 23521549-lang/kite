@@ -16,14 +16,14 @@ from fastapi.testclient import TestClient  # noqa: E402
 from poc.kaggle_worker.web import security as sec  # noqa: E402
 from poc.kaggle_worker.web.app import WebContext, create_app  # noqa: E402
 from poc.kaggle_worker.web.db import Store, connect, sqlite_url  # noqa: E402
-from poc.kaggle_worker.web.presets import CATALOG_DATE, PROVIDER_PRESETS  # noqa: E402
+from poc.kaggle_worker.web.presets import API_WORKERS_DATE, CATALOG_DATE, PROVIDER_PRESETS  # noqa: E402
 from poc.kaggle_worker.web.workers import TYPES  # noqa: E402
 
 from tests.poc.kaggle_worker.test_launcher import raw_config  # noqa: E402
 from tests.poc.kaggle_worker.test_web import NOW, PASSWORD, SECRET, FakeGateway, FakeOps  # noqa: E402
 
 EXPECTED_BRANDS = ["openai", "deepseek", "xai", "groq", "openrouter", "together", "mistral", "gemini",
-                   "anthropic"]
+                   "anthropic", "meta"]
 
 
 # ---------------------------------------------------------------- the catalog itself
@@ -32,12 +32,26 @@ def test_every_preset_is_well_formed():
         assert preset["type"] in TYPES and preset["type"] in ("openai", "anthropic"), preset["brand"]
         assert preset["base_url"].startswith("https://"), preset["brand"]
         assert preset["label"] and preset["note"], preset["brand"]
-        assert preset["catalog_date"] == CATALOG_DATE == "2026-11-25", preset["brand"]
+        expected = API_WORKERS_DATE if preset["brand"] in ("anthropic", "meta") else CATALOG_DATE
+        assert preset["catalog_date"] == expected and CATALOG_DATE == "2026-11-25", preset["brand"]
         assert preset["models"], preset["brand"]
         for model in preset["models"]:
             assert isinstance(model["id"], str) and model["id"], preset["brand"]
             assert model["price_in"] >= 0 and model["price_out"] >= 0, (preset["brand"], model["id"])
             assert isinstance(model["context"], int) and model["context"] > 0, (preset["brand"], model["id"])
+
+
+def test_the_api_worker_presets_carry_current_models_and_cache_prices_and_no_contributor_model():
+    by_brand = {p["brand"]: p for p in PROVIDER_PRESETS}
+    claude = {m["id"]: (m["price_in"], m["price_cached"], m["price_out"]) for m in by_brand["anthropic"]["models"]}
+    assert claude == {"claude-opus-5-5": (4.0, 0.2, 20.0), "claude-sonnet-5-5": (2.0, 0.1, 10.0),
+                      "claude-haiku-5-5": (0.5, 0.05, 2.5), "claude-fable-5-2": (8.0, 0.2, 40.0)}
+    assert "30 ngày" in by_brand["anthropic"]["note"]
+    meta = by_brand["meta"]
+    assert meta["base_url"] == "https://api.meta.ai/v1" and meta["type"] == "openai"
+    assert {m["id"]: (m["price_in"], m["price_cached"], m["price_out"]) for m in meta["models"]} == {
+        "muse-spark-1.3": (1.25, 0.15, 4.25), "muse-wonder-1.0": (4.0, 0.2, 20.0)}
+    assert not any(m["id"].endswith("-contributor") for p in PROVIDER_PRESETS for m in p["models"])
 
 
 def test_brands_are_unique_and_the_expected_ones_are_all_there():
