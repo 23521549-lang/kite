@@ -42,12 +42,41 @@ OPENAI_PARAMS = ("model", "messages", "tools", "tool_choice", "temperature", "to
                  "frequency_penalty", "parallel_tool_calls", "user", "logprobs", "top_logprobs",
                  "reasoning_effort")
 RETRYABLE = (408, 409, 425, 429, 500, 502, 503, 504, 529)
+# A provider that asks for a longer wait (Retry-After) is not tried again: the request fails at once and
+# the client's next one goes on, instead of holding a slot that long. shortcut: 60 s is Kite's choice.
+MAX_RETRY_AFTER = 60.0
+# Anthropic's answers when money, not load, is the limit: retrying cannot succeed (docs: rate limits).
+SPEND_LIMIT_MESSAGES = ("You have reached your specified API usage limits",
+                        "You have reached your specified workspace API usage limits")
 
 
 class RelayError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, retry_after: float | None = None,
+                 spend_limit: str | None = None) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.retry_after = retry_after          # seconds the provider asked to wait (Retry-After)
+        self.spend_limit = spend_limit          # the provider's message when its spend limit is reached
+
+
+def http_error(status: int, text: str, headers) -> RelayError:
+    """The provider's refusal: may it be retried, after how long, and is it out of money."""
+    try:
+        error = json.loads(text).get("error")
+    except (json.JSONDecodeError, AttributeError):
+        error = None
+    error = error if isinstance(error, dict) else {}
+    details = error.get("details") if isinstance(error.get("details"), dict) else {}
+    message = str(error.get("message") or "")
+    spent = ((status == 429 and details.get("error_code") == "enforced_spend_limit_reached")
+             or (status == 400 and message.startswith(SPEND_LIMIT_MESSAGES)))
+    try:
+        wait = float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        wait = None
+    # The provider's own message, cut short; it never contains the key Kite sent.
+    return RelayError(f"HTTP {status}: {text[:300]}", retryable=status in RETRYABLE and not spent,
+                      retry_after=wait, spend_limit=message[:200] if spent else None)
 
 
 class RelayCancelled(Exception):
@@ -421,8 +450,7 @@ async def _post(session, url: str, payload: dict, headers: dict, timeout: float)
                                 timeout=aiohttp.ClientTimeout(total=timeout)) as response:
             text = await response.text()
             if response.status >= 400:
-                # The provider's own message, cut short; it never contains the key Kite sent.
-                raise RelayError(f"HTTP {response.status}: {text[:300]}", retryable=response.status in RETRYABLE)
+                raise http_error(response.status, text, response.headers)
             try:
                 return json.loads(text)
             except json.JSONDecodeError as exc:
@@ -445,8 +473,7 @@ async def _stream(session, url: str, payload: dict, headers: dict, timeout: floa
         async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(
                 total=timeout, sock_read=min(timeout, 300))) as response:
             if response.status >= 400:
-                text = await response.text()
-                raise RelayError(f"HTTP {response.status}: {text[:300]}", retryable=response.status in RETRYABLE)
+                raise http_error(response.status, await response.text(), response.headers)
             async for raw in response.content:
                 line = raw.strip()
                 if not line.startswith(b"data:"):
@@ -488,6 +515,7 @@ class RelayWorker:
         self.notify, self.journal, self.clock = notify, journal, clock
         self.retry_delay = retry_delay
         self.capped: str | None = None
+        self.provider_capped: tuple[str, str] | None = None   # (the provider's message, UTC day)
         # A rented machine is up only while Kite runs it (pods.py): no heartbeat while it is off, so the
         # gateway sees no worker for its models and may start it.
         self.available = available
@@ -504,7 +532,7 @@ class RelayWorker:
                     "version": f"relay-{self.spec.kind}"})
             return
         self.beating = True
-        reason = self.ledger.over_cap(self.spec, self.clock())
+        reason = self.ledger.over_cap(self.spec, self.clock()) or self._provider_cap()
         if reason and reason != self.capped:
             self._record("launches", {"event": "capped", "worker": self.spec.worker_id, "reason": reason})
             if self.notify:
@@ -516,6 +544,15 @@ class RelayWorker:
         await self.gateway.heartbeat(self.spec.worker_id, {
             "ready": reason is None, "loaded_model": self.spec.models[0], "slots": self.spec.slots,
             "version": f"relay-{self.spec.kind}"})
+
+    def _provider_cap(self) -> str | None:
+        """The provider's own spend limit (its console's, not Kite's): held until 00:00 UTC, so Kite tries
+        and tells the owner once a day. shortcut: raised in the console, it is used again after a restart."""
+        if self.provider_capped and self.provider_capped[1] == _day(self.clock()):
+            return (f"nhà cung cấp báo hết hạn mức chi ({self.provider_capped[0]}); Kite thử lại sau 00:00 UTC, "
+                    "hoặc ngay khi khởi động lại gateway")
+        self.provider_capped = None
+        return None
 
     async def serve(self, job, session) -> None:
         self.active += 1
@@ -557,12 +594,17 @@ class RelayWorker:
                 return                        # the gateway already dropped the job
             except RelayError as exc:
                 error = exc
-                if not exc.retryable or attempt or sent[0]:
-                    self.ledger.release(reservation)
-                    self.gateway.complete(self.spec.worker_id, job.job_id,
-                                          {"status": "error", "error": f"{self.spec.worker_id}: {exc}"})
-                    return
-                await asyncio.sleep(self.retry_delay)
+                wait = self.retry_delay if exc.retry_after is None else exc.retry_after
+                if exc.retryable and not attempt and not sent[0] and wait <= MAX_RETRY_AFTER:
+                    await asyncio.sleep(wait)
+                    continue
+                self.ledger.release(reservation)
+                self.gateway.complete(self.spec.worker_id, job.job_id,
+                                      {"status": "error", "error": f"{self.spec.worker_id}: {exc}"})
+                if exc.spend_limit:
+                    self.provider_capped = (exc.spend_limit, _day(self.clock()))
+                    await self.beat()         # stop taking jobs now and tell the owner
+                return
         else:     # pragma: no cover - the loop always breaks or returns
             raise AssertionError(error)
         usage = response.get("usage") or {}

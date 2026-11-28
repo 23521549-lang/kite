@@ -28,8 +28,8 @@ def fake_provider(answers: list, seen: list):
     """An upstream API: records each request (path, headers, JSON) and replies with the next answer."""
     async def handler(request: web.Request) -> web.Response:
         seen.append((request.path, dict(request.headers), await request.json()))
-        status, body = answers.pop(0)
-        return web.json_response(body, status=status)
+        status, body, *headers = answers.pop(0)
+        return web.json_response(body, status=status, headers=headers[0] if headers else None)
 
     app = web.Application()
     app.router.add_post("/v1/chat/completions", handler)
@@ -292,6 +292,67 @@ def test_a_retryable_error_is_tried_once_more_then_the_request_fails_with_the_wo
 
     calls, error = asyncio.run(scenario())
     assert calls == 2 and error.startswith("api: HTTP 429")
+
+
+def test_retry_after_is_followed_up_to_a_minute_and_a_longer_wait_fails_at_once():
+    async def scenario(wait: str):
+        seen = []
+        upstream = TestServer(fake_provider([(429, {"error": "slow"}, {"retry-after": wait}),
+                                             (200, openai_answer())], seen))
+        await upstream.start_server()
+        gateway = ModelGateway([WorkerAuth("api", TOKEN, ("gpt",))])
+        # retry_delay 30 s: only the provider's 0 s lets the retry come inside the test's 5 s.
+        relay = RelayWorker(spec(str(upstream.make_url("/v1"))), gateway, SpendLedger(), retry_delay=30)
+        task = asyncio.create_task(relay.run(beat_every=0.05))
+        job = await gateway.submit({"model": "gpt", "messages": []}, tag="chat")
+        try:
+            outcome = (await asyncio.wait_for(job.future, 5))["choices"][0]["message"]["content"]
+        except Exception as exc:
+            outcome = str(exc)
+        task.cancel()
+        await upstream.close()
+        return len(seen), outcome
+
+    assert asyncio.run(scenario("0")) == (2, "xin chào")
+    calls, outcome = asyncio.run(scenario("120"))
+    assert calls == 1 and outcome.startswith("api: HTTP 429")
+
+
+@pytest.mark.parametrize("status, error", [
+    (429, {"type": "rate_limit_error", "message": "You have reached your API usage limits: ...",
+           "details": {"error_code": "enforced_spend_limit_reached"}}),
+    (400, {"type": "invalid_request_error",
+           "message": "You have reached your specified workspace API usage limits. You will regain access on ..."}),
+])
+def test_the_providers_own_spend_limit_is_not_retried_and_stops_the_worker_until_tomorrow(status, error):
+    import aiohttp
+
+    async def scenario():
+        seen, told = [], []
+        now = [DAY]
+        upstream = TestServer(fake_provider([(status, {"type": "error", "error": error})], seen))
+        await upstream.start_server()
+        gateway = ModelGateway([WorkerAuth("claude-api", TOKEN, ("claude",))])
+        relay = RelayWorker(spec(str(upstream.make_url("")).rstrip("/"), worker_id="claude-api", kind="anthropic",
+                                 models=("claude",), upstream={}), gateway, SpendLedger(clock=lambda: now[0]),
+                            notify=lambda title, message, **kw: told.append(message), clock=lambda: now[0],
+                            retry_delay=0)
+        await relay.beat()
+        job = await gateway.submit({"model": "claude", "messages": [{"role": "user", "content": "hi"}]}, tag="chat")
+        async with aiohttp.ClientSession() as session:
+            await relay.serve(await gateway.next_job("claude-api", 1), session)
+        with pytest.raises(Exception, match="HTTP"):
+            await asyncio.wait_for(job.future, 5)
+        stopped = not gateway.workers["claude-api"].ready
+        await relay.beat()                                       # still capped: no second message
+        now[0] += 86400
+        await relay.beat()
+        await upstream.close()
+        return len(seen), told, stopped, gateway.workers["claude-api"].ready
+
+    calls, told, stopped, ready_tomorrow = asyncio.run(scenario())
+    assert calls == 1 and stopped and ready_tomorrow
+    assert len(told) == 1 and "hết hạn mức chi" in told[0]
 
 
 def relay_provider(tmp_path: Path, **relay) -> dict:
