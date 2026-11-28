@@ -138,11 +138,10 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
     pod = _validate_pod(r["pod"], f"{where}.pod", secrets) if r.get("pod") is not None else None
     if pod is not None and kind != "openai":
         raise ConfigError(f"{where}: a pod serves an OpenAI-compatible API (vLLM, llama-server): kind openai")
-    stream = r.get("stream", False)
+    # Claude streams by default: thinking counts as output, so long answers would hit the HTTP timeout.
+    stream = r.get("stream", kind == "anthropic")
     if not isinstance(stream, bool):
         raise ConfigError(f"{where}.stream must be true or false")
-    if stream and kind != "openai":
-        raise ConfigError(f"{where}.stream is for OpenAI-compatible APIs")
     base_url = r.get("base_url") or ("https://api.anthropic.com" if kind == "anthropic" else None)
     if pod is not None and not base_url:
         base_url = f"https://{pod.pod_id}-{pod.port}.proxy.runpod.net/v1"
@@ -192,7 +191,8 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
         raise ConfigError(f"{where}: price takes input/output/cached/cache_write, caps take daily_usd/monthly_usd")
     if not numbers["timeout"] or numbers["timeout"] > 3600:
         raise ConfigError(f"{where}.timeout_seconds must be between 1 and 3600")
-    max_tokens = r.get("max_tokens", 8192)
+    # Claude's ceiling covers its thinking too. shortcut: 32768 is Kite's start, to be measured.
+    max_tokens = r.get("max_tokens", 32768 if kind == "anthropic" else 8192)
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or not 16 <= max_tokens <= 1_000_000:
         raise ConfigError(f"{where}.max_tokens must be an integer between 16 and 1000000")
     return RelayConfig(kind, base_url.rstrip("/"), tuple((k, v.strip()) for k, v in upstream.items()),
@@ -642,8 +642,8 @@ def _validate_gateway(raw: Any) -> GatewayConfig:
     for name, tokens in _mapping(gw.get("model_context", {}), "gateway.model_context").items():
         if not isinstance(name, str) or not _MODEL.fullmatch(name):
             raise ConfigError("gateway.model_context has a malformed model name")
-        if not isinstance(tokens, int) or isinstance(tokens, bool) or not 8192 <= tokens <= 262144:
-            raise ConfigError(f"gateway.model_context.{name} must be a token count between 8192 and 262144")
+        if not isinstance(tokens, int) or isinstance(tokens, bool) or not 8192 <= tokens <= 1_048_576:
+            raise ConfigError(f"gateway.model_context.{name} must be a token count between 8192 and 1048576")
         model_context[name] = tokens
     return GatewayConfig(
         host=host, port=port, public_url=public_url,
@@ -662,6 +662,21 @@ def model_contexts(config: KiteConfig, models) -> dict[str, int]:
     for name in models:
         base = gateway.aliases.get(name, {}).get("model", name)
         result[name] = gateway.model_context.get(base, DEFAULT_CONTEXT)
+    return result
+
+
+DEFAULT_OUTPUT = 8192
+
+
+def model_outputs(config: KiteConfig, models) -> dict[str, int]:
+    """Longest answer of each served model, told to OpenCode: an API worker's own ceiling (relay
+    max_tokens), 8192 for the pull workers; the smallest when several workers serve one model."""
+    result = {}
+    for name in models:
+        base = config.gateway.aliases.get(name, {}).get("model", name)
+        limits = [p.relay.max_tokens if p.relay is not None else DEFAULT_OUTPUT for p in config.providers
+                  if p.enabled and p.adapter in ("pull", "relay") and base in p.model_ids]
+        result[name] = min(limits, default=DEFAULT_OUTPUT)
     return result
 
 
@@ -818,6 +833,7 @@ def sandbox_settings_from_config(config: KiteConfig):
         code_map=sb.code_map, deps_cache=sb.deps_cache, quick_tests=sb.quick_tests, fast_path=sb.fast_path, fast_review=sb.fast_review,
         fast_retries=sb.fast_retries, fast_parallel=sb.fast_parallel,
         model_context=model_contexts(config, gateway_models(config)),
+        model_output=model_outputs(config, gateway_models(config)),
     )
 
 

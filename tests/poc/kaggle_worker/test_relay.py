@@ -37,6 +37,48 @@ def fake_provider(answers: list, seen: list):
     return app
 
 
+def sse_provider(streams: list, seen: list):
+    """An Anthropic-like API that answers each request with the next list of stream events (SSE)."""
+    async def handler(request: web.Request) -> web.StreamResponse:
+        seen.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for event in streams.pop(0):
+            await response.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/v1/messages", handler)
+    return app
+
+
+def claude_stream(stop="tool_use"):
+    """Thinking (omitted display: empty text, a signature), text, then a tool call in pieces."""
+    def delta(index, **kw):
+        return {"type": "content_block_delta", "index": index, "delta": kw}
+    return [
+        {"type": "message_start", "message": {"id": "msg_1", "content": [], "usage": {
+            "input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "",
+                                                                      "signature": ""}},
+        delta(0, type="thinking_delta", thinking=""), delta(0, type="signature_delta", signature="c2ln"),
+        {"type": "content_block_stop", "index": 0},
+        {"type": "ping"},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        delta(1, type="text_delta", text="Đọc "), delta(1, type="text_delta", text="tiếp"),
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1",
+                                                                      "name": "read", "input": {}}},
+        delta(2, type="input_json_delta", partial_json=""), delta(2, type="input_json_delta", partial_json='{"path": '),
+        delta(2, type="input_json_delta", partial_json='"b.py"}'),
+        {"type": "content_block_stop", "index": 2},
+        {"type": "something_new"},
+        {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {
+            "input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 50}},
+        {"type": "message_stop"}]
+
+
 def openai_answer(text="xin chào", prompt=1000, completion=500):
     return {"id": "x", "object": "chat.completion", "model": "gpt-up",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
@@ -202,6 +244,93 @@ def test_an_anthropic_worker_sends_its_key_and_version_header():
     assert result["choices"][0]["message"]["content"] == "OK"
     # The forced tool was left out; the journal says so, because the model may then answer in text.
     assert "tool_choice" not in body and [r for n, r in records if n == "spend"][0]["tool_choice_dropped"] is True
+
+
+def test_a_streamed_claude_answer_reaches_the_client_piece_by_piece_and_is_counted_whole():
+    from poc.kaggle_worker.relay import anthropic_call
+
+    async def scenario():
+        seen, records = [], []
+        upstream = TestServer(sse_provider([claude_stream(), claude_stream("model_context_window_exceeded")], seen))
+        await upstream.start_server()
+        base = str(upstream.make_url("")).rstrip("/")
+        gateway = ModelGateway([WorkerAuth("claude-api", TOKEN, ("claude",))])
+        claude = spec(base, worker_id="claude-api", kind="anthropic", models=("claude",), upstream={}, stream=True,
+                      price_in=4.0, price_out=20.0, price_cached=0.2)
+        relay = RelayWorker(claude, gateway, SpendLedger(clock=lambda: DAY), clock=lambda: DAY,
+                            journal=lambda name, record: records.append((name, record)))
+        task = asyncio.create_task(relay.run(beat_every=0.05))
+        async with TestClient(TestServer(create_app(gateway))) as client:
+            response = await client.post("/v1/chat/completions", headers={"X-Kite-Task": "t-1"}, json={
+                "model": "claude", "stream": True, "messages": [{"role": "user", "content": "đọc"}]})
+            text = await response.text()
+        task.cancel()
+        import aiohttp
+        async with aiohttp.ClientSession() as session:
+            pieces = []
+            answer = await anthropic_call(claude, {"model": "claude", "messages": []}, session,
+                                          lambda chunk: pieces.append(chunk) or True)
+        await upstream.close()
+        return seen, records, text, answer, pieces
+
+    seen, records, text, answer, pieces = asyncio.run(scenario())
+    assert seen[0]["stream"] is True
+    chunks = [json.loads(line[5:]) for line in text.splitlines() if line.startswith("data: {")]
+    deltas = [c["choices"][0]["delta"] for c in chunks]
+    assert "".join(d.get("content") or "" for d in deltas) == "Đọc tiếp"
+    calls = [call for d in deltas for call in d.get("tool_calls") or []]
+    assert calls[0]["id"] == "toolu_1" and "".join(c["function"]["arguments"] for c in calls) == '{"path": "b.py"}'
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls" and chunks[-1]["usage"]["prompt_tokens"] == 1000
+    assert text.rstrip().endswith("data: [DONE]") and "c2ln" not in text        # the signature stays in Kite
+    [spend] = [r for name, r in records if name == "spend"]
+    assert (spend["prompt_tokens"], spend["completion_tokens"], spend["cached_tokens"]) == (1000, 50, 900)
+    assert spend["usd"] == pytest.approx((100 * 4 + 900 * 0.2 + 50 * 20) / 1e6)
+    # The whole message: what a non-streamed answer would have been (finish "length" past the window).
+    assert answer["choices"][0]["finish_reason"] == "length"
+    assert answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == '{"path": "b.py"}'
+    assert pieces[-1]["usage"]["completion_tokens"] == 50
+
+
+def test_a_claude_stream_that_breaks_after_the_first_piece_is_not_retried():
+    async def scenario():
+        seen = []
+        broken = claude_stream()[:8] + [{"type": "error", "error": {"type": "overloaded_error",
+                                                                     "message": "Overloaded"}}]
+        upstream = TestServer(sse_provider([broken, claude_stream()], seen))
+        await upstream.start_server()
+        gateway = ModelGateway([WorkerAuth("claude-api", TOKEN, ("claude",))])
+        relay = RelayWorker(spec(str(upstream.make_url("")).rstrip("/"), worker_id="claude-api", kind="anthropic",
+                                 models=("claude",), upstream={}, stream=True), gateway, SpendLedger(), retry_delay=0)
+        task = asyncio.create_task(relay.run(beat_every=0.05))
+        job = await gateway.submit({"model": "claude", "messages": []}, tag="chat", stream=True)
+        with pytest.raises(Exception) as caught:
+            await asyncio.wait_for(job.future, 5)
+        task.cancel()
+        await upstream.close()
+        return len(seen), str(caught.value)
+
+    calls, error = asyncio.run(scenario())
+    assert calls == 1 and "Overloaded" in error
+
+
+def test_a_claude_stream_closed_before_its_end_is_an_error_not_an_answer():
+    from poc.kaggle_worker.relay import RelayError, anthropic_call
+
+    async def scenario():
+        import aiohttp
+
+        upstream = TestServer(sse_provider([claude_stream()[:-2]], []))         # no message_delta, no stop
+        await upstream.start_server()
+        claude = spec(str(upstream.make_url("")).rstrip("/"), kind="anthropic", stream=True)
+        try:
+            async with aiohttp.ClientSession() as session:
+                with pytest.raises(RelayError, match="ended in the middle") as caught:
+                    await anthropic_call(claude, {"model": "claude", "messages": []}, session, lambda chunk: True)
+            return caught.value.retryable
+        finally:
+            await upstream.close()
+
+    assert asyncio.run(scenario()) is False              # the client already has part of it
 
 
 def test_a_worker_at_its_cap_stops_taking_jobs_another_takes_them_and_the_owner_is_told_once():
@@ -382,6 +511,12 @@ def test_relay_providers_in_the_config(tmp_path):
     raw["providers"][-1] = relay_provider(tmp_path, price={"input": 1.25, "output": 4.25, "cached": 0.15})
     [relay] = relay_specs(validate_config(raw))
     assert (relay.price_cached, relay.price_cache_write) == (0.15, None)
+    assert (relay.stream, relay.max_tokens) == (False, 8192)
+    raw["providers"][-1] = relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={})
+    [relay] = relay_specs(validate_config(raw))
+    assert (relay.stream, relay.max_tokens) == (True, 32768)       # Claude: thinking counts as output
+    raw["providers"][-1] = relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={}, stream=False)
+    assert relay_specs(validate_config(raw))[0].stream is False
     for bad, message in (({"base_url": "http://openrouter.ai/v1"}, "must use https"),
                          ({"price": {"input": 1, "cached": -1}}, "non-negative"),
                          ({"price": {"input": 1, "cache_read": 1}}, "price takes input/output/cached/cache_write"),
@@ -463,13 +598,20 @@ def test_worker_add_api_and_spend_commands(tmp_path, monkeypatch, capsys):
                               "base_url": "https://openrouter.ai/api/v1", "upstream": {"gpt": "openai/gpt-5-mini"},
                               "caps": {"daily_usd": 1.0}}
     assert (saved["model"], saved["models"], saved["quota"]["concurrency"]) == ("gpt", ["claude"], 2)
+    assert cli.main(["--config", str(path), "worker", "add-api", "meta", "--kind", "openai", "--base-url",
+                     "https://api.meta.ai/v1", "--model", "muse=muse-spark-1.3", "--max-tokens", "65536",
+                     "--stream", "--context", "262144", "--daily-cap", "2"]) == 0
+    capsys.readouterr()
+    saved = json.loads(path.read_text())
+    assert (saved["providers"][-1]["relay"]["max_tokens"], saved["providers"][-1]["relay"]["stream"]) == (65536, True)
+    assert saved["gateway"]["model_context"]["muse"] == 262144
     assert cli.main(["--config", str(path), "worker", "add-api", "openrouter", "--kind", "openai",
                      "--base-url", "https://x.ai/v1", "--model", "a"]) != 0
     assert "already exists" in capsys.readouterr().err
     Journal(tmp_path / "journal").write("spend", {"ts": __import__("time").time(), "worker": "openrouter",
                                                   "usd": 0.4})
     assert cli.main(["--config", str(path), "worker", "spend"]) == 0
-    [row] = json.loads(capsys.readouterr().out)["workers"]
+    [row] = [r for r in json.loads(capsys.readouterr().out)["workers"] if r["worker"] == "openrouter"]
     assert (row["worker"], row["today_usd"], row["daily_cap"]) == ("openrouter", 0.4, 1.0)
 
 

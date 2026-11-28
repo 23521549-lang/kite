@@ -22,8 +22,9 @@ from collections.abc import Callable
 from typing import Any
 
 from .config import (ConfigError, LIVE_ADAPTERS, gateway_models, gateway_workers, load_config,
-                     model_contexts, model_policy_from_config, redact_config, refresh_configured_providers,
-                     resolve_secret, sandbox_settings_from_config, sync_config_to_store, validate_config)
+                     model_contexts, model_outputs, model_policy_from_config, redact_config,
+                     refresh_configured_providers, resolve_secret, sandbox_settings_from_config,
+                     sync_config_to_store, validate_config)
 from .integration import StaleWorkerResult, build_review_bundle
 from .journal import Journal, show_task, summarize, task_usage
 from .protocol import ScheduledTask, WorkerResult
@@ -308,6 +309,13 @@ def _parser() -> argparse.ArgumentParser:
     add_api.add_argument("--daily-cap", type=float, default=None, help="USD per day; then the worker stops")
     add_api.add_argument("--monthly-cap", type=float, default=None, help="USD per month; then the worker stops")
     add_api.add_argument("--concurrency", type=int, default=2, help="requests at once (default 2)")
+    add_api.add_argument("--max-tokens", type=int, default=None,
+                         help="longest answer, thinking included (default 32768 for Anthropic, else 8192)")
+    add_api.add_argument("--stream", action=argparse.BooleanOptionalAction, default=None,
+                         help="read answers as they are generated (default: on for Anthropic, off otherwise)")
+    add_api.add_argument("--context", type=int, default=None,
+                         help="context window told to OpenCode for these models (gateway.model_context; "
+                              "default 32768); OpenCode compacts the conversation before it")
     add_api.add_argument("--no-key", action="store_true", help="the API needs no key (a server on this machine)")
     add_pod = worker_commands.add_parser(
         "add-runpod", help="add a rented GPU machine (an existing RunPod pod that serves an OpenAI-compatible "
@@ -566,6 +574,10 @@ def _worker_add_api(args: argparse.Namespace) -> int:
     relay: dict = {"kind": args.kind, "price": {"input": args.price_in, "output": args.price_out}}
     if args.price_cached is not None:
         relay["price"]["cached"] = args.price_cached
+    if args.max_tokens is not None:
+        relay["max_tokens"] = args.max_tokens
+    if args.stream is not None:
+        relay["stream"] = args.stream
     if args.base_url:
         relay["base_url"] = args.base_url
     if upstream:
@@ -581,6 +593,8 @@ def _worker_add_api(args: argparse.Namespace) -> int:
     if not args.no_key:
         provider["secrets"]["api_key"] = f"file:{key_path}"
     raw["providers"] = [*providers, provider]
+    if args.context is not None:
+        raw.setdefault("gateway", {}).setdefault("model_context", {}).update(dict.fromkeys(names, args.context))
     validate_config(raw)                      # before asking for the key: a typo costs nothing
     if not args.no_key:
         if key_path.exists():
@@ -2541,7 +2555,8 @@ def _operator_command(args: argparse.Namespace) -> int:
 
             url = f"http://{config.gateway.host}:{config.gateway.port}"
             models = gateway_models(config)
-            _emit(opencode_provider_config(url, models, context=args.context or model_contexts(config, models)))
+            _emit(opencode_provider_config(url, models, context=args.context or model_contexts(config, models),
+                                           output=model_outputs(config, models)))
             return 0
         if args.gateway_command == "serve":
             try:

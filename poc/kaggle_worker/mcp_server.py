@@ -27,7 +27,8 @@ import urllib.request
 import uuid
 from typing import Any, Awaitable, Callable
 
-from .config import KiteConfig, gateway_models, model_contexts, model_policy_from_config, split_context
+from .config import (KiteConfig, gateway_models, model_contexts, model_outputs, model_policy_from_config,
+                     split_context)
 from .journal import Journal, read_jsonl, short
 from .protocol import ScheduledTask
 from .session_copies import copy_identity_from_path, copy_path, delete_copy, ensure_copy
@@ -2273,7 +2274,8 @@ def chat_files(config: KiteConfig, *, lead_model: str, kite_command: list[str], 
     models = gateway_models(config)
     opencode = opencode_provider_config(f"http://{config.gateway.host}:{config.gateway.port}", models,
                                         context={name: split_context(tokens)[1] for name, tokens
-                                                 in model_contexts(config, models).items()})
+                                                 in model_contexts(config, models).items()},
+                                        output=model_outputs(config, models))
     opencode["model"] = f"kite/{lead_model}"
     opencode["small_model"] = f"kite/{lead_model}"
     opencode["mcp"] = {"kite": {"type": "local", "command": list(kite_command), "enabled": True}}

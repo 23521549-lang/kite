@@ -547,10 +547,37 @@ def test_context_window_per_model_reaches_opencode(tmp_path):
     assert json.loads(files["opencode.json"])["provider"]["kite"]["models"]["qwen3.6"]["limit"]["context"] == 49152
     sandbox = agent_config(sandbox_settings_from_config(config), model="qwen3.6", models=["qwen3.6"])
     assert sandbox["provider"]["kite"]["models"]["qwen3.6"]["limit"]["context"] == 81920
-    for bad in ({"qwen3.6": 1024}, {"qwen3.6": 10 ** 6}, {"qwen3.6": "64k"}, {"bad name!": 65536}):
+    for bad in ({"qwen3.6": 1024}, {"qwen3.6": 2 * 10 ** 6}, {"qwen3.6": "64k"}, {"bad name!": 65536}):
         raw["gateway"]["model_context"] = bad
         with pytest.raises(ConfigError):
             validate_config(raw)
+
+
+def test_an_api_workers_answer_ceiling_reaches_opencode_within_a_quarter_of_the_window(tmp_path):
+    from poc.kaggle_worker.config import model_outputs, sandbox_settings_from_config
+    from poc.kaggle_worker.sandbox import agent_config
+
+    raw = _raw_config(tmp_path)
+    (tmp_path / "secrets").mkdir(exist_ok=True)
+    (tmp_path / "secrets" / "api_key_claude").write_text("sk-ant\n")
+    raw["providers"].append({"id": "claude", "adapter": "relay", "enabled": True, "model": "opus",
+                             "capabilities": ["coding"], "quota": {"gpu_seconds": 0, "concurrency": 2},
+                             "secrets": {"api_key": f"file:{tmp_path / 'secrets' / 'api_key_claude'}"},
+                             "relay": {"kind": "anthropic", "upstream": {"opus": "claude-opus-5-5"}}})
+    raw["gateway"]["model_context"] = {"opus": 200000}
+    raw["gateway"]["aliases"] = {"opus-high": {"model": "opus", "params": {"reasoning_effort": "high"}}}
+    raw["sandbox"] = {"gateway_host": "172.19.0.1"}
+    config = validate_config(raw)
+    # Anthropic's default ceiling is 32768 (its thinking counts); a pull worker's stays 8192.
+    assert model_outputs(config, ["opus", "opus-high", "qwen3.6"]) == {"opus": 32768, "opus-high": 32768,
+                                                                       "qwen3.6": 8192}
+    sandbox = agent_config(sandbox_settings_from_config(config), model="opus", models=["opus", "qwen3.6"])
+    limits = {m: spec["limit"] for m, spec in sandbox["provider"]["kite"]["models"].items()}
+    assert limits == {"opus": {"context": 150848, "output": 32768}, "qwen3.6": {"context": 32768, "output": 8192}}
+    files = chat_files(config, lead_model="opus", kite_command=["kite"], allowed_roots=[Path("/home/u")])
+    # The chat's share of the window is 48K: a quarter of it, so compaction still has room.
+    assert json.loads(files["opencode.json"])["provider"]["kite"]["models"]["opus"]["limit"] == {
+        "context": 49152, "output": 12288}
 
 
 def test_mcp_server_exposes_every_tool(tmp_path):

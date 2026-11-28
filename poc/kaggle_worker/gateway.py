@@ -1029,14 +1029,21 @@ def create_app(gateway: ModelGateway, *, max_body_bytes: int = 32 * 1024 * 1024,
 
 
 def opencode_provider_config(gateway_url: str, models: list[str], *, context: int | dict[str, int] = 32768,
-                             output: int = 8192) -> dict[str, Any]:
+                             output: dict[str, int] | None = None) -> dict[str, Any]:
     """The ``provider`` block to put in OpenCode's ``opencode.json`` so it talks to the gateway.
 
     ``context`` is one limit for every model or a per-model mapping (missing models: 32768). OpenCode
     compacts the conversation before it reaches this limit, so it must match the worker's real window.
+    ``output`` is the longest answer per model (config.model_outputs; missing: 8192). Above 8192 it is
+    kept to a quarter of the window, so a long answer still leaves room for the conversation.
     """
     limits = context if isinstance(context, dict) else {}
     default = context if isinstance(context, int) else 32768
+
+    def longest(model: str) -> int:
+        wanted = (output or {}).get(model, 8192)
+        return min(wanted, max(8192, limits.get(model, default) // 4))
+
     return {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
@@ -1045,7 +1052,7 @@ def opencode_provider_config(gateway_url: str, models: list[str], *, context: in
                 "name": "Kite gateway",
                 "options": {"baseURL": gateway_url.rstrip("/") + "/v1"},
                 "models": {m: {"name": m, "tool_call": True,
-                               "limit": {"context": limits.get(m, default), "output": output}}
+                               "limit": {"context": limits.get(m, default), "output": longest(m)}}
                            for m in models},
             }
         },

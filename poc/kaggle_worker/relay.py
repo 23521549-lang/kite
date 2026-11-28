@@ -8,9 +8,10 @@ its worker and the retries therefore work the same for every provider. Each job 
   Gemini's compatible endpoint, vLLM, Ollama, llama-server...);
 - ``anthropic``: Anthropic's Messages API, translated to and from the OpenAI chat format.
 
-With ``stream`` (always for a rented machine, pods.py), the answer is read as it is generated (SSE)
-and its chunks go straight to a streaming client, like a Kaggle worker's; RunPod's proxy closes a
-request that has sent nothing for 100 seconds, so a long answer needs it.
+With ``stream`` (always for a rented machine, pods.py; by default for Anthropic), the answer is read as
+it is generated (SSE) and its chunks go straight to a streaming client, like a Kaggle worker's; RunPod's
+proxy closes a request that has sent nothing for 100 seconds, and a long Claude answer (thinking counts
+as output) would otherwise run into the HTTP timeout.
 
 The token usage of every answer is priced into the spend ledger. Before a paid request runs, its
 estimated maximum cost is reserved against the daily/monthly caps; afterwards the hold settles
@@ -102,7 +103,7 @@ class RelaySpec:
     daily_cap: float | None = None      # USD
     monthly_cap: float | None = None    # USD
     timeout: float = 600.0
-    stream: bool = False                # read the answer as SSE (OpenAI-compatible only)
+    stream: bool = False                # read the answer as SSE
     pod: Any = None                     # config.PodConfig of a rented machine Kite starts and stops
     max_tokens: int = 8192              # ceiling for one answer, clamps the spend reservation estimate
 
@@ -405,7 +406,7 @@ def forced_tool(body: dict[str, Any]) -> bool:
 
 
 STOP_REASONS = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "tool_use": "tool_calls",
-                "pause_turn": "stop", "refusal": "stop"}
+                "pause_turn": "stop", "refusal": "stop", "model_context_window_exceeded": "length"}
 
 
 def anthropic_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
@@ -437,9 +438,104 @@ async def anthropic_call(spec: RelaySpec, body: dict[str, Any], session, sink: C
     headers = {"Content-Type": "application/json", "anthropic-version": ANTHROPIC_VERSION}
     if spec.api_key:
         headers["x-api-key"] = spec.api_key
-    data = await _post(session, spec.base_url.rstrip("/") + "/v1/messages", anthropic_body(spec, body),
-                       headers, spec.timeout)
-    return anthropic_to_openai(data, str(body.get("model", "")))
+    url, payload, model = spec.base_url.rstrip("/") + "/v1/messages", anthropic_body(spec, body), str(body.get("model", ""))
+    if spec.stream:
+        data = await _anthropic_stream(session, url, {**payload, "stream": True}, headers, spec.timeout, sink, model)
+    else:
+        data = await _post(session, url, payload, headers, spec.timeout)
+    return anthropic_to_openai(data, model)
+
+
+async def _anthropic_stream(session, url: str, payload: dict, headers: dict, timeout: float,
+                            sink: ChunkSink | None, model: str) -> dict:
+    """The Messages stream (SSE, docs: streaming): text and tool-call pieces go to ``sink`` as OpenAI
+    chunks as they come, and the message is put back together whole — thinking blocks and their
+    signatures included — as the non-streamed API would have answered it."""
+    import aiohttp
+
+    message: dict[str, Any] = {"usage": {}}
+    blocks: dict[int, dict] = {}            # content blocks by their index
+    calls: dict[int, int] = {}              # tool_use block index -> OpenAI tool call index
+    pieces: dict[int, list[str]] = {}       # tool_use block index -> its input JSON, in pieces
+    sent = [False]
+
+    def emit(delta: dict, finish: str | None = None, usage: dict | None = None) -> None:
+        chunk: dict[str, Any] = {"id": f"chatcmpl-{message.get('id') or 'kite'}", "object": "chat.completion.chunk",
+                                 "created": int(time.time()), "model": model,
+                                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if usage:
+            chunk["usage"] = usage
+        sent[0] = True
+        if sink is not None and not sink(chunk):
+            raise RelayCancelled()
+
+    try:
+        async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(
+                total=timeout, sock_read=min(timeout, 300))) as response:
+            if response.status >= 400:
+                raise http_error(response.status, await response.text(), response.headers)
+            async for raw in response.content:
+                line = raw.strip()
+                if not line.startswith(b"data:"):
+                    continue                    # "event:" names repeat the data's type; blank lines end events
+                try:
+                    event = json.loads(line[5:].strip())
+                except json.JSONDecodeError as exc:
+                    raise RelayError("the provider sent a stream that is not JSON") from exc
+                kind = event.get("type") if isinstance(event, dict) else None
+                index = event.get("index") if isinstance(event, dict) else None
+                if kind == "message_start":
+                    start = event.get("message") or {}
+                    message["id"] = start.get("id")
+                    message["usage"].update(start.get("usage") or {})
+                    emit({"role": "assistant", "content": ""})
+                elif kind == "content_block_start" and isinstance(index, int):
+                    block = blocks[index] = dict(event.get("content_block") or {})
+                    if block.get("type") == "tool_use":
+                        calls[index], pieces[index] = len(calls), []
+                        emit({"tool_calls": [{"index": calls[index], "id": block.get("id", ""), "type": "function",
+                                              "function": {"name": block.get("name", ""), "arguments": ""}}]})
+                elif kind == "content_block_delta" and index in blocks:
+                    delta, block = event.get("delta") or {}, blocks[index]
+                    if delta.get("type") == "text_delta":
+                        block["text"] = block.get("text", "") + delta.get("text", "")
+                        if delta.get("text"):
+                            emit({"content": delta["text"]})
+                    elif delta.get("type") == "input_json_delta" and index in pieces:
+                        pieces[index].append(delta.get("partial_json", ""))
+                        if delta.get("partial_json"):
+                            emit({"tool_calls": [{"index": calls[index],
+                                                  "function": {"arguments": delta["partial_json"]}}]})
+                    elif delta.get("type") in ("thinking_delta", "signature_delta"):
+                        key = "thinking" if delta["type"] == "thinking_delta" else "signature"
+                        block[key] = block.get(key, "") + delta.get(key, "")
+                elif kind == "content_block_stop" and index in pieces:
+                    text = "".join(pieces[index])
+                    try:
+                        blocks[index]["input"] = json.loads(text) if text else {}
+                    except json.JSONDecodeError:
+                        blocks[index]["input"] = {"_raw": text}
+                elif kind == "message_delta":
+                    message["stop_reason"] = (event.get("delta") or {}).get("stop_reason") or message.get("stop_reason")
+                    message["usage"].update(event.get("usage") or {})     # cumulative counts
+                elif kind == "message_stop":
+                    break
+                elif kind == "error":
+                    error = event.get("error") or {}
+                    raise RelayError(f"the provider stopped: {str(error)[:300]}",
+                                     retryable=error.get("type") in ("overloaded_error", "api_error") and not sent[0])
+    except asyncio.TimeoutError as exc:
+        raise RelayError(f"no answer within {timeout:.0f}s", retryable=not sent[0]) from exc
+    except aiohttp.ClientError as exc:
+        raise RelayError(f"cannot reach the provider ({type(exc).__name__})", retryable=not sent[0]) from exc
+    if "id" not in message:
+        raise RelayError("the provider's stream had no answer", retryable=True)
+    if not message.get("stop_reason"):           # closed before message_delta: part of an answer, part billed
+        raise RelayError("the provider's stream ended in the middle of the answer", retryable=not sent[0])
+    data = {**message, "content": [blocks[i] for i in sorted(blocks)]}
+    answer = anthropic_to_openai(data, model)
+    emit({}, answer["choices"][0]["finish_reason"], answer["usage"])
+    return data
 
 
 async def _post(session, url: str, payload: dict, headers: dict, timeout: float) -> dict:

@@ -162,6 +162,8 @@ class SandboxSettings:
     fast_parallel: bool = True
     # Context window per served model (aliases included), told to OpenCode; missing models: 32768.
     model_context: dict[str, int] = field(default_factory=dict)
+    # Longest answer per served model (config.model_outputs), told to OpenCode; missing models: 8192.
+    model_output: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -362,7 +364,8 @@ def agent_config(settings: SandboxSettings, *, model: str, models, small_model: 
         base_url = base_url[:-3]
     # The agent's share of the window: the person chatting may use the worker's other slot.
     config = opencode_provider_config(base_url, list(models),
-                                      context={m: split_context(c)[0] for m, c in settings.model_context.items()})
+                                      context={m: split_context(c)[0] for m, c in settings.model_context.items()},
+                                      output=settings.model_output)
     config["model"] = f"kite/{model}"
     headers = {}
     if task_tag:
