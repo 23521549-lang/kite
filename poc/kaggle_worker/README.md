@@ -219,6 +219,35 @@ kite worker spend
 
 `--model NAME=PROVIDER_MODEL` gives the name Kite uses and the provider's own name. Prices are USD per million tokens; every answer's token usage is priced into the journal (`spend`) and shown by `kite worker spend`, `kite journal summary` and `kite doctor`. At its daily or monthly cap (UTC) a worker stops taking jobs, the others take them, and ntfy tells you once. Arguments only llama-server knows (`top_k`, `min_p`, `chat_template_kwargs`...) are not sent to an OpenAI-style API. A key is required for Anthropic and for any API outside this machine; plain `http` is accepted only for this machine and private networks.
 
+#### Claude and Muse
+
+```sh
+kite worker add-api claude --kind anthropic --model opus=claude-opus-5-5 \
+  --price-in 4 --price-cached 0.2 --price-out 20 --context 200000 --daily-cap 5 --monthly-cap 60
+kite worker add-api muse --kind openai --base-url https://api.meta.ai/v1 --model muse=muse-spark-1.3 \
+  --price-in 1.25 --price-cached 0.15 --price-out 4.25 --max-tokens 32768 --stream --context 200000 --daily-cap 2 --monthly-cap 20
+```
+
+One worker has one price, so a model with other prices (Sonnet 5.5, Haiku 5.5) gets its own worker.
+
+`--price-cached` is USD per million prompt tokens read from the provider's cache. Unset, they are priced as input, which is an overestimate. `--max-tokens` is the longest answer, thinking included (default 32768 for Anthropic, 8192 otherwise). `--stream` and `--no-stream` set streaming (default on for Anthropic, off otherwise). `--context` writes `gateway.model_context` for the worker's models. OpenCode compacts the conversation before this window; without it a model gets 32768.
+
+Config keys under `relay`: `price.cached`, `price.cache_write` (Anthropic cache writes; unset means 1.25x input, 2x with `cache_ttl` 1h), `cache_ttl` (5m or 1h, Anthropic only), `keep_thinking` (Anthropic only, default true), `allow_training_on_my_data` (default false), `stream`, `max_tokens`.
+
+Anthropic requests use API version 2026-10-21. Kite never sends `temperature`, `top_p` or `top_k` to Anthropic, and drops a forced `tool_choice` (the spend line says `tool_choice_dropped`). `reasoning_effort`, from the request or an alias's `params`, becomes `output_config.effort`: `minimal` becomes `low`; `low`, `medium`, `high`, `xhigh` and `max` pass; other values are dropped.
+
+Every Anthropic request carries a top-level `cache_control` (automatic prompt caching, 5 minutes by default, 1 hour with `cache_ttl: 1h`). Cache reads and writes are priced apart in the spend ledger. The spend journal lines carry `cached_tokens` and `cache_write_tokens`.
+
+`keep_thinking`: Claude's assistant turns with thinking blocks are kept in the gateway's memory only (never in a log, the journal or a prompt), for an hour after their last use and at most 2000 turns per worker. They are sent back unchanged in the next requests. Requests then carry thinking type `adaptive` with `block_binding` `prefix_mismatch_behavior` `drop_block` and the beta header `thinking-binding-controls-2026-08-01`. So when OpenCode compacts the conversation, the API drops the old thinking instead of refusing the request. After a gateway restart, turns are rebuilt from the client's copy as before. It needs adaptive thinking (Claude 5.5, Fable 5.2): set `keep_thinking: false` for an older Claude model.
+
+Errors: a 429 or 529 with `Retry-After` of at most 60 seconds is retried once after that wait. A longer wait fails the request at once. Anthropic's spend-limit answers (429 `enforced_spend_limit_reached`, or a 400 saying "You have reached your specified ... API usage limits") are not retried. The worker stops taking jobs until 00:00 UTC or the next gateway restart, and ntfy tells you once a day.
+
+Meta: a model name ending in `-contributor` is refused unless `allow_training_on_my_data: true`, because Meta's contributor tier may use your prompts, code and answers to train its models. `prompt_cache_key` passes through to OpenAI-style APIs. Set it in an alias's `params` as a stable name (for example `kite-agent`), never per request. An alias for a Muse model with `reasoning_effort` `none` is refused (Meta answers 400; use `minimal` or `low`).
+
+The worker form's Anthropic and Meta presets carry Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and Muse Spark 1.3, Muse Wonder 1.0 with their cache prices. Haiku 5.5 is filled with the price of prompts over 100,000 tokens (an overestimate). Fable 5.2 is a Covered Model: Anthropic keeps its data 30 days.
+
+Bench: each task's USD comes from the spend lines with the task's tag. The bench report has a USD column per task and a "Tiền API" table with USD per task passed, and `kite bench compare` shows each side's USD over all its runs. A Kaggle task costs 0 USD.
+
 Routing between workers: a free worker gets a request first (a paid one waits 5 s for it); a task keeps the worker that took its first request until that worker is gone, stopped or at its cap; the model name `kite-auto` goes to any free worker, which answers with its own model.
 
 ### Bootstrap notebook (stub)
