@@ -75,6 +75,7 @@ sudo kite-stack logs web -f
 sudo kite-stack restart gateway  # also from the web after adding a worker (the chat restarts with it)
 sudo kite-stack kite doctor      # any kite command, in the gateway's container
 sudo kite-stack kite tasks confirm <task>   # one-time codes for apply/commit of that task (web or chat)
+sudo kite-stack kite tasks web-codes on     # let the Task tab mint those codes after password + 2FA (off by default)
 sudo kite-stack kite memory list-pending    # what the chat proposed to remember, until you approve it
 sudo kite-stack configure --access private | --domain kite.example.com | --auto-update off
 ```
