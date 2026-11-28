@@ -414,7 +414,7 @@ def test_adding_an_api_worker_keeps_its_key_in_a_private_file_and_out_of_answers
     added = client.post("/api/workers", headers=headers, json={
         "type": "openai", "id": "openrouter", "base_url": "https://openrouter.ai/api/v1",
         "models": ["gpt=openai/gpt-5-mini"], "api_key": "sk-very-secret", "price_in": 0.25, "price_out": 2,
-        "daily_cap": 1})
+        "price_cached": 0.025, "daily_cap": 1})
     assert added.status_code == 200 and added.json()["restart_needed"]
     key = site["path"] / "secrets" / "api_key_openrouter"
     from poc.kaggle_worker.web import workers as wk
@@ -426,10 +426,13 @@ def test_adding_an_api_worker_keeps_its_key_in_a_private_file_and_out_of_answers
     raw = json.loads(site["config"].read_text())
     relay = raw["providers"][-1]["relay"]
     assert relay["upstream"] == {"gpt": "openai/gpt-5-mini"} and relay["caps"] == {"daily_usd": 1}
+    assert relay["price"] == {"input": 0.25, "output": 2.0, "cached": 0.025}
     rows = client.get("/api/workers").json()["workers"]
     assert any(r["id"] == "openrouter" and r["type"] == "openai" for r in rows)
-    edited = client.patch("/api/workers/openrouter", headers=headers, json={"daily_cap": 3, "api_key": "sk-new"})
+    edited = client.patch("/api/workers/openrouter", headers=headers, json={"daily_cap": 3, "api_key": "sk-new",
+                                                                             "price_cached": None})
     assert edited.status_code == 200 and wk.read_secret(key, site["ctx"].sealer) == "sk-new"
+    assert "cached" not in json.loads(site["config"].read_text())["providers"][-1]["relay"]["price"]
     assert client.patch("/api/workers/openrouter", headers=headers, json={"owner": "x"}).status_code == 400
     removed = client.delete("/api/workers/openrouter", headers=headers)
     assert removed.status_code == 200 and not key.exists()

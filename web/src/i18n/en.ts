@@ -826,6 +826,8 @@ export const en: Record<DictKey, string> = {
   "workers.form.field.port": "Pod HTTP port",
   "workers.form.field.price-in": "Input token price (USD/1M)",
   "workers.form.field.price-out": "Output token price (USD/1M)",
+  "workers.form.field.price-cached": "Cached input token price (USD/1M)",
+  "workers.form.field.price-cached-desc": "leave empty: priced as input tokens (an overestimate)",
   "workers.form.field.price-hour": "Hourly price (USD)",
   "workers.form.field.price-hour-desc": "leave empty: use the price RunPod reports",
   "workers.form.field.daily-cap": "Daily spend cap (USD)",

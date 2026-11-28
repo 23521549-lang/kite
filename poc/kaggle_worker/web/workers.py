@@ -33,12 +33,13 @@ PROVIDER_TYPES = [
      "note": "Kite tạo worker token; dán nó vào Kaggle Secrets tên KITE_WORKER_TOKEN, rồi dán ô khởi động "
              "(kite worker stub) vào notebook."},
     {"type": "openai", "label": "OpenAI-compatible", "cost": "theo token",
-     "fields": ["id", "base_url", "models", "api_key", "price_in", "price_out", "daily_cap", "monthly_cap",
-                "concurrency"],
+     "fields": ["id", "base_url", "models", "api_key", "price_in", "price_cached", "price_out", "daily_cap",
+                "monthly_cap", "concurrency"],
      "secrets": ["api_key"],
      "note": "OpenAI, OpenRouter, Groq, DeepSeek, Gemini, vLLM, Ollama, llama-server..."},
     {"type": "anthropic", "label": "Anthropic (Claude)", "cost": "theo token",
-     "fields": ["id", "models", "api_key", "price_in", "price_out", "daily_cap", "monthly_cap", "concurrency"],
+     "fields": ["id", "models", "api_key", "price_in", "price_cached", "price_out", "daily_cap", "monthly_cap",
+                "concurrency"],
      "secrets": ["api_key"], "note": ""},
     {"type": "runpod", "label": "Máy GPU thuê (RunPod)", "cost": "theo giờ máy bật",
      "fields": ["id", "pod_id", "port", "models", "runpod_api_key", "api_key", "price_hour", "idle_minutes",
@@ -115,7 +116,7 @@ def worker_rows(config, status: dict | None, ledger, auto_click: Callable[[str],
         if p.relay is not None:
             r = p.relay
             row["api"] = {"kind": r.kind, "base_url": r.base_url, "stream": r.stream,
-                          "price": {"input": r.price_in, "output": r.price_out},
+                          "price": {"input": r.price_in, "output": r.price_out, "cached": r.price_cached},
                           "caps": {"daily_usd": r.daily_cap, "monthly_usd": r.monthly_cap},
                           "upstream": dict(r.upstream)}
             if r.pod is not None:
@@ -275,6 +276,8 @@ def build_provider(body: dict, raw: dict, secrets_dir: Path) -> tuple[dict, dict
         secrets["runpod_api_key"] = f"file:{path}"
     else:
         relay["price"] = {"input": float(body.get("price_in") or 0), "output": float(body.get("price_out") or 0)}
+        if body.get("price_cached") is not None:
+            relay["price"]["cached"] = float(body["price_cached"])
         if (relay["price"]["input"] or relay["price"]["output"]) and not _caps(body):
             report["warning"] = "worker trả tiền chưa có hạn mức chi theo ngày hoặc tháng"
     if body.get("api_key"):
@@ -303,7 +306,7 @@ def add_worker(config_path: Path, body: dict, sealer=None) -> dict:
     return report
 
 
-EDITABLE = {"enabled", "price_in", "price_out", "price_hour", "daily_cap", "monthly_cap", "idle_minutes",
+EDITABLE = {"enabled", "price_in", "price_out", "price_cached", "price_hour", "daily_cap", "monthly_cap", "idle_minutes",
             "concurrency", "via", "kernel", "base_url", "models", "label", *SECRET_FIELDS}
 
 
@@ -331,6 +334,11 @@ def update_worker(config_path: Path, worker_id: str, changes: dict, sealer=None)
                 relay["upstream"] = upstream
         elif key in ("price_in", "price_out") and relay and not pod:
             relay.setdefault("price", {})["input" if key == "price_in" else "output"] = float(value or 0)
+        elif key == "price_cached" and relay and not pod:
+            if value is None:
+                relay.setdefault("price", {}).pop("cached", None)
+            else:
+                relay.setdefault("price", {})["cached"] = float(value)
         elif key in ("daily_cap", "monthly_cap") and relay:
             caps = relay.setdefault("caps", {})
             name = "daily_usd" if key == "daily_cap" else "monthly_usd"

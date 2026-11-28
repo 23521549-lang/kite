@@ -84,6 +84,8 @@ class RelayConfig:
     stream: bool = False
     pod: PodConfig | None = None
     max_tokens: int = 8192               # ceiling for one answer; sizes the spend reservation (relay.py)
+    price_cached: float | None = None    # USD per million prompt tokens read from the cache (None: input)
+    price_cache_write: float | None = None   # per million written to it (None: Anthropic's 1.25x input)
 
 
 POD_PROVIDERS = ("runpod",)
@@ -167,6 +169,7 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
     caps = _mapping(r.get("caps", {}), f"{where}.caps")
     numbers = {}
     for key, value in (("price_in", price.get("input", 0)), ("price_out", price.get("output", 0)),
+                       ("price_cached", price.get("cached")), ("price_cache_write", price.get("cache_write")),
                        ("daily_cap", caps.get("daily_usd")), ("monthly_cap", caps.get("monthly_usd")),
                        ("timeout", r.get("timeout_seconds", 600))):
         if value is None:
@@ -175,8 +178,8 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             raise ConfigError(f"{where}: {key} must be a non-negative number")
         numbers[key] = float(value)
-    if set(price) - {"input", "output"} or set(caps) - {"daily_usd", "monthly_usd"}:
-        raise ConfigError(f"{where}: price takes input/output, caps take daily_usd/monthly_usd")
+    if set(price) - {"input", "output", "cached", "cache_write"} or set(caps) - {"daily_usd", "monthly_usd"}:
+        raise ConfigError(f"{where}: price takes input/output/cached/cache_write, caps take daily_usd/monthly_usd")
     if not numbers["timeout"] or numbers["timeout"] > 3600:
         raise ConfigError(f"{where}.timeout_seconds must be between 1 and 3600")
     max_tokens = r.get("max_tokens", 8192)
@@ -184,7 +187,8 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
         raise ConfigError(f"{where}.max_tokens must be an integer between 16 and 1000000")
     return RelayConfig(kind, base_url.rstrip("/"), tuple((k, v.strip()) for k, v in upstream.items()),
                        numbers["price_in"], numbers["price_out"], numbers["daily_cap"], numbers["monthly_cap"],
-                       numbers["timeout"], stream or pod is not None, pod, max_tokens)
+                       numbers["timeout"], stream or pod is not None, pod, max_tokens,
+                       numbers["price_cached"], numbers["price_cache_write"])
 
 
 @dataclass(frozen=True)

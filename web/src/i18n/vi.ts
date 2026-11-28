@@ -825,6 +825,8 @@ export const vi = {
   "workers.form.field.port": "Cổng HTTP của pod",
   "workers.form.field.price-in": "Giá token vào (USD/1 triệu)",
   "workers.form.field.price-out": "Giá token ra (USD/1 triệu)",
+  "workers.form.field.price-cached": "Giá token vào đọc từ cache (USD/1 triệu)",
+  "workers.form.field.price-cached-desc": "để trống: tính như giá token vào (ước cao)",
   "workers.form.field.price-hour": "Giá theo giờ (USD)",
   "workers.form.field.price-hour-desc": "để trống: lấy giá RunPod báo",
   "workers.form.field.daily-cap": "Hạn mức chi/ngày (USD)",

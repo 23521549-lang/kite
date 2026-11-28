@@ -39,6 +39,7 @@ const FIELDS: Record<string, FieldDef> = {
   port: { labelKey: 'workers.form.field.port', kind: 'number', placeholder: '8000' },
   price_in: { labelKey: 'workers.form.field.price-in', kind: 'number', placeholder: '0' },
   price_out: { labelKey: 'workers.form.field.price-out', kind: 'number', placeholder: '0' },
+  price_cached: { labelKey: 'workers.form.field.price-cached', kind: 'number', descriptionKey: 'workers.form.field.price-cached-desc' },
   price_hour: { labelKey: 'workers.form.field.price-hour', kind: 'number', descriptionKey: 'workers.form.field.price-hour-desc' },
   daily_cap: { labelKey: 'workers.form.field.daily-cap', kind: 'number' },
   monthly_cap: { labelKey: 'workers.form.field.monthly-cap', kind: 'number' },
@@ -52,7 +53,7 @@ type ProviderPreset = {
   label: string
   type: string
   base_url: string
-  models: { id: string; price_in: number; price_out: number; context: number }[]
+  models: { id: string; price_in: number; price_out: number; price_cached?: number; context: number }[]
   note: string
   catalog_date: string
 }
@@ -114,7 +115,7 @@ export function slugifyLabel(label: string): string {
 
 const SLUG_RE = /^[a-z][a-z0-9-]{1,62}$/
 
-const EDITABLE = ['models', 'base_url', 'api_key', 'runpod_api_key', 'kaggle_api_token', 'kernel', 'via', 'idle_minutes', 'price_in', 'price_out', 'price_hour', 'daily_cap', 'monthly_cap', 'concurrency']
+const EDITABLE = ['models', 'base_url', 'api_key', 'runpod_api_key', 'kaggle_api_token', 'kernel', 'via', 'idle_minutes', 'price_in', 'price_out', 'price_cached', 'price_hour', 'daily_cap', 'monthly_cap', 'concurrency']
 
 function buildInitial(w: WorkerRow): Values {
   return {
@@ -125,6 +126,7 @@ function buildInitial(w: WorkerRow): Values {
     idle_minutes: w.kaggle?.idle_minutes ?? w.pod?.idle_minutes,
     price_in: w.api && !w.pod ? w.api.price.input : undefined,
     price_out: w.api && !w.pod ? w.api.price.output : undefined,
+    price_cached: w.api && !w.pod ? w.api.price.cached ?? undefined : undefined,
     price_hour: w.pod?.price_hour ?? undefined,
     daily_cap: w.api?.caps?.daily_usd ?? undefined,
     monthly_cap: w.api?.caps?.monthly_usd ?? undefined,
@@ -268,6 +270,7 @@ export default function WorkerForm({ mode, workerId }: { mode: 'new' | 'edit'; w
       const first = chosen.models[0]
       if (first && targetFields.includes('price_in')) next.price_in = first.price_in
       if (first && targetFields.includes('price_out')) next.price_out = first.price_out
+      if (first?.price_cached !== undefined && targetFields.includes('price_cached')) next.price_cached = first.price_cached
       setValues(next)
       return
     }

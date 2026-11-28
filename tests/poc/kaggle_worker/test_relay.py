@@ -117,7 +117,61 @@ def test_anthropic_requests_and_answers_are_translated():
     choice = answer["choices"][0]
     assert choice["finish_reason"] == "tool_calls" and choice["message"]["content"] == "Đọc tiếp"
     assert choice["message"]["tool_calls"][0]["function"] == {"name": "read", "arguments": '{"path": "b.py"}'}
-    assert answer["usage"] == {"prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050}
+    assert answer["usage"] == {"prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050,
+                               "prompt_tokens_details": {"cached_tokens": 900}, "cache_creation_input_tokens": 0}
+
+
+def test_cache_reads_and_writes_are_priced_apart_and_unset_prices_err_high():
+    claude = spec("https://api.anthropic.com", kind="anthropic", price_in=4.0, price_out=20.0, price_cached=0.20)
+    # Anthropic: 100 fresh, 2000 written, 50000 read, 500 out (Opus 5.5 list prices).
+    usage = anthropic_to_openai({"content": [], "usage": {
+        "input_tokens": 100, "cache_creation_input_tokens": 2000, "cache_read_input_tokens": 50000,
+        "output_tokens": 500}}, "claude")["usage"]
+    assert claude.cost(usage) == pytest.approx((100 * 4 + 2000 * 5 + 50000 * 0.2 + 500 * 20) / 1e6)
+    # OpenAI-style (Muse Spark 1.3): cached tokens are part of prompt_tokens.
+    muse = spec("https://api.meta.ai/v1", price_in=1.25, price_out=4.25, price_cached=0.15)
+    usage = {"prompt_tokens": 10000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 8000}}
+    assert muse.cost(usage) == pytest.approx((2000 * 1.25 + 8000 * 0.15 + 100 * 4.25) / 1e6)
+    # No cache prices set: reads cost the input price, Anthropic writes 1.25x — never less than the bill.
+    assert spec("https://x/v1", price_in=1.25, price_out=4.25).cost(usage) == pytest.approx(
+        (10000 * 1.25 + 100 * 4.25) / 1e6)
+    plain = spec("https://api.anthropic.com", kind="anthropic", price_in=4.0, price_out=20.0)
+    assert plain.cost({"prompt_tokens": 1000, "cache_creation_input_tokens": 1000}) == pytest.approx(1000 * 5 / 1e6)
+    assert plain.cost({"prompt_tokens": 10, "prompt_tokens_details": None}) == pytest.approx(10 * 4 / 1e6)
+    assert plain.cost(None) == 0.0
+    # The hold before a call assumes the whole prompt may be written to the cache.
+    body = {"messages": [{"role": "user", "content": "x" * 400}], "max_tokens": 16}
+    prompt = len(json.dumps(body["messages"])) // 4 + 1
+    assert plain.estimate(body) == pytest.approx((prompt * 5 + 16 * 20) / 1e6)
+
+
+def test_cache_tokens_reach_the_spend_and_gateway_journals():
+    from poc.kaggle_worker.journal import request_record
+
+    async def scenario():
+        seen, records = [], []
+        answer = openai_answer(prompt=10000, completion=100)
+        answer["usage"]["prompt_tokens_details"] = {"cached_tokens": 8000}
+        upstream = TestServer(fake_provider([(200, answer)], seen))
+        await upstream.start_server()
+        gateway = ModelGateway([WorkerAuth("api", TOKEN, ("gpt",))])
+        relay = RelayWorker(spec(str(upstream.make_url("/v1")), price_cached=0.5), gateway,
+                            SpendLedger(clock=lambda: DAY),
+                            journal=lambda name, record: records.append((name, record)), clock=lambda: DAY)
+        task = asyncio.create_task(relay.run(beat_every=0.05))
+        job = await gateway.submit({"model": "gpt", "messages": [{"role": "user", "content": "hi"}]}, tag="t-1")
+        result = await asyncio.wait_for(job.future, 5)
+        task.cancel()
+        await upstream.close()
+        return records, result
+
+    records, result = asyncio.run(scenario())
+    [spend] = [r for name, r in records if name == "spend"]
+    assert (spend["cached_tokens"], spend["cache_write_tokens"]) == (8000, 0)
+    assert spend["usd"] == pytest.approx((2000 * 2 + 8000 * 0.5 + 100 * 8) / 1e6)
+    record = request_record(job_id="j", tag="t-1", requested="gpt", model="gpt", worker="api", attempts=1,
+                            created_at=0, assigned_at=0, finished_at=1, body={}, result=result, error=None)
+    assert record["cached_tokens"] == 8000
 
 
 def test_an_anthropic_worker_sends_its_key_and_version_header():
@@ -264,7 +318,12 @@ def test_relay_providers_in_the_config(tmp_path):
     assert set(workers) == {"kaggle-han", "openrouter"} and len(workers["openrouter"].token) >= 24
     assert {"gpt", "claude"} <= set(gateway_models(config))
 
+    raw["providers"][-1] = relay_provider(tmp_path, price={"input": 1.25, "output": 4.25, "cached": 0.15})
+    [relay] = relay_specs(validate_config(raw))
+    assert (relay.price_cached, relay.price_cache_write) == (0.15, None)
     for bad, message in (({"base_url": "http://openrouter.ai/v1"}, "must use https"),
+                         ({"price": {"input": 1, "cached": -1}}, "non-negative"),
+                         ({"price": {"input": 1, "cache_read": 1}}, "price takes input/output/cached/cache_write"),
                          ({"kind": "gemini"}, "kind must be openai or anthropic"),
                          ({"upstream": {"other": "x"}}, "not one of this provider's models"),
                          ({"price": {"input": -1}}, "non-negative"),
@@ -307,13 +366,14 @@ def test_worker_add_api_and_spend_commands(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": asked.append(prompt) or "sk-or-new")
     assert cli.main(["--config", str(path), "worker", "add-api", "openrouter", "--kind", "openai",
                      "--base-url", "https://openrouter.ai/api/v1", "--model", "gpt=openai/gpt-5-mini",
-                     "--model", "claude", "--price-in", "0.25", "--price-out", "2", "--daily-cap", "1"]) == 0
+                     "--model", "claude", "--price-in", "0.25", "--price-out", "2", "--price-cached", "0.025",
+                     "--daily-cap", "1"]) == 0
     report = json.loads(capsys.readouterr().out)
     key = tmp_path / "secrets" / "api_key_openrouter"
     assert key.read_text() == "sk-or-new\n" and key.stat().st_mode & 0o777 == 0o600 and len(asked) == 1
     assert "sk-or-new" not in json.dumps(report) and "warning" not in report
     saved = json.loads(path.read_text())["providers"][-1]
-    assert saved["relay"] == {"kind": "openai", "price": {"input": 0.25, "output": 2.0},
+    assert saved["relay"] == {"kind": "openai", "price": {"input": 0.25, "output": 2.0, "cached": 0.025},
                               "base_url": "https://openrouter.ai/api/v1", "upstream": {"gpt": "openai/gpt-5-mini"},
                               "caps": {"daily_usd": 1.0}}
     assert (saved["model"], saved["models"], saved["quota"]["concurrency"]) == ("gpt", ["claude"], 2)

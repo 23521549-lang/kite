@@ -107,7 +107,7 @@ export type WorkerRow = {
     kind: string
     base_url?: string | null
     stream: boolean
-    price: { input: number; output: number }
+    price: { input: number; output: number; cached?: number | null }
     caps: { daily_usd?: number | null; monthly_usd?: number | null }
     upstream: Record<string, string>
   }

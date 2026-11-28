@@ -68,6 +68,8 @@ class RelaySpec:
     slots: int = 1
     price_in: float = 0.0               # USD per million prompt tokens
     price_out: float = 0.0              # USD per million completion tokens
+    price_cached: float | None = None   # per million prompt tokens read from the cache; None: price_in
+    price_cache_write: float | None = None   # per million written to it (Anthropic); None: see below
     daily_cap: float | None = None      # USD
     monthly_cap: float | None = None    # USD
     timeout: float = 600.0
@@ -82,10 +84,27 @@ class RelaySpec:
     def upstream_model(self, model: str) -> str:
         return self.upstream.get(model, model)
 
+    @property
+    def cached_price(self) -> float:
+        return self.price_in if self.price_cached is None else self.price_cached
+
+    @property
+    def cache_write_price(self) -> float:
+        """Unset: Anthropic's price for a 5-minute cache write, 1.25x input. Only Anthropic bills writes."""
+        if self.price_cache_write is not None:
+            return self.price_cache_write
+        return self.price_in * 1.25 if self.kind == "anthropic" else self.price_in
+
     def cost(self, usage: dict[str, Any] | None) -> float:
+        """Prompt tokens are priced by where they came from: read from the cache, written to it, or neither.
+        shortcut: one price per worker; Haiku 5.5 prompts over 100k tokens cost 5x, so a worker whose
+        prompts often pass that is configured with the higher tier's prices."""
         usage = usage or {}
         prompt, completion = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
-        return (prompt * self.price_in + completion * self.price_out) / 1_000_000
+        cached, written = cache_tokens(usage)
+        fresh = max(prompt - cached - written, 0)
+        return (fresh * self.price_in + cached * self.cached_price + written * self.cache_write_price
+                + completion * self.price_out) / 1_000_000
 
     def estimate(self, body: dict[str, Any]) -> float:
         """The most this request can cost: the reservation held against the caps before it runs.
@@ -105,7 +124,16 @@ class RelaySpec:
         except (TypeError, ValueError):
             prompt_chars = 0
         prompt = prompt_chars // 4 + 1
-        return (prompt * self.price_in + completion * self.price_out) / 1_000_000
+        # The whole prompt may be written to the cache, which costs more than reading it plainly.
+        return (prompt * max(self.price_in, self.cache_write_price) + completion * self.price_out) / 1_000_000
+
+
+def cache_tokens(usage: dict[str, Any]) -> tuple[int, int]:
+    """(read from the cache, written to it) prompt tokens of an OpenAI-format usage: OpenAI's
+    ``prompt_tokens_details.cached_tokens``; the write count is Anthropic's, kept by anthropic_to_openai."""
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    return int(cached or 0), int(usage.get("cache_creation_input_tokens") or 0)
 
 
 def _day(ts: float) -> str:
@@ -364,15 +392,16 @@ def anthropic_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
     if calls:
         message["tool_calls"] = calls
     usage = data.get("usage") or {}
-    prompt = sum(int(usage.get(k) or 0) for k in
-                 ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    read, written = int(usage.get("cache_read_input_tokens") or 0), int(usage.get("cache_creation_input_tokens") or 0)
+    prompt = int(usage.get("input_tokens") or 0) + read + written
     completion = int(usage.get("output_tokens") or 0)
     return {"id": f"chatcmpl-{data.get('id', token_secrets.token_hex(8))}", "object": "chat.completion",
             "created": int(time.time()), "model": model,
             "choices": [{"index": 0, "message": message,
                          "finish_reason": STOP_REASONS.get(data.get("stop_reason"), "stop")}],
-            "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
-                      "total_tokens": prompt + completion}}
+            # OpenAI's shape, with the cache reads where OpenAI puts them and Anthropic's write count.
+            "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+                      "prompt_tokens_details": {"cached_tokens": read}, "cache_creation_input_tokens": written}}
 
 
 async def anthropic_call(spec: RelaySpec, body: dict[str, Any], session, sink: ChunkSink | None = None) -> dict[str, Any]:
@@ -549,10 +578,12 @@ class RelayWorker:
                 self.ledger.release(reservation)
         elif usd:
             self.ledger.add(self.spec.worker_id, usd, self.clock())
+        cached, written = cache_tokens(usage)
         record = {"worker": self.spec.worker_id, "model": job.model,
                   "upstream": self.spec.upstream_model(job.model), "tag": job.tag,
                   "prompt_tokens": int(usage.get("prompt_tokens") or 0),
                   "completion_tokens": int(usage.get("completion_tokens") or 0),
+                  "cached_tokens": cached, "cache_write_tokens": written,
                   "usd": round(usd, 6), "estimated": at_estimate}
         if self.spec.kind == "anthropic" and forced_tool(job.body):
             record["tool_choice_dropped"] = True      # the model may answer in text where a tool was forced
@@ -608,6 +639,7 @@ def relay_specs(config) -> list[RelaySpec]:
         key = resolve_secret(p.secrets["api_key"]) if p.secrets.get("api_key") else None
         specs.append(RelaySpec(p.effective_worker_id, r.kind, r.base_url, key, p.model_ids, dict(r.upstream),
                                slots=p.concurrency, price_in=r.price_in, price_out=r.price_out,
+                               price_cached=r.price_cached, price_cache_write=r.price_cache_write,
                                daily_cap=r.daily_cap, monthly_cap=r.monthly_cap, timeout=r.timeout,
                                stream=r.stream, pod=r.pod, max_tokens=r.max_tokens))
     return specs

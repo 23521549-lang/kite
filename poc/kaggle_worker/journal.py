@@ -129,9 +129,11 @@ def request_record(*, job_id: str, tag: str | None, requested: str, model: str, 
         timings = result.get("timings") or {}
         choices = result.get("choices") or [{}]
         message = (choices[0] or {}).get("message") or {}
+        details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
         record.update({
             "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
-            "cached_tokens": timings.get("cache_n"),
+            # llama-server's cache_n, else the API's own count (OpenAI's place; relay.py puts Claude's there).
+            "cached_tokens": timings["cache_n"] if "cache_n" in timings else details.get("cached_tokens"),
             "prompt_tps": round(timings["prompt_per_second"], 1) if timings.get("prompt_per_second") else None,
             "gen_tps": round(timings["predicted_per_second"], 1) if timings.get("predicted_per_second") else None,
             "finish_reason": (choices[0] or {}).get("finish_reason"),

@@ -303,6 +303,8 @@ def _parser() -> argparse.ArgumentParser:
                               "own name (repeat for more models)")
     add_api.add_argument("--price-in", type=float, default=0.0, help="USD per million prompt tokens (0: free)")
     add_api.add_argument("--price-out", type=float, default=0.0, help="USD per million completion tokens")
+    add_api.add_argument("--price-cached", type=float, default=None,
+                         help="USD per million prompt tokens read from the provider's cache (default: --price-in)")
     add_api.add_argument("--daily-cap", type=float, default=None, help="USD per day; then the worker stops")
     add_api.add_argument("--monthly-cap", type=float, default=None, help="USD per month; then the worker stops")
     add_api.add_argument("--concurrency", type=int, default=2, help="requests at once (default 2)")
@@ -562,6 +564,8 @@ def _worker_add_api(args: argparse.Namespace) -> int:
         if target.strip():
             upstream[name.strip()] = target.strip()
     relay: dict = {"kind": args.kind, "price": {"input": args.price_in, "output": args.price_out}}
+    if args.price_cached is not None:
+        relay["price"]["cached"] = args.price_cached
     if args.base_url:
         relay["base_url"] = args.base_url
     if upstream:
@@ -728,7 +732,8 @@ def _worker_spend(args: argparse.Namespace) -> int:
             row.update(kind=p.relay.pod.provider, pod=p.relay.pod.pod_id,
                        price_hour=p.relay.pod.price_hour if p.relay.pod.price_hour is not None else "giá RunPod báo")
         else:
-            row["price_per_mtok"] = {"input": p.relay.price_in, "output": p.relay.price_out}
+            row["price_per_mtok"] = {"input": p.relay.price_in, "output": p.relay.price_out,
+                                     "cached": p.relay.price_cached}
         rows.append(row)
     _emit({"workers": rows, "note": "giờ UTC; API: token mỗi câu trả lời nhân giá bạn nhập; máy thuê: số giờ "
                                     "máy bật nhân giá theo giờ"})
