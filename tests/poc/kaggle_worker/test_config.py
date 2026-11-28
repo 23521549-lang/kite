@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from poc.kaggle_worker.config import ConfigError, load_config, redact_config, validate_config
+from poc.kaggle_worker.config import (ConfigError, load_config, redact_config, sandbox_settings_from_config,
+                                      validate_config)
 
 
 def valid_config():
@@ -47,6 +48,25 @@ def test_the_web_section_takes_only_the_confirm_codes_switch():
     for wrong in ({"confirm_code": True}, {"confirm_codes": "yes"}):
         raw["web"] = wrong
         with pytest.raises(ConfigError, match="web accepts only confirm_codes"):
+            validate_config(raw)
+
+
+def test_the_cascade_is_off_unless_listed_and_only_for_coding():
+    raw = valid_config()
+    assert validate_config(raw).routing.cascade == ()
+    raw["routing"] = {"cascade": {"coding": ["qwen3.6", "muse-spark-1.3", "claude-opus-5.5"]},
+                      "cascade_max_usd": 0.5}
+    routing = validate_config(raw).routing
+    assert routing.cascade == ("qwen3.6", "muse-spark-1.3", "claude-opus-5.5")
+    assert (routing.cascade_max_seconds, routing.cascade_max_usd) == (1800.0, 0.5)
+    raw["sandbox"] = {}
+    settings = sandbox_settings_from_config(validate_config(raw))
+    assert settings.cascade == routing.cascade and settings.cascade_max_usd == 0.5
+    for wrong, message in (({"cascade": {"analysis": ["qwen3.6"]}}, "only takes coding"),
+                           ({"cascade": {"coding": "qwen3.6"}}, "must be a list of model IDs"),
+                           ({"cascade_max_usd": -1}, "at least 0")):
+        raw["routing"] = wrong
+        with pytest.raises(ConfigError, match=message):
             validate_config(raw)
 
 

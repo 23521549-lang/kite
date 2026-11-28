@@ -511,6 +511,7 @@ class SandboxActivityBackend:
                 tools[key] += stats[key]
         status, code, output = "not_started", None, ""
         fast_status, fast_seconds, ask, repro, fast_attempts = "off", 0.0, None, "off", 0
+        fast_model, cascade, capped = route.model_id, [], ""   # who wrote the last fast fix; the cascade's steps
         if self.settings.fast_path and task.task_type == "coding" and test_command:
             ask = self._cancellable(task.task_id, sbx.gateway_asker(
                 self.settings, route.model_id, tag=clean_tag(task.task_id) or slug, pin=route.worker_id))
@@ -538,29 +539,55 @@ class SandboxActivityBackend:
                 helpers = [self._cancellable(task.task_id, sbx.gateway_asker(
                     self.settings, route.model_id, tag=f"{clean_tag(task.task_id) or slug}-b{i + 2}", pin=other))
                     for i, other in enumerate(others)]
+                async def run_fast(asker, model: str, helpers_=()) -> sbx.FastResult:
+                    step = asyncio.create_task(asyncio.to_thread(
+                        sbx.fast_path, work, goal, graph, asker, test_command=test_command, check=check_template,
+                        template=template, run_tests=lambda after: in_loop(run_tests(after)),
+                        run_check=lambda after: in_loop(run_check(after)),
+                        run_one=lambda kind, command: in_loop(one(kind, command)),
+                        helpers=helpers_, retries=self.settings.fast_retries,
+                        progress=lambda line: self._trace(task.task_id, "fast_note", note=line)))
+                    while True:
+                        done, _ = await asyncio.wait({step}, timeout=self.heartbeat_seconds)
+                        if done:
+                            break
+                        heartbeat({"task_id": task.task_id, "state": "FAST_PATH",
+                                   "seconds": round(time.monotonic() - started)})
+                    fast = step.result()
+                    with (root / "agent.log").open("a", encoding="utf-8") as stream:
+                        stream.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} fast repro {fast.repro} "
+                                     f"model={model} =====\n{fast.repro_answer}")
+                        stream.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} fast {fast.status} "
+                                     f"({fast.attempts} bản) model={model} =====\n{fast.answer}")
+                        for line in fast.log:
+                            stream.write(f"\n{line}")
+                    return fast
+
                 self._trace(task.task_id, "fast_start", helpers=len(helpers))
-                step = asyncio.create_task(asyncio.to_thread(
-                    sbx.fast_path, work, goal, graph, ask, test_command=test_command, check=check_template,
-                    template=template, run_tests=lambda after: in_loop(run_tests(after)),
-                    run_check=lambda after: in_loop(run_check(after)),
-                    run_one=lambda kind, command: in_loop(one(kind, command)),
-                    helpers=helpers, retries=self.settings.fast_retries,
-                    progress=lambda line: self._trace(task.task_id, "fast_note", note=line)))
-                while True:
-                    done, _ = await asyncio.wait({step}, timeout=self.heartbeat_seconds)
-                    if done:
+                fast = await run_fast(ask, route.model_id, helpers)
+                # Cascade (routing.cascade.coding): a stronger model writes the next fast fix while the first
+                # failed cleanly (the clone is back as it was). A kept candidate (repro_disputed,
+                # old_tests_failed) goes to the agent as before; "skipped" means no code was found to fix.
+                tag = clean_tag(task.task_id) or slug
+                for model in sbx.cascade_after(self.settings.cascade, route.model_id):
+                    if fast.status in ("passed", "skipped", "repro_disputed", "old_tests_failed"):
                         break
-                    heartbeat({"task_id": task.task_id, "state": "FAST_PATH",
-                               "seconds": round(time.monotonic() - started)})
-                fast = step.result()
+                    elapsed = round(time.monotonic() - started, 1)
+                    usd = task_usage(self.journal, tag)["usd"]
+                    over = ("time" if elapsed >= self.settings.cascade_max_seconds else
+                            "usd" if usd >= self.settings.cascade_max_usd else "")
+                    self._trace(task.task_id, "cascade_step", model=model, after=fast.status,
+                                seconds=elapsed, usd=usd, stopped=over or None)
+                    if over:
+                        capped = over
+                        break
+                    cascade.append({"model": fast_model, "outcome": fast.status})
+                    fast_model = model
+                    fast = await run_fast(self._cancellable(task.task_id, sbx.gateway_asker(
+                        self.settings, model, tag=tag)), model)
+                if cascade:
+                    cascade.append({"model": fast_model, "outcome": fast.status})
                 fast_status, repro, fast_attempts = fast.status, fast.repro, fast.attempts
-                with (root / "agent.log").open("a", encoding="utf-8") as stream:
-                    stream.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} fast repro {fast.repro} "
-                                 f"model={route.model_id} =====\n{fast.repro_answer}")
-                    stream.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} fast {fast.status} "
-                                 f"({fast.attempts} bản) model={route.model_id} =====\n{fast.answer}")
-                    for line in fast.log:
-                        stream.write(f"\n{line}")
                 if fast.status == "passed":
                     status, code, output = "ok", 0, fast.answer
                     test_code, test_output = 0, fast.test_output
@@ -708,10 +735,13 @@ class SandboxActivityBackend:
                         }.get(repro, "no reproduction test, so the agent reviewed it")
             lines.insert(0, f"Kite fast path: the fix came from "
                             f"{'one model call' if fast_attempts <= 1 else f'candidate {fast_attempts} of a few one-call fixes'}"
+                            f"{f' of {fast_model} (cascade after {len(cascade) - 1} failed step(s))' if cascade else ''}"
                             f" ({fast_seconds}s in all) and passed "
                             f"Kite's tests; {evidence}; no agent session was needed to write it.")
         elif fast_status not in ("off", "skipped"):
-            lines.insert(0, f"Kite fast path: tried ({fast_status}, {fast_seconds}s), then the agent took over.")
+            tried = (f", cascade {' -> '.join(step['model'] for step in cascade)}" if cascade else "") + \
+                (f", cascade stopped at its {capped} cap" if capped else "")
+            lines.insert(0, f"Kite fast path: tried ({fast_status}, {fast_seconds}s{tried}), then the agent took over.")
         if stuck_stops:
             lines.append(f"Kite stopped the agent {stuck_stops} time(s) for repeating the same steps.")
         added, removed = sbx.patch_size(patch)
@@ -755,7 +785,8 @@ class SandboxActivityBackend:
             "check_command": check_ran, "check_exit_code": check_code, "scratch_files": scratch,
             "fast_path": fast_status, "fast_seconds": fast_seconds, "review_mode": review_mode, "repro": repro,
             "fast_attempts": fast_attempts, "patch_added": added, "patch_removed": removed, **tools, **usage,
-            "verified": verified, "verified_reason": verified_reason,
+            "verified": verified, "verified_reason": verified_reason, **({"cascade": cascade} if cascade else {}),
+            **({"cascade_stopped": capped} if capped else {}),
         }, indent=2, ensure_ascii=False), encoding="utf-8")
         run = {"task_id": task.task_id, "task_type": task.task_type, "repo": task.repo_path,
                "model": route.model_id, "worker": route.worker_id, "goal": short(task.goal, 500),
@@ -767,7 +798,8 @@ class SandboxActivityBackend:
                "repro": repro, "fast_attempts": fast_attempts, "verified": verified,
                "verified_reason": verified_reason,
                "changed_files": changed, "lines_added": added, "lines_removed": removed,
-               "context_chars": len(context), **tools, **usage}
+               "context_chars": len(context), **tools, **usage, **({"cascade": cascade} if cascade else {}),
+               **({"cascade_stopped": capped} if capped else {})}
         trace = read_jsonl(root / "trace.jsonl")          # the whole task, setup included
         if trace and isinstance(trace[0].get("ts"), (int, float)):
             run["wall_seconds"] = round(self.clock() - trace[0]["ts"], 1)

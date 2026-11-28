@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -575,6 +576,68 @@ def test_backend_fast_path_solves_with_one_call_or_hands_over_to_the_agent(tmp_p
     assert "Kite fast path: tried (tests_failed" in result.summary
     saved = json.loads((backend.task_dir("task-fast-bad") / "result.json").read_text())
     assert saved["fast_path"] == "tests_failed" and saved["verified"] is True and saved["fast_attempts"] == 1
+
+
+def test_the_cascade_asks_the_next_model_only_after_a_failed_fast_fix_and_within_its_caps(tmp_path, monkeypatch):
+    from poc.kaggle_worker.journal import Journal, read_jsonl
+    from test_sandbox import FIX, REPRO
+
+    asked = []
+
+    def asker(settings, model, *, tag, pin=None, timeout=900):
+        def ask(prompt):
+            asked.append((model, tag, pin))
+            return "ỔN" if "RÀ SOÁT cuối" in prompt else REPRO if "TRƯỚC khi sửa" in prompt else FIX
+        return ask
+
+    monkeypatch.setattr(sbx, "gateway_asker", asker)
+    cascade = sbx.SandboxSettings(uid=1000, setup_command="pip install -r requirements.txt",
+                                  cascade=("qwen3.6", "devstral"))
+
+    def run(name, fake, settings=cascade, spent=0.0):
+        repo, head = make_repo(tmp_path / name)
+        store = make_store(tmp_path / name)
+        backend = make_backend(tmp_path / name, store, fake, settings=settings)
+        if spent:
+            Journal(backend.state_dir / "journal").write("spend", {"tag": name, "usd": spent})
+        task = make_task(store, repo, head, name)
+
+        async def scenario():
+            work = await backend.prepare_workspace(task, "k1")
+            route = await backend.reserve_route(task, "k2")
+            session = await backend.prepare_opencode_session(task, route, work, None, "k3")
+            return await backend.run_opencode(task, route, work, "", session, "k4", lambda beat: None)
+
+        result = asyncio.run(scenario())
+        return backend, result, read_jsonl(backend.task_dir(name) / "trace.jsonl")
+
+    for name in ("up", "all", "time", "usd"):
+        (tmp_path / name).mkdir()
+    # qwen3.6's fix fails the tests; devstral (not pinned to the task's worker) writes one that passes.
+    fake = FakeDocker(test_returncodes=[1, 0])
+    backend, result, trace = run("up", fake)
+    assert fake.kinds() == ["setup", "repro", "quick", "test", "repro", "quick", "test"]
+    assert ("devstral", "up", None) in asked and "agent" not in fake.kinds()
+    assert "of devstral (cascade after 1 failed step(s))" in result.summary
+    saved = json.loads((backend.task_dir("up") / "result.json").read_text())
+    assert saved["fast_path"] == "passed" and saved["cascade"] == [
+        {"model": "qwen3.6", "outcome": "tests_failed"}, {"model": "devstral", "outcome": "passed"}]
+    (step,) = [e for e in trace if e["event"] == "cascade_step"]
+    assert step["model"] == "devstral" and step["after"] == "tests_failed" and step["stopped"] is None
+    # Every step fails: the agent takes over, and the summary names the models tried.
+    fake = FakeDocker(test_returncodes=[1, 1, 0])
+    _backend, result, _trace = run("all", fake)
+    assert fake.kinds()[:8] == ["setup", "repro", "quick", "test", "repro", "quick", "test", "agent"]
+    assert "Kite fast path: tried (tests_failed" in result.summary and "cascade qwen3.6 -> devstral" in result.summary
+    # The caps are checked before each step: past either, no next model is asked.
+    for name, settings, spent in (("time", replace(cascade, cascade_max_seconds=0), 0.0), ("usd", cascade, 1.5)):
+        fake = FakeDocker(test_returncodes=[1, 0])
+        backend, result, trace = run(name, fake, settings, spent)
+        assert fake.kinds()[:5] == ["setup", "repro", "quick", "test", "agent"]
+        assert [e["stopped"] for e in trace if e["event"] == "cascade_step"] == [name]
+        assert f"cascade stopped at its {name} cap" in result.summary
+        assert json.loads((backend.task_dir(name) / "result.json").read_text())["cascade_stopped"] == name
+    assert not any(model == "devstral" and tag in ("time", "usd") for model, tag, _pin in asked)
 
 
 def test_backend_uses_repo_lessons_reports_cost_and_notifies_when_done(tmp_path):

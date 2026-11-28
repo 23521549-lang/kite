@@ -164,6 +164,13 @@ class SandboxSettings:
     model_context: dict[str, int] = field(default_factory=dict)
     # Longest answer per served model (config.model_outputs), told to OpenCode; missing models: 8192.
     model_output: dict[str, int] = field(default_factory=dict)
+    # Cascade for coding tasks (config routing.cascade.coding, cheap to strong): when the fast fix of the
+    # routed model fails Kite's tests, the next model writes one, and so on; the agent takes over after the
+    # last. Empty = off. Both caps are checked before each step: the cascade's time from the first fast
+    # fix, and what the task spent on API workers.
+    cascade: tuple[str, ...] = ()
+    cascade_max_seconds: float = 1800.0
+    cascade_max_usd: float = 1.0
 
 
 @dataclass
@@ -840,6 +847,13 @@ def gateway_asker(settings: SandboxSettings, model: str, *, tag: str, pin: str |
             raise SandboxError(f"the model used all {FAST_MAX_TOKENS} tokens thinking and gave no answer")
         return content
     return ask
+
+
+def cascade_after(cascade: Sequence[str], model: str) -> list[str]:
+    """The cascade's models still to try after ``model``: the ones listed after it, or all of them when the
+    routed model is not in the list (it was the cheap first step)."""
+    steps = list(cascade)
+    return steps[steps.index(model) + 1:] if model in steps else steps
 
 
 def idle_helpers(settings: SandboxSettings, model: str, *, exclude: str | None, limit: int = 1) -> list[str]:

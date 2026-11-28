@@ -296,6 +296,10 @@ class RoutingConfig:
     model_skill: dict[str, dict[str, float]] = field(default_factory=dict)
     # Models without reliable tool calling: chat / Q&A through the gateway only, never a sandbox agent.
     chat_only: tuple[str, ...] = ()
+    # Coding tasks: models to try in turn when the fast fix fails Kite's tests (sandbox.SandboxSettings.cascade).
+    cascade: tuple[str, ...] = ()
+    cascade_max_seconds: float = 1800.0
+    cascade_max_usd: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -602,9 +606,16 @@ def _validate_routing(raw: Any) -> RoutingConfig:
     """Optional dispatcher settings: model quality per task type and model-switch cost."""
     routing = _mapping(raw, "routing")
     unknown = set(routing) - {"swap_penalty_per_second", "load_seconds_cached", "load_seconds_cold",
-                              "default_skill", "model_skill", "chat_only"}
+                              "default_skill", "model_skill", "chat_only", "cascade", "cascade_max_seconds",
+                              "cascade_max_usd"}
     if unknown:
         raise ConfigError("routing has unsupported fields")
+    cascade = _mapping(routing.get("cascade", {}), "routing.cascade")
+    if set(cascade) - {"coding"}:
+        raise ConfigError("routing.cascade only takes coding (the cascade is judged by Kite's tests)")
+    steps = cascade.get("coding", [])
+    if not isinstance(steps, list) or not all(isinstance(m, str) and _MODEL.fullmatch(m) for m in steps):
+        raise ConfigError("routing.cascade.coding must be a list of model IDs, cheap to strong")
     skill_raw = _mapping(routing.get("model_skill", {}), "routing.model_skill")
     skill: dict[str, dict[str, float]] = {}
     for task_type, scores in skill_raw.items():
@@ -629,6 +640,10 @@ def _validate_routing(raw: Any) -> RoutingConfig:
         default_skill=_number(routing.get("default_skill", 0.0), "routing.default_skill"),
         model_skill=skill,
         chat_only=tuple(dict.fromkeys(chat_only)),
+        cascade=tuple(dict.fromkeys(steps)),
+        cascade_max_seconds=_number(routing.get("cascade_max_seconds", 1800.0), "routing.cascade_max_seconds",
+                                    minimum=0),
+        cascade_max_usd=_number(routing.get("cascade_max_usd", 1.0), "routing.cascade_max_usd", minimum=0),
     )
 
 
@@ -856,6 +871,8 @@ def sandbox_settings_from_config(config: KiteConfig):
         fast_retries=sb.fast_retries, fast_parallel=sb.fast_parallel,
         model_context=model_contexts(config, gateway_models(config)),
         model_output=model_outputs(config, gateway_models(config)),
+        cascade=config.routing.cascade, cascade_max_seconds=config.routing.cascade_max_seconds,
+        cascade_max_usd=config.routing.cascade_max_usd,
     )
 
 
