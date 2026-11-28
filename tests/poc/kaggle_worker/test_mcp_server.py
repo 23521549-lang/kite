@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from poc.kaggle_worker.config import validate_config
+from poc.kaggle_worker.config import ConfigError, validate_config
 from poc.kaggle_worker.integration import ReviewBundle
 from poc.kaggle_worker.mcp_server import KiteOps, KiteToolError, chat_files
 from poc.kaggle_worker.store import SQLiteSchedulerStore
@@ -514,10 +514,19 @@ def test_chat_files_lock_the_lead_agent_down_and_speak_vietnamese(tmp_path):
     assert config["model"] == "kite/qwen3.6-fast"
     permission = config["permission"]
     assert (permission["edit"], permission["webfetch"], permission["external_directory"]) == ("deny",) * 3
+    assert permission["bash"] == "deny"                  # no shell on the host: Kite's tools do the work
+    # The owner can give it back (opencode.lead_shell: ask): every command is asked, the dangerous refused.
+    raw = _raw_config(tmp_path)
+    raw["opencode"]["lead_shell"] = "ask"
+    permission = json.loads(chat_files(validate_config(raw), lead_model="qwen3.6", kite_command=["kite"],
+                                       allowed_roots=[Path("/home/u")])["opencode.json"])["permission"]
     assert permission["bash"]["*"] == "ask"
     assert list(permission["bash"])[0] == "*"            # OpenCode: the last matching rule wins
     for dangerous in ("sudo *", "docker *", "curl *", "git push*", "*secrets*"):
         assert permission["bash"][dangerous] == "deny"
+    raw["opencode"]["lead_shell"] = "allow"
+    with pytest.raises(ConfigError, match="lead_shell must be deny or ask"):
+        validate_config(raw)
     assert config["mcp"]["kite"]["command"] == ["/k/kite", "--config", "/c.yaml", "mcp", "serve"]
     assert config["provider"]["kite"]["options"]["baseURL"] == "http://127.0.0.1:8787/v1"
     assert "tiếng Việt" in files["AGENTS.md"] and "`/home/u`" in files["AGENTS.md"]

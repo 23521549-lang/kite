@@ -55,8 +55,9 @@ TASK_TYPES = ("coding", "analysis", "review", "docs", "vision")
 OUTPUT_CHARS = 8000
 # Not copied into run_command's scratch copy: large, rebuildable, or machine-specific.
 EXEC_IGNORE = ("node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-# Shell commands of the lead agent (it runs on the host): ask the user for each one, and refuse
-# outright the ones that reach secrets, Docker (= root), the network or the remote. Later rules win.
+# Shell commands of the lead agent (it runs on the host), when the owner turns its shell back on
+# (opencode.lead_shell: ask; the default is deny, OWASP LLM06 Excessive Agency): ask the user for each one,
+# and refuse outright the ones that reach secrets, Docker (= root), the network or the remote. Later rules win.
 LEAD_BASH_PERMISSION = {
     "*": "ask",
     "sudo *": "deny", "su *": "deny", "docker *": "deny", "systemctl *": "deny",
@@ -2287,11 +2288,12 @@ def chat_files(config: KiteConfig, *, lead_model: str, kite_command: list[str], 
         opencode["mcp"].update(owner_mcp_entries(None, Path(state_dir)))
     opencode["provider"]["kite"]["options"]["headers"] = {"X-Kite-Task": "chat"}    # gateway journal source
     # The lead agent runs on the host, outside the sandbox: no edits, no web, nothing outside the chat
-    # folder, and every shell command waits for the user's approval (dangerous ones are refused).
+    # folder, and no shell (its work goes through Kite's tools) unless the owner set lead_shell: ask.
     # "execute" denied: no Code Mode, so Kite's tools are listed and called directly. Through Code Mode
     # (a small JavaScript program per call) qwen3.6 wrote invalid JavaScript twice in one turn on the
     # full-test day. A deny is understood by every OpenCode version; an unknown key would not be.
-    opencode["permission"] = {"edit": "deny", "bash": dict(LEAD_BASH_PERMISSION), "webfetch": "deny",
+    shell = dict(LEAD_BASH_PERMISSION) if config.lead_shell == "ask" else "deny"
+    opencode["permission"] = {"edit": "deny", "bash": shell, "webfetch": "deny",
                               "external_directory": "deny", "execute": "deny"}
     instructions = (LEAD_INSTRUCTIONS
                     .replace("ROOTS", ", ".join(f"`{root}`" for root in allowed_roots))

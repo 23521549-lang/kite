@@ -385,6 +385,9 @@ class KiteConfig:
     gateway: GatewayConfig = field(default_factory=GatewayConfig)
     sandbox: SandboxConfig | None = None
     notify: NotifyConfig = field(default_factory=NotifyConfig)
+    # Shell of the chat's lead agent, which runs on the host: "deny" (its work goes through Kite's tools),
+    # or "ask" (each command waits for approval; mcp_server.LEAD_BASH_PERMISSION).
+    lead_shell: str = "deny"
 
 
 @dataclass(frozen=True)
@@ -458,6 +461,9 @@ def validate_config(raw: Any, *, known_adapters: set[str] | None = None) -> Kite
         raise ConfigError("Temporal, OpenCode and Harness² paths/endpoints must be non-empty strings")
     if not isinstance(port, int) or not 1 <= port <= 65535:
         raise ConfigError("opencode.server.port must be between 1 and 65535")
+    lead_shell = opencode.get("lead_shell", "deny")
+    if lead_shell not in ("deny", "ask"):
+        raise ConfigError("opencode.lead_shell must be deny or ask")
     providers_raw = root.get("providers")
     if not isinstance(providers_raw, list):
         raise ConfigError("providers must be a list")
@@ -543,7 +549,7 @@ def validate_config(raw: Any, *, known_adapters: set[str] | None = None) -> Kite
     sandbox = _validate_sandbox(root.get("sandbox"))
     return KiteConfig(1, endpoint, queue, executable, host, port, checkout, harness_cli,
                       tuple(providers), routing=routing, gateway=gateway, sandbox=sandbox,
-                      notify=_validate_notify(root.get("notify", {})))
+                      notify=_validate_notify(root.get("notify", {})), lead_shell=lead_shell)
 
 
 def _check_meta_efforts(providers, gateway: "GatewayConfig") -> None:
@@ -943,7 +949,8 @@ def redact_config(config: KiteConfig) -> dict[str, Any]:
     return {
         "schema_version": config.schema_version,
         "temporal": {"endpoint": config.temporal_endpoint, "task_queue": config.temporal_task_queue},
-        "opencode": {"executable": config.opencode_executable, "server": {"host": config.opencode_host, "port": config.opencode_port}},
+        "opencode": {"executable": config.opencode_executable, "server": {"host": config.opencode_host, "port": config.opencode_port},
+                     "lead_shell": config.lead_shell},
         "harness2": {"checkout": config.harness2_checkout, "cli": config.harness2_cli},
         "providers": [{"id": p.id, "adapter": p.adapter, "enabled": p.enabled, "model": p.model,
                        "models": list(p.model_ids), "owner": p.owner, "worker_id": p.effective_worker_id,
