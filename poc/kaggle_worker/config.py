@@ -212,6 +212,17 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
 
 
 @dataclass(frozen=True)
+class WarmWindow:
+    """launch.warm: the hours (Asia/Bangkok, like the scheduler) the owner wants this worker up before
+    the first question, on these ISO weekdays (1 = Monday), while its weekly GPU quota left is at least
+    ``min_quota_hours``. Outside the window nothing changes: the notebook ends after idle_minutes."""
+    days: tuple[int, ...]
+    start: str                          # HH:MM
+    end: str                            # HH:MM, later than start (no window over midnight)
+    min_quota_hours: float
+
+
+@dataclass(frozen=True)
 class LaunchConfig:
     kernel: str                         # "<kaggle user>/<notebook slug>" of the owner's worker notebook
     idle_minutes: int = 30              # a notebook Kite started ends after this long without a job
@@ -233,6 +244,7 @@ class LaunchConfig:
     # only runs the prebuilt when the file it finds hashes to this; unset or mismatched means it
     # builds from source (pinned commit) instead of executing an unverified binary.
     llama_server_sha256: str | None = None
+    warm: WarmWindow | None = None      # off unless the owner sets a window (kite worker warm)
 
 
 LAUNCH_TOKEN_MODES = ("kaggle-secret", "per-launch")
@@ -245,7 +257,7 @@ _ACCELERATOR = re.compile(r"^[A-Za-z0-9]{2,40}$")
 def _validate_launch(raw: Any, label: str, secrets: dict[str, str], models: tuple[str, ...]) -> LaunchConfig:
     launch = _mapping(raw, label)
     unknown = set(launch) - {"kernel", "idle_minutes", "token", "accelerator", "max_hours", "model",
-                             "kaggle_username", "via", "notebook", "llama_server_sha256"}
+                             "kaggle_username", "via", "notebook", "llama_server_sha256", "warm"}
     if unknown:
         raise ConfigError(f"{label} has unsupported fields")
     kernel = launch.get("kernel")
@@ -284,7 +296,23 @@ def _validate_launch(raw: Any, label: str, secrets: dict[str, str], models: tupl
             raise ConfigError(f"{label}.llama_server_sha256 must be a 64-character hex SHA-256 digest "
                               "(sha256sum of the llama-server binary in your kite-llama-bin dataset)")
         sha256 = sha256.lower()
-    return LaunchConfig(kernel, idle, token, accelerator, hours, model, username, via, notebook, sha256)
+    warm = _validate_warm(launch["warm"], f"{label}.warm") if launch.get("warm") is not None else None
+    return LaunchConfig(kernel, idle, token, accelerator, hours, model, username, via, notebook, sha256, warm)
+
+
+def _validate_warm(raw: Any, label: str) -> WarmWindow:
+    warm = _mapping(raw, label)
+    if set(warm) != {"days", "from", "to", "min_quota_hours"}:
+        raise ConfigError(f"{label} needs exactly days, from, to and min_quota_hours")
+    days = warm["days"]
+    if (not isinstance(days, list) or not days or len(set(days)) != len(days)
+            or not all(isinstance(d, int) and not isinstance(d, bool) and 1 <= d <= 7 for d in days)):
+        raise ConfigError(f"{label}.days must be ISO weekdays, 1 (Monday) to 7 (Sunday)")
+    times = [warm["from"], warm["to"]]
+    if not all(isinstance(t, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) for t in times) or times[0] >= times[1]:
+        raise ConfigError(f"{label}.from and .to must be HH:MM with from before to (same day)")
+    return WarmWindow(tuple(sorted(days)), times[0], times[1],
+                      _number(warm["min_quota_hours"], f"{label}.min_quota_hours", minimum=0))
 
 
 @dataclass(frozen=True)

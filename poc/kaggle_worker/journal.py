@@ -181,6 +181,20 @@ def _source(tag: str | None) -> str:
     return "bench" if tag.startswith("bench-") else "task"
 
 
+def first_chat_waits(requests: list[dict]) -> dict:
+    """Each day's first chat request (Asia/Bangkok days): how long it waited for a worker. A worker
+    kept warm (launch.warm) should bring this down; compare days with and without the window."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    chats = [r for r in requests if _source(r.get("tag")) == "chat" and isinstance(r.get("ts"), (int, float))]
+    first: dict[str, dict] = {}
+    for request in sorted(chats, key=lambda r: r["ts"]):
+        first.setdefault(datetime.fromtimestamp(request["ts"], ZoneInfo("Asia/Bangkok")).date().isoformat(), request)
+    waits = sorted(r.get("queue_s") or 0.0 for r in first.values())
+    return {"days": len(waits), "median_s": waits[len(waits) // 2], "max_s": waits[-1]} if waits else {"days": 0}
+
+
 def summarize(journal: Journal, *, since: float | None = None) -> dict:
     """Success rates, time and tokens per model and task type, failure reasons, gateway health."""
     launches = journal.read("launches", since)
@@ -228,6 +242,7 @@ def summarize(journal: Journal, *, since: float | None = None) -> dict:
                        "tool_errors": dict(tool_errors)},
         "gateway": {
             "requests": len(requests),
+            "first_chat_wait": first_chat_waits(requests),
             "by_source": dict(Counter(_source(r.get("tag")) for r in requests)),
             "errors": dict(Counter(r.get("error", "?")[:80] for r in requests if r.get("outcome") != "ok")),
             "by_model": {model: {
@@ -289,6 +304,9 @@ def launch_summary(records: list[dict]) -> dict:
     events = Counter(r.get("event") for r in records)
     return {
         "pushes": events.get("push", 0),
+        # launch.warm: starts inside the owner's window, and days a low GPU quota held one back
+        "warm_starts": sum(r.get("event") == "push" and r.get("reason") == "warm" for r in records),
+        "warm_skipped": events.get("warm_skipped", 0),
         "connected": sum(r.get("event") == "alive" and not r.get("by_hand") for r in records),
         # runs Kite did not push (Save Version pressed on kaggle.com) that connected
         "connected_by_hand": sum(r.get("event") == "alive" and bool(r.get("by_hand")) for r in records),

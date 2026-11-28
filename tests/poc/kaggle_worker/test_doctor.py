@@ -201,6 +201,8 @@ def test_doctor_shows_the_share_of_drafted_tokens_and_whether_the_mtp_dataset_is
     from poc.kaggle_worker.journal import Journal, draft_acceptance
 
     raw, path = config_for(tmp_path, launch=True)
+    raw["providers"][0]["launch"]["warm"] = {"days": [1, 2, 3, 4, 5], "from": "08:00", "to": "11:00",
+                                             "min_quota_hours": 6}
     gateway = Journal(tmp_path / "journal")
     for model, drafted, accepted in (("qwen3.6", 100, 60), ("qwen3.6", 50, 30), ("devstral", 40, 10),
                                      ("claude-opus-5.5", None, None), ("qwen3.6", 0, 0)):
@@ -224,6 +226,7 @@ def test_doctor_shows_the_share_of_drafted_tokens_and_whether_the_mtp_dataset_is
     named = by_name(run_checks(validate_config(raw), path, fake))
     assert named["đoán trước qwen3.6"].detail.startswith("model nhận 60% số token đoán trước (90/150, 2 request")
     assert named["đoán trước devstral"].status == "ok" and "claude" not in " ".join(named)
+    assert named["giữ ấm kaggle-han"].detail == "T2, T3, T4, T5, T6 08:00–11:00 (giờ Bangkok), khi quota GPU tuần còn từ 6 giờ"
     assert named["MTP kaggle-han"].status == "ok" and "chưa gắn kite-gguf-qwen3-6-mtp" in named["MTP kaggle-han"].detail
     attached[:] = ["hanle/kite-gguf-qwen3-6-mtp", "hanle/kite-llama-bin"]
     assert "đã gắn kite-gguf-qwen3-6-mtp" in by_name(run_checks(validate_config(raw), path, fake))["MTP kaggle-han"].detail

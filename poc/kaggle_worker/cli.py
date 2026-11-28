@@ -286,6 +286,16 @@ def _parser() -> argparse.ArgumentParser:
                            help="what a push sends: stub (one cell that downloads the worker code from Kite; "
                                 "default) or full (this repository's whole notebook)")
     autostart.add_argument("--off", action="store_true", help="remove autostart from this worker")
+    warm = worker_commands.add_parser(
+        "warm", help="keep an autostart worker up during these hours (Asia/Bangkok) before the first question, "
+                     "while its weekly GPU quota left stays above a threshold (default: no window)")
+    warm.add_argument("worker_id")
+    warm.add_argument("--days", default="1-5", help="ISO weekdays: 1-5 (Monday to Friday, default), 1,3,5, 6-7")
+    warm.add_argument("--from", dest="start", default=None, help="HH:MM, start of the window")
+    warm.add_argument("--to", dest="end", default=None, help="HH:MM, end of the window (same day)")
+    warm.add_argument("--min-quota-hours", type=float, default=None,
+                      help="start only while this many GPU hours are left this week (doctor warns under 3)")
+    warm.add_argument("--off", action="store_true", help="no window: start only when work arrives")
     start = worker_commands.add_parser("start", help="start the worker's Kaggle notebook now (autostart)")
     start.add_argument("worker_id")
     start.add_argument("--model", default=None, help="model to load first")
@@ -831,6 +841,35 @@ def _cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _worker_warm(args: argparse.Namespace) -> int:
+    """Set or remove ``launch.warm`` of an autostart worker (the gateway reads it when it starts)."""
+    import yaml
+
+    raw = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    provider = next((p for p in raw.get("providers") or [] if args.worker_id in (p.get("id"), p.get("worker_id"))),
+                    None)
+    if provider is None or not isinstance(provider.get("launch"), dict):
+        raise ConfigError(f"{args.worker_id} has no autostart: kite worker autostart {args.worker_id} --kernel ...")
+    if args.off:
+        provider["launch"].pop("warm", None)
+    else:
+        if args.start is None or args.end is None or args.min_quota_hours is None:
+            raise ConfigError("cần --from HH:MM, --to HH:MM và --min-quota-hours (hoặc --off)")
+        days: list[int] = []
+        for part in args.days.split(","):
+            low, _, high = part.strip().partition("-")
+            if not (low.isdigit() and (not high or high.isdigit())):
+                raise ConfigError("--days: số thứ trong tuần 1-7, ví dụ 1-5 hoặc 1,3,5")
+            days += range(int(low), int(high or low) + 1)
+        provider["launch"]["warm"] = {"days": sorted(set(days)), "from": args.start, "to": args.end,
+                                      "min_quota_hours": args.min_quota_hours}
+    backup = _save_config(args.config, raw)
+    _emit({"worker": args.worker_id, "warm": provider["launch"].get("warm"), "backup": str(backup),
+           "next": "sudo systemctl restart kite-gateway (Compose: sudo kite-stack restart gateway): the gateway "
+                   "reads the window when it starts"})
+    return 0
+
+
 def _worker_autostart(args: argparse.Namespace) -> int:
     """Add (or remove) ``launch`` for a pull worker and store its Kaggle API token as a 0600 file."""
     import yaml
@@ -866,7 +905,8 @@ def _worker_autostart(args: argparse.Namespace) -> int:
         launch = {"kernel": args.kernel, "idle_minutes": args.idle_minutes, "token": args.token}
         if args.model:
             launch["model"] = args.model
-        for key, value in (("via", args.via or old.get("via")), ("notebook", args.notebook or old.get("notebook"))):
+        for key, value in (("via", args.via or old.get("via")), ("notebook", args.notebook or old.get("notebook")),
+                           ("llama_server_sha256", old.get("llama_server_sha256")), ("warm", old.get("warm"))):
             if value:
                 launch[key] = value
         provider["launch"] = launch
@@ -2602,6 +2642,8 @@ def _operator_command(args: argparse.Namespace) -> int:
         return _worker_add(args)
     if args.command == "worker" and args.worker_command == "autostart":
         return _worker_autostart(args)
+    if args.command == "worker" and args.worker_command == "warm":
+        return _worker_warm(args)
     if args.command == "worker" and args.worker_command == "add-api":
         return _worker_add_api(args)
     if args.command == "worker" and args.worker_command == "add-runpod":

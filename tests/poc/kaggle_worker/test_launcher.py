@@ -59,6 +59,7 @@ class FakeKaggle:
         self.envs: list[dict] = []
         self.pushed: dict | None = None
         self.metadata: dict | None = None
+        self.quota = "resource,used,remaining,total\nGPU,20.00h,10.00h,30.00h\n"
 
     def __call__(self, command, env, timeout):
         args = command[1:]
@@ -68,6 +69,8 @@ class FakeKaggle:
             return 0, f'{args[2]} has status "KernelWorkerStatus.{self.status}"\n'
         if args[:2] == ["kernels", "logs"]:
             return 0, self.log
+        if args == ["quota", "-v"]:
+            return 0, self.quota
         if args[:2] == ["kernels", "pull"]:
             folder = Path(args[args.index("-p") + 1])
             (folder / "kite-worker.ipynb").write_text("{}")
@@ -529,6 +532,65 @@ def test_worker_autostart_command_stores_the_token_and_edits_the_config(tmp_path
     assert "KGAT_new" not in json.dumps(report) and report["next"][1] == "kite worker start kaggle-han"
     assert cli.main(["--config", str(path), "worker", "autostart", "kaggle-han", "--kernel", "x/y", "--off"]) == 0
     assert "launch" not in json.loads(path.read_text())["providers"][0]
+
+
+def test_a_warm_window_starts_the_worker_inside_it_while_the_weekly_quota_allows(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    monday = datetime(2026, 11, 30, 8, 30, tzinfo=ZoneInfo("Asia/Bangkok")).timestamp()
+    warm = {"days": [1, 2, 3, 4, 5], "from": "08:00", "to": "11:00", "min_quota_hours": 6}
+
+    async def scenario(quota, at, allow=True):
+        lines = []
+        _config, _gateway, launcher, fake, clock = make(tmp_path, launch={"kernel": "hanle/kite-worker", "warm": warm},
+                                                        journal=lines.append)
+        launcher.allow = lambda worker: allow
+        fake.quota = f"resource,used,remaining,total\nGPU,1h,{quota}h,30h\n"
+        clock["now"] = at
+        await launcher.keep_warm()
+        await launcher.keep_warm()                     # the next minute: nothing more
+        return launcher.states["kaggle-han"], fake, lines
+
+    state, fake, lines = asyncio.run(scenario(10, monday))
+    assert (state.state, state.reason) == ("starting", "warm")
+    assert [c[:2] for c in fake.calls] == [["quota", "-v"], ["kernels", "status"], ["kernels", "pull"],
+                                           ["kernels", "push"]]
+    assert [(line["event"], line["reason"]) for line in lines] == [("push", "warm")]
+    # Below the threshold: no start, one journal line for the day and no second quota read.
+    state, fake, lines = asyncio.run(scenario(5.5, monday))
+    assert state.state == "idle" and fake.calls == [["quota", "-v"]]
+    assert [(line["event"], line["quota_hours"], line["min_quota_hours"]) for line in lines] == [
+        ("warm_skipped", 5.5, 6.0)]
+    # Outside the hours or the days, or with the owner's autostart switch off: nothing at all.
+    for at, allow in ((monday - 3600, True), (monday + 3 * 3600, True), (monday - 2 * 86400, True), (monday, False)):
+        state, fake, lines = asyncio.run(scenario(10, at, allow))
+        assert fake.calls == [] and lines == [] and state.state == "idle"
+
+
+def test_warm_windows_are_validated_and_set_from_the_cli(tmp_path, capsys):
+    raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
+    for wrong in ({"days": [0], "from": "08:00", "to": "09:00", "min_quota_hours": 1},
+                  {"days": [1], "from": "10:00", "to": "09:00", "min_quota_hours": 1},
+                  {"days": [1], "from": "8:00", "to": "09:00", "min_quota_hours": 1},
+                  {"days": [1], "from": "08:00", "to": "09:00"}):
+        raw["providers"][0]["launch"]["warm"] = wrong
+        with pytest.raises(ConfigError):
+            validate_config(raw)
+    raw["providers"][0]["launch"].pop("warm")
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    assert cli.main(["--config", str(path), "worker", "warm", "kaggle-han", "--days", "1-3,5", "--from", "08:00",
+                     "--to", "10:30", "--min-quota-hours", "6"]) == 0
+    assert "restart kite-gateway" in json.loads(capsys.readouterr().out)["next"]
+    warm = {"days": [1, 2, 3, 5], "from": "08:00", "to": "10:30", "min_quota_hours": 6.0}
+    assert json.loads(path.read_text())["providers"][0]["launch"]["warm"] == warm
+    assert validate_config(json.loads(path.read_text())).providers[0].launch.warm.days == (1, 2, 3, 5)
+    # Setting autostart up again keeps the window (and the llama-server hash).
+    assert cli.main(["--config", str(path), "worker", "autostart", "kaggle-han", "--kernel", "hanle/kite-worker"]) == 0
+    assert json.loads(path.read_text())["providers"][0]["launch"]["warm"] == warm
+    assert cli.main(["--config", str(path), "worker", "warm", "kaggle-han", "--off"]) == 0
+    assert "warm" not in json.loads(path.read_text())["providers"][0]["launch"]
 
 
 def test_chat_setup_tells_the_mcp_server_which_model_to_start(tmp_path, capsys):

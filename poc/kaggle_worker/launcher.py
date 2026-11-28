@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from dataclasses import dataclass, field
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -61,6 +62,7 @@ LAUNCH_WINDOW_SECONDS = 6 * 3600       # a pushed run starts well within this; l
 QUEUE_NOTIFY_SECONDS = 180.0
 MAX_FAILURES = 2                       # runs that stopped before connecting: then wait for `--force`
 WAIT_CLICK_SECONDS = 3600.0            # launch.via browser: how long to wait for Save Version by hand
+WARM_QUOTA_SECONDS = 600.0             # launch.warm: read the Kaggle quota at most this often per worker
 
 
 def kaggle_url(kernel: str) -> str:
@@ -103,6 +105,15 @@ def kaggle_command() -> str:
     """The Kaggle CLI installed next to Kite (``.venv/bin/kaggle``), else the one on PATH."""
     sibling = Path(sys.executable).with_name("kaggle")
     return str(sibling) if sibling.exists() else (shutil.which("kaggle") or "kaggle")
+
+
+def gpu_hours_left(output: str) -> float | None:
+    """GPU hours left this week from ``kaggle quota -v`` (``GPU,used,remaining,total,...``), or None."""
+    row = next((line.split(",") for line in output.splitlines() if line.startswith("GPU,")), None)
+    try:
+        return float(row[2].strip().rstrip("h")) if row and len(row) >= 4 else None
+    except ValueError:
+        return None
 
 
 def parse_status(output: str) -> str | None:
@@ -152,6 +163,8 @@ class LaunchState:
     # reconnects after a gateway restart is not counted (22 Nov: version 14, saved by hand after Kite's
     # version 13 was cancelled, left "connected: 0" in the journal).
     absent_seen: bool = False
+    warm_checked: float = 0.0      # launch.warm: when the quota was last read for it
+    warm_skipped: str = ""         # the day a low quota was already journaled (once a day)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def report(self, now: float) -> dict[str, Any]:
@@ -264,6 +277,11 @@ class KaggleLauncher:
         code, output = self._kaggle(worker_id, ["kernels", "status", self.states[worker_id].spec.kernel], 60)
         status = parse_status(output) if code == 0 else None
         return status, (parse_failure(output) if status else output.strip()[-300:])
+
+    def quota_hours(self, worker_id: str) -> float | None:
+        """GPU hours left this week on the worker's Kaggle account (``kaggle quota -v``), or None."""
+        code, output = self._kaggle(worker_id, ["quota", "-v"], 60)
+        return gpu_hours_left(output) if code == 0 else None
 
     def kernel_error(self, worker_id: str) -> str:
         """Why the latest run stopped, from its log (``kaggle kernels logs``; older CLIs: empty)."""
@@ -583,10 +601,38 @@ class KaggleLauncher:
                            f"{state.worker_id}: {(why or status)[:200]}. Mở {url} để xem log.")
                 print(f"kite gateway: autostart {state.worker_id}: {state.detail}", file=sys.stderr)
 
+    async def keep_warm(self) -> None:
+        """launch.warm: inside the owner's window, start a worker that is not up, while its weekly GPU
+        quota left is at least the window's threshold (read at most every WARM_QUOTA_SECONDS; a low
+        quota is journaled once a day). Outside the window nothing: the run ends after idle_minutes."""
+        from .schedules import BANGKOK_TZ
+
+        now = self.clock()
+        local = datetime.fromtimestamp(now, BANGKOK_TZ)
+        for wid, state in self.states.items():
+            warm = state.spec.warm
+            if (warm is None or local.isoweekday() not in warm.days
+                    or not warm.start <= local.strftime("%H:%M") < warm.end or not self.allow(wid)):
+                continue
+            self._refresh(state)
+            today = local.date().isoformat()
+            if (state.state in ("alive", "launching", "waiting", "starting") or state.warm_skipped == today
+                    or now - state.warm_checked < WARM_QUOTA_SECONDS):
+                continue
+            state.warm_checked = now
+            left = await asyncio.to_thread(self.quota_hours, wid)
+            if left is None or left < warm.min_quota_hours:
+                state.warm_skipped = today
+                self._record(state, "warm_skipped", reason="warm", quota_hours=left,
+                             min_quota_hours=warm.min_quota_hours)
+                continue
+            await self.wake(worker=wid, reason="warm")
+
     async def watch(self, every: float = 60.0) -> None:
         while True:
             await asyncio.sleep(every)
             try:
                 await self.check_starting()
+                await self.keep_warm()
             except Exception as exc:
                 print(f"kite gateway: autostart check failed: {exc}", file=sys.stderr)

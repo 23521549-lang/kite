@@ -121,12 +121,12 @@ def gpu_quota(p: Probes, command: str, token_file: str) -> tuple[str, str, str]:
     row = next((line.split(",") for line in output.splitlines() if line.startswith("GPU,")), None)
     if code != 0 or not row or len(row) < 4:
         return SKIP, "không đọc được (kaggle CLI cũ chưa có lệnh quota?)", ""
+    from .launcher import gpu_hours_left
+
     remaining, total = row[2].strip(), row[3].strip()
     refresh = f", làm mới {row[4].strip()[:16]}" if len(row) > 4 and row[4].strip() else ""
-    try:
-        low = float(remaining.rstrip("h")) < 3
-    except ValueError:
-        low = False
+    left = gpu_hours_left(output)
+    low = left is not None and left < 3
     return (WARN if low else OK), f"còn {remaining} / {total}{refresh}", (
         "gần hết: bộ đo dài (polyglot ~7–11 giờ) để tuần sau" if low else "")
 
@@ -322,6 +322,9 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
                     "dài hạn, không tự hết hạn — ai đọc được Secret là mạo danh worker mãi cho tới khi xoay vòng",
                     f"kite worker rotate-token {wid} rồi cập nhật Kaggle Secret, hoặc đặt "
                     "launch.token: per-launch")
+            if (warm := provider.launch.warm) is not None:
+                add(f"giữ ấm {wid}", OK, f"{', '.join('CN' if d == 7 else f'T{d + 1}' for d in warm.days)} {warm.start}–{warm.end} "
+                    f"(giờ Bangkok), khi quota GPU tuần còn từ {warm.min_quota_hours:g} giờ")
             reference = provider.secrets.get("kaggle_api_token", "")
             if found and reference.startswith("file:"):
                 add(f"quota GPU {wid}", *gpu_quota(p, command, reference[5:]))

@@ -62,6 +62,24 @@ def test_summary_gives_rates_reasons_and_gateway_health(tmp_path):
     assert summarize(make_journal(tmp_path / "again"), since=5000.0)["tasks"]["runs"] == 0
 
 
+def test_summary_counts_warm_starts_and_the_wait_of_each_days_first_chat(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    clock = {"now": 0.0}
+    journal = Journal(tmp_path, clock=lambda: clock["now"])
+    for day, hour, wait, tag in ((1, 8, 420.0, "chat"), (1, 9, 2.0, "chat"), (2, 7, 1.0, "task-1"),
+                                 (2, 8, 3.0, "chat"), (3, 23, 600.0, "chat")):
+        clock["now"] = datetime(2026, 12, day, hour, tzinfo=ZoneInfo("Asia/Bangkok")).timestamp()
+        journal.write("gateway", {"tag": tag, "model": "qwen3.6", "queue_s": wait, "outcome": "ok"})
+    for event, reason in (("push", "warm"), ("push", "request"), ("warm_skipped", "warm")):
+        journal.write("launches", {"event": event, "reason": reason, "worker": "kaggle-han"})
+    report = summarize(journal)
+    # Days 1, 2 and 3 (Bangkok): 420 s, 3 s (the task request does not count), 600 s.
+    assert report["gateway"]["first_chat_wait"] == {"days": 3, "median_s": 420.0, "max_s": 600.0}
+    assert (report["autostart"]["warm_starts"], report["autostart"]["warm_skipped"]) == (1, 1)
+
+
 def test_show_task_collects_everything_about_one_task(tmp_path):
     journal = make_journal(tmp_path)
     trace = tmp_path / "trace.jsonl"
