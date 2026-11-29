@@ -90,6 +90,9 @@ class RelayConfig:
     # Anthropic: send Claude's thinking back in tool loops (relay.ThinkingMemory). Needs adaptive thinking
     # (Claude 5.5, Fable 5.2): set false for an older model.
     keep_thinking: bool = False
+    # Anthropic fast mode (Opus 5.5, Fable 5.2): "fast" sends speed: fast, up to 2.5x the output speed at
+    # twice the price. A worker of its own with its own prices; off unless set.
+    speed: str = "standard"
 
 
 POD_PROVIDERS = ("runpod",)
@@ -133,7 +136,7 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
 
     r = _mapping(raw, where)
     unknown = set(r) - {"kind", "base_url", "upstream", "price", "caps", "timeout_seconds", "stream", "pod",
-                        "max_tokens", "allow_training_on_my_data", "cache_ttl", "keep_thinking"}
+                        "max_tokens", "allow_training_on_my_data", "cache_ttl", "keep_thinking", "speed"}
     if unknown:
         raise ConfigError(f"{where} has unsupported fields: {', '.join(sorted(unknown))}")
     kind = r.get("kind")
@@ -205,10 +208,13 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
     keep_thinking = r.get("keep_thinking", kind == "anthropic")
     if not isinstance(keep_thinking, bool) or (keep_thinking and kind != "anthropic"):
         raise ConfigError(f"{where}.keep_thinking is true or false, for Anthropic")
+    speed = r.get("speed", "standard")
+    if speed not in ("standard", "fast") or (speed == "fast" and kind != "anthropic"):
+        raise ConfigError(f"{where}.speed is standard or fast (Anthropic's fast mode)")
     return RelayConfig(kind, base_url.rstrip("/"), tuple((k, v.strip()) for k, v in upstream.items()),
                        numbers["price_in"], numbers["price_out"], numbers["daily_cap"], numbers["monthly_cap"],
                        numbers["timeout"], stream or pod is not None, pod, max_tokens,
-                       numbers["price_cached"], numbers["price_cache_write"], cache_ttl, keep_thinking)
+                       numbers["price_cached"], numbers["price_cache_write"], cache_ttl, keep_thinking, speed)
 
 
 @dataclass(frozen=True)

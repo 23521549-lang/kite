@@ -107,6 +107,7 @@ class RelaySpec:
     price_cache_write: float | None = None   # per million written to it (Anthropic); None: see below
     cache_ttl: str = "5m"               # Anthropic prompt cache lifetime: 5m or 1h (writes cost 1.25x or 2x)
     keep_thinking: bool = False         # Anthropic: send Claude's thinking blocks back (ThinkingMemory)
+    speed: str = "standard"             # Anthropic: "fast" = fast mode (Opus 5.5, Fable 5.2; its own prices)
     daily_cap: float | None = None      # USD
     monthly_cap: float | None = None    # USD
     timeout: float = 600.0
@@ -444,6 +445,10 @@ def anthropic_body(spec: RelaySpec, body: dict[str, Any], memory: ThinkingMemory
         # next turn reads the conversation so far at a tenth of the input price or less (docs: prompt caching).
         "cache_control": {"type": "ephemeral", **({"ttl": "1h"} if spec.cache_ttl == "1h" else {})},
     }
+    if spec.speed == "fast":
+        # Faster output, not a faster first token; its own rate limit (a 429 is not retried at standard speed)
+        # and its own cache. shortcut: Opus 5 and 4.8 also need the beta header fast-mode-2026-02-01 (unsent).
+        out["speed"] = "fast"
     if spec.keep_thinking:
         # Adaptive is the default on Claude 5.5 and Fable 5.2, and block_binding needs it on Sonnet and Haiku.
         out["thinking"] = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
@@ -499,7 +504,8 @@ def anthropic_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
                          "finish_reason": STOP_REASONS.get(data.get("stop_reason"), "stop")}],
             # OpenAI's shape, with the cache reads where OpenAI puts them and Anthropic's write count.
             "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
-                      "prompt_tokens_details": {"cached_tokens": read}, "cache_creation_input_tokens": written}}
+                      "prompt_tokens_details": {"cached_tokens": read}, "cache_creation_input_tokens": written,
+                      **({"speed": usage["speed"]} if usage.get("speed") else {})}}
 
 
 async def anthropic_call(spec: RelaySpec, body: dict[str, Any], session, sink: ChunkSink | None = None,
@@ -801,6 +807,8 @@ class RelayWorker:
                   "usd": round(usd, 6), "estimated": at_estimate}
         if self.spec.kind == "anthropic" and forced_tool(job.body):
             record["tool_choice_dropped"] = True      # the model may answer in text where a tool was forced
+        if usage.get("speed"):
+            record["speed"] = usage["speed"]          # Anthropic says which speed it ran at (fast mode)
         self._record("spend", record)
         self.gateway.complete(self.spec.worker_id, job.job_id, {"status": "ok", "response": response})
         if self.ledger.over_cap(self.spec, self.clock()):
@@ -854,7 +862,7 @@ def relay_specs(config) -> list[RelaySpec]:
         specs.append(RelaySpec(p.effective_worker_id, r.kind, r.base_url, key, p.model_ids, dict(r.upstream),
                                slots=p.concurrency, price_in=r.price_in, price_out=r.price_out,
                                price_cached=r.price_cached, price_cache_write=r.price_cache_write,
-                               cache_ttl=r.cache_ttl, keep_thinking=r.keep_thinking,
+                               cache_ttl=r.cache_ttl, keep_thinking=r.keep_thinking, speed=r.speed,
                                daily_cap=r.daily_cap, monthly_cap=r.monthly_cap, timeout=r.timeout,
                                stream=r.stream, pod=r.pod, max_tokens=r.max_tokens))
     return specs

@@ -251,6 +251,54 @@ def test_an_anthropic_worker_sends_its_key_and_version_header():
     assert "tool_choice" not in body and [r for n, r in records if n == "spend"][0]["tool_choice_dropped"] is True
 
 
+def test_a_fast_mode_worker_asks_for_speed_fast_and_its_spend_says_which_speed_ran(tmp_path, monkeypatch, capsys):
+    from poc.kaggle_worker import cli
+
+    body = {"model": "claude", "messages": [{"role": "user", "content": "hi"}]}
+    assert "speed" not in anthropic_body(spec("https://api.anthropic.com", kind="anthropic"), body)
+
+    async def scenario():
+        seen, records = [], []
+        reply = {"id": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}],
+                 "usage": {"input_tokens": 1000, "output_tokens": 100, "speed": "fast"}}
+        upstream = TestServer(fake_provider([(200, reply)], seen))
+        await upstream.start_server()
+        gateway = ModelGateway([WorkerAuth("claude-fast", TOKEN, ("claude-fast",))])
+        relay = RelayWorker(spec(str(upstream.make_url("")).rstrip("/"), worker_id="claude-fast", kind="anthropic",
+                                 models=("claude-fast",), upstream={"claude-fast": "claude-opus-5-5"},
+                                 price_in=8.0, price_out=40.0, speed="fast"),
+                            gateway, SpendLedger(), journal=lambda name, record: records.append((name, record)))
+        task = asyncio.create_task(relay.run(beat_every=0.05))
+        job = await gateway.submit({**body, "model": "claude-fast"}, tag="chat")
+        await asyncio.wait_for(job.future, 5)
+        task.cancel()
+        await upstream.close()
+        return seen, records
+
+    seen, records = asyncio.run(scenario())
+    assert seen[0][2]["speed"] == "fast" and seen[0][2]["model"] == "claude-opus-5-5"
+    [spend] = [r for name, r in records if name == "spend"]
+    assert spend["speed"] == "fast" and spend["usd"] == pytest.approx((1000 * 8 + 100 * 40) / 1e6)
+    # In the config only for Anthropic; kite worker add-api --fast writes it.
+    raw = raw_config(tmp_path)
+    (tmp_path / "secrets" / "worker_token_kaggle-han").write_text("w" * 40 + "\n")
+    raw["providers"].append(relay_provider(tmp_path, kind="anthropic", base_url=None, upstream={}, speed="fast"))
+    assert relay_specs(validate_config(raw))[0].speed == "fast"
+    for bad in ({"speed": "fast"}, {"kind": "anthropic", "base_url": None, "upstream": {}, "speed": "turbo"}):
+        raw["providers"][-1] = relay_provider(tmp_path, **bad)
+        with pytest.raises(ConfigError, match="speed is standard or fast"):
+            validate_config(raw)
+    raw["providers"].pop()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "sk-ant-new")
+    assert cli.main(["--config", str(path), "worker", "add-api", "claude-fast", "--kind", "anthropic", "--model",
+                     "claude-opus-5.5-fast=claude-opus-5-5", "--price-in", "8", "--price-out", "40",
+                     "--price-cached", "0.4", "--daily-cap", "2", "--fast"]) == 0
+    capsys.readouterr()
+    assert json.loads(path.read_text())["providers"][-1]["relay"]["speed"] == "fast"
+
+
 def test_a_streamed_claude_answer_reaches_the_client_piece_by_piece_and_is_counted_whole():
     from poc.kaggle_worker.relay import anthropic_call
 

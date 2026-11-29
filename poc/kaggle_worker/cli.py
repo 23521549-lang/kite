@@ -334,6 +334,9 @@ def _parser() -> argparse.ArgumentParser:
                          help="context window told to OpenCode for these models (gateway.model_context; "
                               "default 32768); OpenCode compacts the conversation before it")
     add_api.add_argument("--no-key", action="store_true", help="the API needs no key (a server on this machine)")
+    add_api.add_argument("--fast", action="store_true",
+                         help="Anthropic fast mode (Opus 5.5, Fable 5.2): faster output at twice the price; give "
+                              "this worker its own model name and the fast prices")
     add_pod = worker_commands.add_parser(
         "add-runpod", help="add a rented GPU machine (an existing RunPod pod that serves an OpenAI-compatible "
                            "API, e.g. vLLM): Kite starts it when work arrives and stops it when idle; asks for "
@@ -597,6 +600,8 @@ def _worker_add_api(args: argparse.Namespace) -> int:
         relay["max_tokens"] = args.max_tokens
     if args.stream is not None:
         relay["stream"] = args.stream
+    if args.fast:
+        relay["speed"] = "fast"
     if args.base_url:
         relay["base_url"] = args.base_url
     if upstream:
