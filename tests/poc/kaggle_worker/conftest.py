@@ -3,6 +3,9 @@ unless a test asks for them."""
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
 from poc.kaggle_worker import codemap, sandbox
@@ -18,6 +21,10 @@ def pytest_configure(config):
 def _no_real_home(tmp_path_factory, monkeypatch):
     # Kite also looks in the home folder (bench folders for cleanup and bench history, the chat's
     # sessions for kite busy): on the machine that runs Kite (EC2) a test would see that machine's own.
+    # Playwright keeps finding the browsers installed under the real one (the web pages test).
+    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH",
+                       os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path(cache) / "ms-playwright"))
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
 
 
