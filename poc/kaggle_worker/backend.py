@@ -134,7 +134,8 @@ def task_progress(trace: list[dict], now: float, limit: int = 8) -> dict:
             add(f"đường nhanh: {FAST_OUTCOMES.get(record.get('outcome'), record.get('outcome'))} "
                 f"({duration_vi(record.get('seconds') or 0)})", at)
         elif event == "review_start":
-            phase = ("rà soát bản sửa (một lần gọi model)", at)
+            phase = ("rà soát bản sửa (một lần gọi model"
+                     + (f" {record['model']}" if record.get("model") else "") + ")", at)
         elif event == "review_end":
             phase = None
             add(f"rà soát một lần gọi xong ({duration_vi(record.get('seconds') or 0)})", at)
@@ -172,7 +173,9 @@ def task_slug(task_id: str) -> str:
 
 # How the self-review pass ended, as shown in the task summary.
 REVIEW_NOTES = {"unchanged": "; rà soát: không cần sửa", "kept": "; rà soát: đã sửa thêm, test vẫn qua",
-                "reverted": "; rà soát: làm hỏng test nên đã trả lại bản trước"}
+                "reverted": "; rà soát: làm hỏng test nên đã trả lại bản trước",
+                "failed": "; rà soát một lần gọi không chạy được (không hỏi được model hoặc không áp được), "
+                          "bản sửa giữ nguyên, chưa được rà soát"}
 
 
 class SandboxActivityBackend:
@@ -643,7 +646,7 @@ class SandboxActivityBackend:
                                         sbx.codemap.failing_targets(graph, test_output) if graph is not None else "",
                                         quick=template, stuck=watch.reason)
 
-        review, review_mode = "skipped", ""
+        review, review_mode, reviewer = "skipped", "", route.model_id
         if sbx.wants_review(self.settings, task.task_type, test_command, status, test_code) and check_code in (None, 0):
             before = await asyncio.to_thread(sbx.snapshot_tree, work)
             # A fast fix that passed, or a small agent patch whose tests pass, gets the one-call review; a
@@ -654,10 +657,13 @@ class SandboxActivityBackend:
                      <= sbx.SMALL_REVIEW_LINES)
             if (fast_status == "passed" or small) and self.settings.fast_review and ask is not None:
                 review_mode = "one_call"
-                self._trace(task.task_id, "review_start", mode=review_mode)
+                reviewer = self.settings.review_model or route.model_id
+                review_ask = ask if reviewer == route.model_id else self._cancellable(task.task_id, sbx.gateway_asker(
+                    self.settings, reviewer, tag=clean_tag(task.task_id) or slug))
+                self._trace(task.task_id, "review_start", mode=review_mode, model=reviewer)
                 started = time.monotonic()
                 step = asyncio.create_task(asyncio.to_thread(
-                    sbx.fast_review, work, goal, patch_base, graph, ask, test_command, check_template))
+                    sbx.fast_review, work, goal, patch_base, graph, review_ask, test_command, check_template))
                 while True:
                     done, _ = await asyncio.wait({step}, timeout=self.heartbeat_seconds)
                     if done:
@@ -688,10 +694,11 @@ class SandboxActivityBackend:
                 count_tools(review_output)
             with (root / "agent.log").open("a", encoding="utf-8") as stream:
                 stream.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} review ({review_mode}) "
-                             f"model={route.model_id} exit={review_code} =====\n")
+                             f"model={reviewer} exit={review_code} =====\n")
                 stream.write(review_output)
             if await asyncio.to_thread(sbx.snapshot_tree, work) == before:
-                review = "unchanged"
+                # A one-call review that could not be asked or applied is not an approval.
+                review = "failed" if review_mode == "one_call" and review_code != 0 else "unchanged"
             else:
                 code_after, test_after, _ = await run_tests("review")
                 check_after, check_after_output, check_after_ran = (
@@ -789,6 +796,7 @@ class SandboxActivityBackend:
             "fast_attempts": fast_attempts, "patch_added": added, "patch_removed": removed, **tools, **usage,
             "verified": verified, "verified_reason": verified_reason, **({"cascade": cascade} if cascade else {}),
             **({"cascade_stopped": capped} if capped else {}),
+            **({"review_model": reviewer} if reviewer != route.model_id else {}),
         }, indent=2, ensure_ascii=False), encoding="utf-8")
         run = {"task_id": task.task_id, "task_type": task.task_type, "repo": task.repo_path,
                "model": route.model_id, "worker": route.worker_id, "goal": short(task.goal, 500),
@@ -802,6 +810,7 @@ class SandboxActivityBackend:
                "changed_files": changed, "lines_added": added, "lines_removed": removed,
                "context_chars": len(context), **tools, **usage, **({"cascade": cascade} if cascade else {}),
                **({"cascade_stopped": capped} if capped else {}),
+               **({"review_model": reviewer} if reviewer != route.model_id else {}),
                **({"lessons_used": list(lessons)} if lessons else {})}
         trace = read_jsonl(root / "trace.jsonl")          # the whole task, setup included
         if trace and isinstance(trace[0].get("ts"), (int, float)):

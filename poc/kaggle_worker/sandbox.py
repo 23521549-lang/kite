@@ -151,6 +151,10 @@ class SandboxSettings:
     # After a fast fix passed: review it with one model call too (approve, or SEARCH/REPLACE corrections
     # kept only if the tests and check still pass) instead of a whole agent session.
     fast_review: bool = True
+    # Who does that one-call review (config sandbox.review_model): another model, ideally of another family
+    # (a Claude worker reviewing a Qwen or Muse fix). Empty = the model that fixed. Off until the bench
+    # shows it helps.
+    review_model: str = ""
     # Best-of-N on the fast path (Harness²-style: several cheap candidates, Kite's tests choose). After a
     # candidate fails, ask again this many times, told why the last one failed (never the reproduction
     # test itself: the fix stays independent of it). Off by default: in bench v6, v6b and v6-poly34
@@ -200,7 +204,7 @@ class SandboxRun:
     test_seconds: float = 0.0
     test_output_tail: str = ""
     fix_rounds_used: int = 0
-    review: str = "skipped"       # skipped | unchanged | kept | reverted
+    review: str = "skipped"       # skipped | unchanged | kept | reverted | failed (one-call, not run)
     setup_cached: bool = False    # setup skipped: the dependencies were reused from the cache
     quick_test_runs: int = 0
     quick_test_seconds: float = 0.0
@@ -218,6 +222,7 @@ class SandboxRun:
     fast_path: str = "off"
     fast_seconds: float = 0.0
     review_mode: str = ""         # agent | one_call
+    review_model: str = ""        # the one-call reviewer, when it is not the model that fixed
     fast_attempts: int = 0        # fast-path candidates tried (best-of-N)
     repro: str = "off"            # the fast path's reproduction test: off | none | broken | not_reproduced
     #                               | reproduced
@@ -2538,8 +2543,11 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         if (run.fast_path == "passed" or small) and settings.fast_review and ask is not None:
             # A one-call fix gets a one-call review: approve, or corrections kept only if tests still pass.
             run.review_mode = "one_call"
-            log(f"[{task_id}] vòng rà soát (một lần gọi): {model} đọc lại bản sửa theo yêu cầu và chỗ gọi...")
-            review_code, output = fast_review(workspace, goal, run.patch_base, graph, ask, run.test_command,
+            reviewer = settings.review_model if settings.review_model and asker is None else model
+            review_ask = ask if reviewer == model else gateway_asker(settings, reviewer, tag=task_id)
+            run.review_model = "" if reviewer == model else reviewer
+            log(f"[{task_id}] vòng rà soát (một lần gọi): {reviewer} đọc lại bản sửa theo yêu cầu và chỗ gọi...")
+            review_code, output = fast_review(workspace, goal, run.patch_base, graph, review_ask, run.test_command,
                                               run.check_command)
             if review_code != 0:
                 log(f"[{task_id}] rà soát một lần gọi: {output.splitlines()[0] if output else 'lỗi'}")
@@ -2562,7 +2570,8 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         if run.review_mode == "agent":
             count_tools(output)
         if snapshot_tree(workspace) == before:
-            run.review = "unchanged"
+            # A one-call review that could not be asked or applied is not an approval.
+            run.review = "failed" if run.review_mode == "one_call" and review_code != 0 else "unchanged"
         else:
             code, test_output, _ = run_tests("review")
             check_code, check_output, _ = run_check("review") if code == 0 else (None, "", "")

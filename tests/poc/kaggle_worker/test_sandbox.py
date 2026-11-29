@@ -1025,6 +1025,36 @@ def test_the_fast_path_fixes_a_task_with_one_model_call_and_skips_the_agent(tmp_
     assert "===== fast repro reproduced =====" in agent_log and "===== fast passed (1 bản) =====" in agent_log
 
 
+def test_another_model_does_the_one_call_review_when_set_and_its_failure_only_skips_the_review(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    asked, down = [], []
+
+    def asker(settings, model, *, tag, pin=None, timeout=900):
+        def ask(prompt):
+            asked.append((model, tag))
+            if model == "claude-opus-5.5" and down:
+                raise sbx.SandboxError("gateway: HTTP Error 503")
+            return "ỔN" if "RÀ SOÁT cuối" in prompt else REPRO if "TRƯỚC khi sửa" in prompt else FIX
+        return ask
+
+    monkeypatch.setattr(sbx, "gateway_asker", asker)
+    settings = replace(SETTINGS, review_model="claude-opus-5.5")
+    _, run = run_task(tmp_path, FakeDocker(), "rv1", settings=settings)
+    assert asked == [("qwen3.6", "rv1"), ("qwen3.6", "rv1"), ("claude-opus-5.5", "rv1")]
+    assert run.verified and (run.review_mode, run.review, run.review_model) == ("one_call", "unchanged",
+                                                                                "claude-opus-5.5")
+    # The reviewer's worker is down: the passed fix stays, unreviewed, and the task does not fail.
+    down.append(True)
+    logs: list[str] = []
+    (tmp_path / "b").mkdir()
+    run = sbx.run_task(settings, repo=make_repo(tmp_path / "b"), goal="Sửa average", model="qwen3.6",
+                       models=["qwen3.6"], state_dir=tmp_path / "b" / "state", task_id="rv2", runner=FakeDocker(),
+                       log=logs.append)
+    assert run.verified and run.fast_path == "passed" and run.review == "failed"      # not an approval
+    assert any("rà soát một lần gọi: không hỏi được model" in line for line in logs)
+
+
 def test_the_one_call_review_can_correct_a_fast_fix_but_never_break_it(tmp_path):
     better = ("calc.py\n<<<<<<< SEARCH\n    return sum(xs) / len(xs) if xs else 0\n=======\n"
               "    return sum(xs) / len(xs) if xs else 0.0\n>>>>>>> REPLACE\n")
@@ -1038,12 +1068,12 @@ def test_the_one_call_review_can_correct_a_fast_fix_but_never_break_it(tmp_path)
     fake = FakeDocker(test_returncodes=[0, 1])
     _, run = run_task(tmp_path / "b", fake, "r2", asker=answers(REPRO, FIX, better))
     assert run.review == "reverted" and run.verified and "else 0.0" not in (tmp_path / "b" / "state" / "r2" / "result.patch").read_text()
-    # The review cannot be applied or asked: nothing changes, the fast fix stands.
+    # The review cannot be applied or asked: nothing changes, the fast fix stands, unreviewed.
     (tmp_path / "c").mkdir()
     fake = FakeDocker()
     _, run = run_task(tmp_path / "c", fake, "r3",
                       asker=answers(REPRO, FIX, "calc.py\n<<<<<<< SEARCH\nnope\n=======\nx\n>>>>>>> REPLACE"))
-    assert run.review == "unchanged" and run.verified and [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test"]
+    assert run.review == "failed" and run.verified and [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test"]
     from dataclasses import replace
     (tmp_path / "d").mkdir()
     fake = FakeDocker()

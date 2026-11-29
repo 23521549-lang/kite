@@ -387,6 +387,7 @@ class SandboxConfig:
     quick_tests: bool = True
     fast_path: bool = True
     fast_review: bool = True
+    review_model: str = ""            # model for that one-call review ('' = the model that fixed)
     fast_retries: int = 0             # more one-call fixes after a failed one, told why it failed (0-3)
     fast_parallel: bool = True        # also ask an idle worker that has the model loaded (best-of-N)
     lessons_bm25: bool = False        # a task's lessons by closeness to its goal, not the newest
@@ -754,7 +755,7 @@ def _validate_sandbox(raw: Any) -> SandboxConfig | None:
                          "agent_timeout_seconds", "test_timeout_seconds", "test_command",
                          "setup_command", "setup_network", "setup_timeout_seconds", "docker_command",
                          "fix_rounds", "self_review", "code_map", "deps_cache", "quick_tests", "fast_path", "fast_review",
-                         "fast_retries", "fast_parallel", "lessons_bm25"}
+                         "fast_retries", "fast_parallel", "lessons_bm25", "review_model"}
     if unknown:
         raise ConfigError("sandbox has unsupported fields")
     image = sb.get("image", "kite-sandbox:latest")
@@ -786,6 +787,9 @@ def _validate_sandbox(raw: Any) -> SandboxConfig | None:
     if not isinstance(docker_command, list) or not docker_command or any(
             not isinstance(x, str) or not x.strip() for x in docker_command):
         raise ConfigError("sandbox.docker_command must be a non-empty list such as [docker] or [sudo, docker]")
+    review_model = sb.get("review_model", "")
+    if not isinstance(review_model, str) or (review_model and not _MODEL.fullmatch(review_model)):
+        raise ConfigError("sandbox.review_model must be a model ID ('' = the model that fixed)")
     return SandboxConfig(
         image=image, network=network, gateway_host=str(address), memory=memory,
         cpus=_number(sb.get("cpus", 1.0), "sandbox.cpus", minimum=0.1),
@@ -801,7 +805,7 @@ def _validate_sandbox(raw: Any) -> SandboxConfig | None:
         deps_cache=_flag(sb.get("deps_cache", True), "sandbox.deps_cache"),
         quick_tests=_flag(sb.get("quick_tests", True), "sandbox.quick_tests"),
         fast_path=_flag(sb.get("fast_path", True), "sandbox.fast_path"),
-        fast_review=_flag(sb.get("fast_review", True), "sandbox.fast_review"),
+        fast_review=_flag(sb.get("fast_review", True), "sandbox.fast_review"), review_model=review_model,
         lessons_bm25=_flag(sb.get("lessons_bm25", False), "sandbox.lessons_bm25"),
         fast_retries=_fast_retries(sb.get("fast_retries", 0)),
         fast_parallel=_flag(sb.get("fast_parallel", True), "sandbox.fast_parallel"),
@@ -898,7 +902,7 @@ def sandbox_settings_from_config(config: KiteConfig):
         setup_network=sb.setup_network, setup_timeout_seconds=sb.setup_timeout_seconds,
         docker_command=sb.docker_command, fix_rounds=sb.fix_rounds, self_review=sb.self_review,
         code_map=sb.code_map, deps_cache=sb.deps_cache, quick_tests=sb.quick_tests, fast_path=sb.fast_path, fast_review=sb.fast_review,
-        fast_retries=sb.fast_retries, fast_parallel=sb.fast_parallel, lessons_bm25=sb.lessons_bm25,
+        review_model=sb.review_model, fast_retries=sb.fast_retries, fast_parallel=sb.fast_parallel, lessons_bm25=sb.lessons_bm25,
         model_context=model_contexts(config, gateway_models(config)),
         model_output=model_outputs(config, gateway_models(config)),
         cascade=config.routing.cascade, cascade_max_seconds=config.routing.cascade_max_seconds,

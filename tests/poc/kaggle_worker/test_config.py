@@ -63,7 +63,13 @@ def test_the_cascade_is_off_unless_listed_and_only_for_coding():
     settings = sandbox_settings_from_config(validate_config(raw))
     assert settings.cascade == routing.cascade and settings.cascade_max_usd == 0.5 and not settings.lessons_bm25
     raw["sandbox"] = {"lessons_bm25": True}                     # item 5's switch, off by default too
-    assert sandbox_settings_from_config(validate_config(raw)).lessons_bm25
+    assert sandbox_settings_from_config(validate_config(raw)).lessons_bm25 and not settings.review_model
+    raw["sandbox"] = {"review_model": "claude-opus-5.5"}        # item 4: another model reviews, off by default
+    assert sandbox_settings_from_config(validate_config(raw)).review_model == "claude-opus-5.5"
+    raw["sandbox"] = {"review_model": "bad model"}
+    with pytest.raises(ConfigError, match="sandbox.review_model must be a model ID"):
+        validate_config(raw)
+    raw["sandbox"] = {}
     for wrong, message in (({"cascade": {"analysis": ["qwen3.6"]}}, "only takes coding"),
                            ({"cascade": {"coding": "qwen3.6"}}, "must be a list of model IDs"),
                            ({"cascade_max_usd": -1}, "at least 0")):

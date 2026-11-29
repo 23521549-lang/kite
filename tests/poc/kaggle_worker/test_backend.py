@@ -578,6 +578,51 @@ def test_backend_fast_path_solves_with_one_call_or_hands_over_to_the_agent(tmp_p
     assert saved["fast_path"] == "tests_failed" and saved["verified"] is True and saved["fast_attempts"] == 1
 
 
+def test_a_set_review_model_reviews_the_fast_fix_and_a_failed_review_keeps_it(tmp_path, monkeypatch):
+    from poc.kaggle_worker.journal import read_jsonl
+    from test_sandbox import FIX, REPRO
+
+    asked, down = [], []
+
+    def asker(settings, model, *, tag, pin=None, timeout=900):
+        def ask(prompt):
+            asked.append((model, tag, pin))
+            if model == "claude-opus-5.5" and down:
+                raise sbx.SandboxError("gateway: HTTP Error 503")
+            return "ỔN" if "RÀ SOÁT cuối" in prompt else REPRO if "TRƯỚC khi sửa" in prompt else FIX
+        return ask
+
+    monkeypatch.setattr(sbx, "gateway_asker", asker)
+    settings = sbx.SandboxSettings(uid=1000, setup_command="pip install -r requirements.txt",
+                                   review_model="claude-opus-5.5")
+    for name in ("seen", "down"):
+        if name == "down":
+            down.append(True)
+        (tmp_path / name).mkdir()
+        repo, head = make_repo(tmp_path / name)
+        store = make_store(tmp_path / name)
+        backend = make_backend(tmp_path / name, store, FakeDocker(), settings=settings)
+        task = make_task(store, repo, head, name)
+
+        async def scenario():
+            work = await backend.prepare_workspace(task, "k1")
+            route = await backend.reserve_route(task, "k2")
+            session = await backend.prepare_opencode_session(task, route, work, None, "k3")
+            return await backend.run_opencode(task, route, work, "", session, "k4", lambda beat: None)
+
+        asyncio.run(scenario())
+        (record,) = read_jsonl(backend.state_dir / "journal" / "tasks.jsonl")
+        # The reviewer is not pinned to the fixing worker, and its spending counts on the task's tag.
+        assert asked[-1] == ("claude-opus-5.5", name, None) and asked[-2][0] == "qwen3.6"
+        # Down, the reviewer's failure is said as such, never as an approval; the fix stands.
+        assert record["verified"] and record["fast_path"] == "passed"
+        assert record["review"] == ("failed" if name == "down" else "unchanged")
+        assert record["review_model"] == "claude-opus-5.5"
+        trace = read_jsonl(backend.task_dir(name) / "trace.jsonl")
+        assert any(e["event"] == "review_start" and e["model"] == "claude-opus-5.5" for e in trace)
+        assert "model=claude-opus-5.5" in (backend.task_dir(name) / "agent.log").read_text()
+
+
 def test_the_cascade_asks_the_next_model_only_after_a_failed_fast_fix_and_within_its_caps(tmp_path, monkeypatch):
     from poc.kaggle_worker.journal import Journal, read_jsonl
     from test_sandbox import FIX, REPRO
