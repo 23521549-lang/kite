@@ -15,6 +15,13 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_home(tmp_path_factory, monkeypatch):
+    # Kite also looks in the home folder (bench folders for cleanup and bench history, the chat's
+    # sessions for kite busy): on the machine that runs Kite (EC2) a test would see that machine's own.
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
 def _no_graphify_by_default(request, monkeypatch):
     # With graphify installed (the EC2 venv), every sandbox test would otherwise build a real
     # code map and see different prompts; tests opt in with @pytest.mark.graphify or a fake build.
