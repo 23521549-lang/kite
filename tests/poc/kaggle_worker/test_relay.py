@@ -288,6 +288,12 @@ def test_a_fast_mode_worker_asks_for_speed_fast_and_its_spend_says_which_speed_r
         raw["providers"][-1] = relay_provider(tmp_path, **bad)
         with pytest.raises(ConfigError, match="speed is standard or fast"):
             validate_config(raw)
+    raw["providers"][-1] = relay_provider(tmp_path, protocol="responses")        # 19d: off unless set
+    assert relay_specs(validate_config(raw))[0].protocol == "responses"
+    for bad in ({"protocol": "grpc"}, {"kind": "anthropic", "base_url": None, "upstream": {}, "protocol": "responses"}):
+        raw["providers"][-1] = relay_provider(tmp_path, **bad)
+        with pytest.raises(ConfigError, match="protocol is chat or responses"):
+            validate_config(raw)
     raw["providers"].pop()
     path = tmp_path / "config.json"
     path.write_text(json.dumps(raw))
@@ -297,6 +303,11 @@ def test_a_fast_mode_worker_asks_for_speed_fast_and_its_spend_says_which_speed_r
                      "--price-cached", "0.4", "--daily-cap", "2", "--fast"]) == 0
     capsys.readouterr()
     assert json.loads(path.read_text())["providers"][-1]["relay"]["speed"] == "fast"
+    assert cli.main(["--config", str(path), "worker", "add-api", "meta-r", "--kind", "openai", "--base-url",
+                     "https://api.meta.ai/v1", "--model", "muse-spark-r=muse-spark-1.3", "--daily-cap", "2",
+                     "--stream", "--responses"]) == 0
+    capsys.readouterr()
+    assert json.loads(path.read_text())["providers"][-1]["relay"]["protocol"] == "responses"
 
 
 def test_a_streamed_claude_answer_reaches_the_client_piece_by_piece_and_is_counted_whole():
@@ -454,6 +465,171 @@ def test_without_keep_thinking_claude_turns_are_rebuilt_as_before():
     plain = spec("https://api.anthropic.com", kind="anthropic", models=("claude",), upstream={})
     body = anthropic_body(plain, {"model": "claude", "messages": [{"role": "user", "content": "hi"}]})
     assert "thinking" not in body
+
+
+def responses_provider(answers: list, seen: list):
+    """A Responses API: records each request's JSON; answers with the next JSON, or a list of SSE events."""
+    async def handler(request: web.Request) -> web.StreamResponse:
+        seen.append(await request.json())
+        answer = answers.pop(0)
+        if isinstance(answer, dict):
+            return web.json_response(answer)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for event in answer:
+            await response.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/v1/responses", handler)
+    return app
+
+
+MUSE_TURN = {"id": "resp_1", "status": "completed", "output": [
+    {"type": "reasoning", "id": "rs_1", "status": "completed", "summary": [], "content": [],
+     "encrypted_content": "ZW5jcnlwdGVk"},
+    {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": '{"path": "a.py"}',
+     "status": "completed"}],
+    "usage": {"input_tokens": 1000, "output_tokens": 60, "input_tokens_details": {"cached_tokens": 800},
+              "output_tokens_details": {"reasoning_tokens": 40}}}
+
+
+def test_the_responses_protocol_sends_muses_reasoning_back_each_turn_and_never_to_the_client_or_journal():
+    from poc.kaggle_worker.relay import responses_body
+
+    tools = [{"type": "function", "function": {"name": "read", "description": "đọc", "parameters": {"type": "object"}}}]
+    body = responses_body(spec("https://api.meta.ai/v1", upstream={"gpt": "muse-spark-1.3"}, max_tokens=8192), {
+        "model": "gpt", "max_tokens": 100000, "reasoning_effort": "medium", "prompt_cache_key": "kite-agent",
+        "tools": tools, "tool_choice": "required", "stop": ["x"], "messages": [
+            {"role": "system", "content": "Bạn là agent"},
+            {"role": "user", "content": [{"type": "text", "text": "xem ảnh"},
+                                         {"type": "image_url", "image_url": {"url": "https://x/a.png"}}]},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "ok"}]})
+    assert body["input"] == [
+        {"role": "system", "content": [{"type": "input_text", "text": "Bạn là agent"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "xem ảnh"},
+                                     {"type": "input_image", "image_url": "https://x/a.png"}]},
+        {"type": "function_call", "call_id": "call_0", "name": "read", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_0", "output": "ok"}]
+    assert (body["model"], body["store"], body["include"], body["max_output_tokens"]) == (
+        "muse-spark-1.3", False, ["reasoning.encrypted_content"], 8192)
+    assert body["reasoning"] == {"effort": "medium"} and body["prompt_cache_key"] == "kite-agent"
+    assert body["tools"] == [{"type": "function", "name": "read", "description": "đọc",
+                              "parameters": {"type": "object"}}]
+    assert "tool_choice" not in body and "stop" not in body                   # only auto; stop is not implemented
+
+    def text_events(text):
+        item = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+        return [{"type": "response.created", "response": {"id": "resp_3"}},
+                {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning"}},
+                {"type": "response.output_item.added", "output_index": 1, "item": {**item, "content": []}},
+                {"type": "response.output_text.delta", "output_index": 1, "delta": text[:3]},
+                {"type": "response.output_text.delta", "output_index": 1, "delta": text[3:]},
+                {"type": "response.output_item.done", "output_index": 1, "item": item},
+                {"type": "response.completed", "response": {"id": "resp_3", "status": "completed", "output": [
+                    {"type": "reasoning", "id": "rs_3", "summary": [], "encrypted_content": "dGhpcmQ="}, item],
+                    "usage": {"input_tokens": 1200, "output_tokens": 30}}}]
+
+    async def scenario():
+        seen, records = [], []
+        done = {"id": "resp_2", "status": "completed", "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Xong"}]}],
+            "usage": {"input_tokens": 1100, "output_tokens": 5}}
+        upstream = TestServer(responses_provider([MUSE_TURN, done, text_events("Đã đọc")], seen))
+        await upstream.start_server()
+        gateway = ModelGateway([WorkerAuth("meta", TOKEN, ("muse",)), WorkerAuth("meta-s", "s" * 32, ("muse-s",))])
+        base = str(upstream.make_url("/v1"))
+        relays = [RelayWorker(spec(base, worker_id="meta", models=("muse",), upstream={"muse": "muse-spark-1.3"},
+                                   price_in=1.25, price_out=4.25, price_cached=0.15, protocol="responses"),
+                              gateway, SpendLedger(), journal=lambda name, record: records.append((name, record))),
+                  RelayWorker(spec(base, worker_id="meta-s", models=("muse-s",), upstream={}, stream=True,
+                                   protocol="responses"), gateway, SpendLedger())]
+        tasks = [asyncio.create_task(relay.run(beat_every=0.05)) for relay in relays]
+        ask = [{"role": "user", "content": "đọc a.py"}]
+        job = await gateway.submit({"model": "muse", "messages": ask, "tools": tools}, tag="t-1")
+        first = await asyncio.wait_for(job.future, 5)
+        job = await gateway.submit({"model": "muse", "tools": tools, "messages": ask + [
+            first["choices"][0]["message"], {"role": "tool", "tool_call_id": "call_1", "content": "print(1)"}]},
+            tag="t-1")
+        await asyncio.wait_for(job.future, 5)
+        async with TestClient(TestServer(create_app(gateway))) as client:
+            response = await client.post("/v1/chat/completions", json={
+                "model": "muse-s", "stream": True, "messages": [{"role": "user", "content": "đọc"}]})
+            text = await response.text()
+        for task in tasks:
+            task.cancel()
+        await upstream.close()
+        return seen, records, first, text
+
+    seen, records, first, text = asyncio.run(scenario())
+    message = first["choices"][0]["message"]
+    assert first["choices"][0]["finish_reason"] == "tool_calls" and message["tool_calls"] == [
+        {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.py"}'}}]
+    assert "ZW5jcnlwdGVk" not in json.dumps(first)                     # the reasoning stays in Kite
+    # The second turn carries the first one as the API sent it: its reasoning whole, then its tool call.
+    assert seen[1]["input"][1:] == [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "ZW5jcnlwdGVk"},
+        {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": '{"path": "a.py"}'},
+        {"type": "function_call_output", "call_id": "call_1", "output": "print(1)"}]
+    spends = [r for name, r in records if name == "spend"]
+    assert (spends[0]["prompt_tokens"], spends[0]["cached_tokens"], spends[0]["completion_tokens"]) == (1000, 800, 60)
+    assert spends[0]["usd"] == pytest.approx((200 * 1.25 + 800 * 0.15 + 60 * 4.25) / 1e6)
+    assert "ZW5jcnlwdGVk" not in json.dumps(records)
+    # Streamed: the text reaches the client in pieces, and the answer ends with the usage.
+    assert seen[2]["stream"] is True
+    chunks = [json.loads(line[5:]) for line in text.splitlines() if line.startswith("data: {")]
+    assert "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks) == "Đã đọc"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop" and chunks[-1]["usage"]["prompt_tokens"] == 1200
+    assert "dGhpcmQ=" not in text
+
+
+def test_a_responses_stream_with_whole_tool_arguments_or_cut_short_still_answers_right():
+    from poc.kaggle_worker.relay import RelayError, responses_call
+
+    call = {"type": "function_call", "call_id": "call_7", "name": "read", "arguments": '{"path": "b.py"}'}
+    piece = {"type": "function_call", "call_id": "call_8", "name": "grep", "arguments": '{"q": "x"}'}
+    # One call announced and its arguments in pieces (the usual way), one whose arguments come only whole.
+    whole = [{"type": "response.created"},
+             {"type": "response.output_item.added", "output_index": 0, "item": {**piece, "arguments": ""}},
+             {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": '{"q": '},
+             {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": '"x"}'},
+             {"type": "response.output_item.done", "output_index": 0, "item": piece},
+             {"type": "response.output_item.done", "output_index": 1, "item": call},
+             {"type": "response.incomplete", "response": {"status": "incomplete", "output": [piece, call],
+                                                          "incomplete_details": {"reason": "max_output_tokens"},
+                                                          "usage": {"input_tokens": 5, "output_tokens": 9}}}]
+    cut = [{"type": "response.created"}, {"type": "response.output_text.delta", "output_index": 0, "delta": "Đọ"}]
+
+    async def scenario():
+        seen = []
+        upstream = TestServer(responses_provider([whole, cut], seen))
+        await upstream.start_server()
+        muse = spec(str(upstream.make_url("/v1")), stream=True, protocol="responses")
+        import aiohttp
+        async with aiohttp.ClientSession() as session:
+            pieces = []
+            answer = await responses_call(muse, {"model": "gpt", "messages": []}, session,
+                                          lambda chunk: pieces.append(chunk) or True)
+            try:
+                await responses_call(muse, {"model": "gpt", "messages": []}, session, lambda chunk: True)
+                error = None
+            except RelayError as exc:
+                error = exc
+        await upstream.close()
+        return answer, pieces, error
+
+    answer, pieces, error = asyncio.run(scenario())
+    calls = [c for p in pieces for c in p["choices"][0]["delta"].get("tool_calls") or []]
+    by_index = {}
+    for c in calls:
+        by_index.setdefault(c["index"], {"id": c.get("id"), "arguments": ""})["arguments"] += c["function"]["arguments"]
+    assert by_index == {0: {"id": "call_8", "arguments": '{"q": "x"}'}, 1: {"id": "call_7", "arguments": '{"path": "b.py"}'}}
+    assert answer["choices"][0]["finish_reason"] == "tool_calls"
+    assert [c["id"] for c in answer["choices"][0]["message"]["tool_calls"]] == ["call_8", "call_7"]
+    assert error is not None and "middle of the answer" in str(error) and not error.retryable   # text was sent
 
 
 def test_a_worker_at_its_cap_stops_taking_jobs_another_takes_them_and_the_owner_is_told_once():

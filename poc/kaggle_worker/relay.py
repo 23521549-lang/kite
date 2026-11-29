@@ -108,6 +108,7 @@ class RelaySpec:
     cache_ttl: str = "5m"               # Anthropic prompt cache lifetime: 5m or 1h (writes cost 1.25x or 2x)
     keep_thinking: bool = False         # Anthropic: send Claude's thinking blocks back (ThinkingMemory)
     speed: str = "standard"             # Anthropic: "fast" = fast mode (Opus 5.5, Fable 5.2; its own prices)
+    protocol: str = "chat"              # openai: chat (Chat Completions) or responses (Responses API)
     daily_cap: float | None = None      # USD
     monthly_cap: float | None = None    # USD
     timeout: float = 600.0
@@ -326,7 +327,8 @@ def _turn_key(tool_ids: list[str], text: str) -> str | None:
 
 
 class ThinkingMemory:
-    """Claude's assistant turns as it sent them, thinking blocks and their signatures included.
+    """Assistant turns as the API sent them: Claude's with their thinking blocks and signatures, or the
+    Responses API's with their encrypted reasoning items (``keep``; same rules below).
 
     In a tool loop the thinking blocks must go back unchanged with the tool calls they came with, and on
     Claude 5.5 every earlier turn's thinking stays in context (docs: thinking); the OpenAI format the
@@ -345,8 +347,12 @@ class ThinkingMemory:
     def remember(self, content: list[dict]) -> None:
         if not any(block.get("type") in ("thinking", "redacted_thinking") for block in content):
             return                                  # rebuilding it loses nothing
-        key = _turn_key([b.get("id", "") for b in content if b.get("type") == "tool_use"],
-                        "".join(b.get("text", "") for b in content if b.get("type") == "text"))
+        self.keep([b.get("id", "") for b in content if b.get("type") == "tool_use"],
+                  "".join(b.get("text", "") for b in content if b.get("type") == "text"), content)
+
+    def keep(self, tool_ids: list[str], text: str, content: list[dict]) -> None:
+        """Keep ``content`` for the assistant turn with these tool call ids (or, without, this text)."""
+        key = _turn_key(tool_ids, text)
         if key is None:
             return
         now = self.clock()
@@ -677,6 +683,205 @@ async def _stream(session, url: str, payload: dict, headers: dict, timeout: floa
     return assemble_stream(chunks)
 
 
+# ---------------------------------------------------------------- Responses API (relay protocol: responses)
+# On Chat Completions a model's reasoning does not reach the next turn for an outside key (Meta hides it), so
+# each turn of an agent loop reasons again from scratch. The Responses API hands it back encrypted: Kite asks
+# for it (stateless, store false), keeps each turn's output items in ThinkingMemory and sends them back with
+# that turn (docs: dev.meta.ai protocols/responses, reasoning). Off unless a worker sets it; measure first.
+RESPONSES_PARAMS = ("temperature", "top_p", "prompt_cache_key", "parallel_tool_calls")
+
+
+def responses_body(spec: RelaySpec, body: dict[str, Any], memory: ThinkingMemory | None = None) -> dict[str, Any]:
+    """An OpenAI chat request as a Responses request; assistant turns ``memory`` still has go back as the API
+    sent them, reasoning included. shortcut: stop and response_format are dropped (no Kite caller sends them
+    to an agent model; Meta ignores stop and takes text.format for structured output)."""
+    items: list[dict] = []
+    for message in body.get("messages") or []:
+        role, content = message.get("role"), message.get("content")
+        if role in ("system", "developer", "user"):
+            parts = []
+            for part in content if isinstance(content, list) else [{"type": "text", "text": _text(content)}]:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    image = part.get("image_url")
+                    url = image.get("url") if isinstance(image, dict) else image
+                    if isinstance(url, str):
+                        parts.append({"type": "input_image", "image_url": url})
+                elif isinstance(part, dict) and part.get("text"):
+                    parts.append({"type": "input_text", "text": part["text"]})
+            if parts:
+                items.append({"role": role, "content": parts})
+        elif role == "assistant" and memory is not None and (kept := memory.recall(message)) is not None:
+            items.extend(kept)
+        elif role == "assistant":
+            if _text(content):
+                items.append({"role": "assistant", "content": [{"type": "output_text", "text": _text(content)}]})
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") or {}
+                items.append({"type": "function_call", "call_id": call.get("id") or f"call_{len(items)}",
+                              "name": function.get("name", ""), "arguments": function.get("arguments") or "{}"})
+        elif role == "tool":
+            items.append({"type": "function_call_output", "call_id": message.get("tool_call_id", ""),
+                          "output": _text(content)})
+    wanted = body.get("max_tokens") or body.get("max_completion_tokens")
+    if not isinstance(wanted, int) or isinstance(wanted, bool) or wanted <= 0:
+        wanted = spec.max_tokens
+    out: dict[str, Any] = {"model": spec.upstream_model(str(body.get("model", ""))), "input": items,
+                           "store": False, "include": ["reasoning.encrypted_content"],
+                           # the ceiling the spend reservation was sized with; the API's minimum is 16
+                           "max_output_tokens": max(16, min(wanted, spec.max_tokens))}
+    out.update({k: body[k] for k in RESPONSES_PARAMS if k in body})
+    if body.get("reasoning_effort"):
+        out["reasoning"] = {"effort": body["reasoning_effort"]}
+    tools = [t.get("function") or {} for t in body.get("tools") or [] if isinstance(t, dict)]
+    if tools and body.get("tool_choice") != "none":
+        # Only auto is accepted (a forced tool is a 400): left out, like Claude's.
+        out["tools"] = [{"type": "function", "name": f.get("name", ""), "description": f.get("description", ""),
+                         "parameters": f.get("parameters") or {"type": "object", "properties": {}}} for f in tools]
+    return out
+
+
+def responses_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
+    text, calls = [], []
+    for item in data.get("output") or []:
+        if item.get("type") == "message":
+            text += [c.get("text", "") for c in item.get("content") or [] if c.get("type") == "output_text"]
+        elif item.get("type") == "function_call":
+            calls.append({"id": item.get("call_id", ""), "type": "function",
+                          "function": {"name": item.get("name", ""), "arguments": item.get("arguments") or "{}"}})
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(text) or None}
+    if calls:
+        message["tool_calls"] = calls
+    cut = data.get("status") == "incomplete" and (data.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
+    usage = data.get("usage") or {}
+    prompt, completion = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
+    return {"id": f"chatcmpl-{data.get('id') or token_secrets.token_hex(8)}", "object": "chat.completion",
+            "created": int(time.time()), "model": model,
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": "tool_calls" if calls else "length" if cut else "stop"}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+                      "prompt_tokens_details": {"cached_tokens": int(
+                          (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0)},
+                      "completion_tokens_details": {"reasoning_tokens": int(
+                          (usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)}}}
+
+
+def remember_output(memory: ThinkingMemory, output: list[dict]) -> None:
+    """A turn with encrypted reasoning, kept by its tool calls' ids or its text (rebuilding the rest loses
+    nothing), as the input items the API documents: the reasoning whole, the rest with only its own fields."""
+    if not any(item.get("type") == "reasoning" and item.get("encrypted_content") for item in output):
+        return
+    items, calls, text = [], [], []
+    for item in output:
+        if item.get("type") == "reasoning" and item.get("encrypted_content"):
+            items.append({"type": "reasoning", **({"id": item["id"]} if item.get("id") else {}),
+                          "summary": item.get("summary") or [], "encrypted_content": item["encrypted_content"]})
+        elif item.get("type") == "function_call":
+            calls.append(str(item.get("call_id") or ""))
+            items.append({"type": "function_call", "call_id": item.get("call_id", ""), "name": item.get("name", ""),
+                          "arguments": item.get("arguments") or "{}"})
+        elif item.get("type") == "message":
+            said = "".join(c.get("text", "") for c in item.get("content") or [] if c.get("type") == "output_text")
+            text.append(said)
+            items.append({"role": "assistant", "content": [{"type": "output_text", "text": said}]})
+    memory.keep(calls, "".join(text), items)
+
+
+async def responses_call(spec: RelaySpec, body: dict[str, Any], session, sink: ChunkSink | None = None,
+                         memory: ThinkingMemory | None = None) -> dict[str, Any]:
+    headers = {"Content-Type": "application/json"}
+    if spec.api_key:
+        headers["Authorization"] = f"Bearer {spec.api_key}"
+    url, model = spec.base_url.rstrip("/") + "/responses", str(body.get("model", ""))
+    payload = responses_body(spec, body, memory)
+    if spec.stream:
+        data = await _responses_stream(session, url, {**payload, "stream": True}, headers, spec.timeout, sink, model)
+    else:
+        data = await _post(session, url, payload, headers, spec.timeout)
+    if data.get("status") == "failed":
+        raise RelayError(f"the provider failed: {str(data.get('error'))[:300]}", retryable=True)
+    if memory is not None:
+        remember_output(memory, data.get("output") or [])
+    return responses_to_openai(data, model)
+
+
+async def _responses_stream(session, url: str, payload: dict, headers: dict, timeout: float,
+                            sink: ChunkSink | None, model: str) -> dict:
+    """The Responses stream (SSE): text and tool-call pieces go to ``sink`` as OpenAI chunks as they come; the
+    answer is the response of its last event, whole (reasoning items included)."""
+    import aiohttp
+
+    calls: dict[int, list] = {}             # output index -> [OpenAI tool call index, arguments sent?]
+    spoken: set[int] = set()                # output indexes whose text was streamed
+    sent, final = [False], None
+
+    def emit(delta: dict, finish: str | None = None, usage: dict | None = None) -> None:
+        chunk: dict[str, Any] = {"id": "chatcmpl-kite", "object": "chat.completion.chunk", "created": int(time.time()),
+                                 "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if usage:
+            chunk["usage"] = usage
+        sent[0] = True
+        if sink is not None and not sink(chunk):
+            raise RelayCancelled()
+
+    def announce(index: int, item: dict) -> None:
+        calls[index] = [len(calls), False]
+        emit({"tool_calls": [{"index": calls[index][0], "id": item.get("call_id", ""), "type": "function",
+                              "function": {"name": item.get("name", ""), "arguments": ""}}]})
+
+    try:
+        async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(
+                total=timeout, sock_read=min(timeout, 300))) as response:
+            if response.status >= 400:
+                raise http_error(response.status, await response.text(), response.headers)
+            async for raw in response.content:
+                line = raw.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except json.JSONDecodeError as exc:
+                    raise RelayError("the provider sent a stream that is not JSON") from exc
+                if not isinstance(event, dict):
+                    continue
+                kind, index, item = event.get("type"), event.get("output_index"), event.get("item") or {}
+                if kind == "response.created":
+                    emit({"role": "assistant", "content": ""})
+                elif kind == "response.output_text.delta" and event.get("delta"):
+                    spoken.add(index)
+                    emit({"content": event["delta"]})
+                elif kind == "response.output_item.added" and item.get("type") == "function_call":
+                    announce(index, item)
+                elif kind == "response.function_call_arguments.delta" and index in calls and event.get("delta"):
+                    calls[index][1] = True
+                    emit({"tool_calls": [{"index": calls[index][0], "function": {"arguments": event["delta"]}}]})
+                elif kind == "response.output_item.done" and item.get("type") == "function_call":
+                    if index not in calls:
+                        announce(index, item)
+                    if not calls[index][1] and item.get("arguments"):     # the arguments came whole
+                        emit({"tool_calls": [{"index": calls[index][0], "function": {"arguments": item["arguments"]}}]})
+                elif kind == "response.output_item.done" and item.get("type") == "message" and index not in spoken:
+                    text = "".join(c.get("text", "") for c in item.get("content") or [] if c.get("type") == "output_text")
+                    if text:
+                        emit({"content": text})
+                elif kind in ("response.completed", "response.incomplete"):
+                    final = event.get("response") or {}
+                    break
+                elif kind in ("response.failed", "error"):
+                    error = (event.get("response") or {}).get("error") or event.get("error") or event
+                    code = error.get("code") if isinstance(error, dict) else None
+                    raise RelayError(f"the provider stopped: {str(error)[:300]}",
+                                     retryable=code == "server_error" and not sent[0])
+    except asyncio.TimeoutError as exc:
+        raise RelayError(f"no answer within {timeout:.0f}s", retryable=not sent[0]) from exc
+    except aiohttp.ClientError as exc:
+        raise RelayError(f"cannot reach the provider ({type(exc).__name__})", retryable=not sent[0]) from exc
+    if final is None:                       # closed before its last event: part of an answer, part billed
+        raise RelayError("the provider's stream ended in the middle of the answer", retryable=not sent[0])
+    answer = responses_to_openai(final, model)
+    emit({}, answer["choices"][0]["finish_reason"], answer["usage"])
+    return final
+
+
 CALLS = {"openai": openai_call, "anthropic": anthropic_call}
 
 
@@ -696,7 +901,8 @@ class RelayWorker:
         # gateway sees no worker for its models and may start it.
         self.available = available
         self.beating = False
-        self.memory = ThinkingMemory() if spec.kind == "anthropic" and spec.keep_thinking else None
+        self.memory = (ThinkingMemory() if (spec.kind == "anthropic" and spec.keep_thinking)
+                       or spec.protocol == "responses" else None)
         self.active = 0                       # jobs being answered now
         self.last_active = clock()            # when the last job started or ended (idle stop)
 
@@ -741,7 +947,7 @@ class RelayWorker:
             self.last_active = self.clock()
 
     async def _serve(self, job, session) -> None:
-        call = CALLS[self.spec.kind]
+        call = responses_call if self.spec.protocol == "responses" else CALLS[self.spec.kind]
         error = None
         sent = [0]
 
@@ -805,7 +1011,7 @@ class RelayWorker:
                   "completion_tokens": int(usage.get("completion_tokens") or 0),
                   "cached_tokens": cached, "cache_write_tokens": written,
                   "usd": round(usd, 6), "estimated": at_estimate}
-        if self.spec.kind == "anthropic" and forced_tool(job.body):
+        if (self.spec.kind == "anthropic" or self.spec.protocol == "responses") and forced_tool(job.body):
             record["tool_choice_dropped"] = True      # the model may answer in text where a tool was forced
         if usage.get("speed"):
             record["speed"] = usage["speed"]          # Anthropic says which speed it ran at (fast mode)
@@ -863,6 +1069,7 @@ def relay_specs(config) -> list[RelaySpec]:
                                slots=p.concurrency, price_in=r.price_in, price_out=r.price_out,
                                price_cached=r.price_cached, price_cache_write=r.price_cache_write,
                                cache_ttl=r.cache_ttl, keep_thinking=r.keep_thinking, speed=r.speed,
+                               protocol=r.protocol,
                                daily_cap=r.daily_cap, monthly_cap=r.monthly_cap, timeout=r.timeout,
                                stream=r.stream, pod=r.pod, max_tokens=r.max_tokens))
     return specs

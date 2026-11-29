@@ -337,6 +337,9 @@ def _parser() -> argparse.ArgumentParser:
     add_api.add_argument("--fast", action="store_true",
                          help="Anthropic fast mode (Opus 5.5, Fable 5.2): faster output at twice the price; give "
                               "this worker its own model name and the fast prices")
+    add_api.add_argument("--responses", action="store_true",
+                         help="OpenAI kind: call the Responses API and send the model's reasoning back each turn "
+                              "(Meta Muse hides it on Chat Completions); measure with kite bench first")
     add_pod = worker_commands.add_parser(
         "add-runpod", help="add a rented GPU machine (an existing RunPod pod that serves an OpenAI-compatible "
                            "API, e.g. vLLM): Kite starts it when work arrives and stops it when idle; asks for "
@@ -602,6 +605,8 @@ def _worker_add_api(args: argparse.Namespace) -> int:
         relay["stream"] = args.stream
     if args.fast:
         relay["speed"] = "fast"
+    if args.responses:
+        relay["protocol"] = "responses"
     if args.base_url:
         relay["base_url"] = args.base_url
     if upstream:

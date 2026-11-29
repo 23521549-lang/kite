@@ -93,6 +93,9 @@ class RelayConfig:
     # Anthropic fast mode (Opus 5.5, Fable 5.2): "fast" sends speed: fast, up to 2.5x the output speed at
     # twice the price. A worker of its own with its own prices; off unless set.
     speed: str = "standard"
+    # openai: "responses" calls the Responses API instead of Chat Completions, and sends the model's encrypted
+    # reasoning back with each turn (Meta hides it on Chat Completions). Off unless set; measure first.
+    protocol: str = "chat"
 
 
 POD_PROVIDERS = ("runpod",)
@@ -136,7 +139,7 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
 
     r = _mapping(raw, where)
     unknown = set(r) - {"kind", "base_url", "upstream", "price", "caps", "timeout_seconds", "stream", "pod",
-                        "max_tokens", "allow_training_on_my_data", "cache_ttl", "keep_thinking", "speed"}
+                        "max_tokens", "allow_training_on_my_data", "cache_ttl", "keep_thinking", "speed", "protocol"}
     if unknown:
         raise ConfigError(f"{where} has unsupported fields: {', '.join(sorted(unknown))}")
     kind = r.get("kind")
@@ -211,10 +214,14 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
     speed = r.get("speed", "standard")
     if speed not in ("standard", "fast") or (speed == "fast" and kind != "anthropic"):
         raise ConfigError(f"{where}.speed is standard or fast (Anthropic's fast mode)")
+    protocol = r.get("protocol", "chat")
+    if protocol not in ("chat", "responses") or (protocol == "responses" and (kind != "openai" or pod is not None)):
+        raise ConfigError(f"{where}.protocol is chat or responses, for an OpenAI-compatible API (not a pod)")
     return RelayConfig(kind, base_url.rstrip("/"), tuple((k, v.strip()) for k, v in upstream.items()),
                        numbers["price_in"], numbers["price_out"], numbers["daily_cap"], numbers["monthly_cap"],
                        numbers["timeout"], stream or pod is not None, pod, max_tokens,
-                       numbers["price_cached"], numbers["price_cache_write"], cache_ttl, keep_thinking, speed)
+                       numbers["price_cached"], numbers["price_cache_write"], cache_ttl, keep_thinking, speed,
+                       protocol)
 
 
 @dataclass(frozen=True)
