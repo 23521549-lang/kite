@@ -1025,6 +1025,26 @@ def test_the_fast_path_fixes_a_task_with_one_model_call_and_skips_the_agent(tmp_
     assert "===== fast repro reproduced =====" in agent_log and "===== fast passed (1 bản) =====" in agent_log
 
 
+def test_restoring_a_test_drops_its_bytecode_so_the_rerun_runs_the_restored_test(tmp_path):
+    repo = make_repo(tmp_path)
+    tests = repo / "tests"
+    tests.mkdir(exist_ok=True)
+    (tests / "test_x.py").write_text("def test_x():\n    assert 1 + 2 == 3\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "t"],
+                   check=True)
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    # Weakened to the same size; its bytecode (Python's and pytest's) is what a re-run would load.
+    (tests / "test_x.py").write_text("def test_x():\n    assert 1 + 2 == 2\n")
+    cache = tests / "__pycache__"
+    cache.mkdir()
+    for name in ("test_x.cpython-313.pyc", "test_x.cpython-313-pytest-8.4.2.pyc", "test_xy.cpython-313.pyc"):
+        (cache / name).write_bytes(b"stale")
+    sbx.restore_base_files(repo, base, ["tests/test_x.py"])
+    assert "== 3" in (tests / "test_x.py").read_text()
+    assert sorted(p.name for p in cache.iterdir()) == ["test_xy.cpython-313.pyc"]      # only that test's
+
+
 def test_another_model_does_the_one_call_review_when_set_and_its_failure_only_skips_the_review(tmp_path, monkeypatch):
     from dataclasses import replace
 

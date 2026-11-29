@@ -16,9 +16,11 @@ Each task gets its own clone of the repository, mounted into throw-away containe
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import dataclasses
 from dataclasses import asdict, dataclass, field
 import errno
+import glob
 import hashlib
 import json
 import os
@@ -2186,6 +2188,14 @@ def restore_base_files(workspace: Path, base: str, files: Sequence[str]) -> None
     verification: tests the patch edited are restored so the verdict runs on pristine tests."""
     if files:
         _git(Path(workspace), "checkout", base, "--", *files)
+    for name in files:
+        # The edited file's bytecode can still look current (Python checks size and mtime to the
+        # second: "== 3" made "== 2" and put back within a second): drop it so the re-run compiles
+        # the restored test, not the weakened one.
+        path = Path(workspace) / name
+        for cached in path.parent.glob(f"__pycache__/{glob.escape(path.stem)}.*.pyc"):
+            with contextlib.suppress(OSError):
+                cached.unlink()
 
 
 def collect_patch(workspace: Path, base: str, patch_path: Path) -> list[str]:
