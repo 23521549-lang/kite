@@ -127,6 +127,20 @@ routing:
 - Each step is a `cascade_step` line in the task's trace. `result.json` and the task's journal line carry `cascade` (model and outcome of each step) and `cascade_stopped` when a cap stopped it. The summary names the model that wrote the fix.
 - The repository's code goes to the models in the list: list only models you accept sending it to. Keep it on only if `kite bench compare` (runs without and with it, on the same tasks) shows the pass rate is not significantly worse and time or cost goes down.
 
+Another model can do the one-call review:
+
+```yaml
+sandbox:
+  review_model: claude-opus-5.5   # default '' = the model that wrote the fix
+```
+
+- Off by default (empty). The one-call review (after a passed fast fix, or a small agent patch whose tests pass) then goes to this model instead of the one that fixed. Like a cascade step it goes through the gateway to any worker that serves the model, not pinned to the task's worker, and with the task's tag, so its USD counts in the task's spend and in the bench.
+- Pick a model of another family than the ones that write fixes (for example Claude reviewing a Qwen or Muse fix), on an API worker: a Kaggle model there may wait for a worker or make one swap models.
+- As before, the reviewer's corrections are kept only if the tests and the check still pass.
+- When the review cannot be asked (the worker is down, at its cap, the model is not served) or its answer cannot be applied, the fix stands unreviewed and the outcome is `review: failed`. This also holds without `review_model`: such a review used to be counted as `unchanged`. The summary says the review did not run.
+- `result.json` and the task's journal line carry `review_model` when another model reviewed; the trace's `review_start` line has `model`, and agent.log names the reviewer.
+- The repository's code goes to the reviewer's provider. Real tasks read the setting when the workflow worker starts (`sudo systemctl restart kite-workflow-worker`, on Compose `sudo kite-stack restart worker`); `kite bench run` reads it when it starts. Measure before keeping it: a bench run on the 34 polyglot exercises without it and one with it, then `kite bench compare <run without>... --vs <run with>...` (pass rate, time, USD).
+
 Register configured providers in the scheduler store (safe to rerun; consumed quota and heartbeat state are kept), then queue work with a type:
 
 ```sh
@@ -266,7 +280,7 @@ One worker has one price, so a model with other prices (Sonnet 5.5, Haiku 5.5) g
 
 `--price-cached` is USD per million prompt tokens read from the provider's cache. Unset, they are priced as input, which is an overestimate. `--max-tokens` is the longest answer, thinking included (default 32768 for Anthropic, 8192 otherwise). `--stream` and `--no-stream` set streaming (default on for Anthropic, off otherwise). `--context` writes `gateway.model_context` for the worker's models. OpenCode compacts the conversation before this window; without it a model gets 32768.
 
-Config keys under `relay`: `price.cached`, `price.cache_write` (Anthropic cache writes; unset means 1.25x input, 2x with `cache_ttl` 1h), `cache_ttl` (5m or 1h, Anthropic only), `keep_thinking` (Anthropic only, default true), `allow_training_on_my_data` (default false), `stream`, `max_tokens`.
+Config keys under `relay`: `price.cached`, `price.cache_write` (Anthropic cache writes; unset means 1.25x input, 2x with `cache_ttl` 1h), `cache_ttl` (5m or 1h, Anthropic only), `keep_thinking` (Anthropic only, default true), `speed` (standard or fast, Anthropic only, default standard), `protocol` (chat or responses, OpenAI-compatible APIs only and not a RunPod pod, default chat), `allow_training_on_my_data` (default false), `stream`, `max_tokens`.
 
 Anthropic requests use API version 2026-10-21. Kite never sends `temperature`, `top_p` or `top_k` to Anthropic, and drops a forced `tool_choice` (the spend line says `tool_choice_dropped`). `reasoning_effort`, from the request or an alias's `params`, becomes `output_config.effort`: `minimal` becomes `low`; `low`, `medium`, `high`, `xhigh` and `max` pass; other values are dropped.
 
@@ -276,13 +290,121 @@ Every Anthropic request carries a top-level `cache_control` (automatic prompt ca
 
 Errors: a 429 or 529 with `Retry-After` of at most 60 seconds is retried once after that wait. A longer wait fails the request at once. Anthropic's spend-limit answers (429 `enforced_spend_limit_reached`, or a 400 saying "You have reached your specified ... API usage limits") are not retried. The worker stops taking jobs until 00:00 UTC or the next gateway restart, and ntfy tells you once a day.
 
+Fast mode: `--fast` on `kite worker add-api` (config `relay.speed: fast`) makes the worker send `speed: "fast"` to Anthropic. Off by default. Give it its own worker and model name, because one worker has one price:
+
+```sh
+kite worker add-api claude-fast --kind anthropic --model opus-fast=claude-opus-5-5 \
+  --price-in 8 --price-cached 0.4 --price-out 40 --context 200000 --daily-cap 3 --monthly-cap 30 --fast
+```
+
+The key is asked again without echo (you may type the same Anthropic key; when you rotate it, change it on both workers).
+
+- Supported: Claude Opus 5.5, Fable 5.2 and Mythos 5.2 (no beta header). Opus 5 and Opus 4.8 also need the beta header `fast-mode-2026-02-01`, which Kite does not send: do not use `--fast` with them. A model without fast mode answers with an error.
+- Prices (Anthropic pricing page, read 2026-11-29): Opus 5.5 fast $8 input / $40 output per million tokens (twice the standard $4 / $20); Fable 5.2 fast $16 / $80. Cache multipliers apply on top: a cache hit on Opus 5.5 is 0.05x, so $0.40 (`--price-cached 0.4`); a 5-minute cache write is 1.25x input, which is Kite's default when `price.cache_write` is unset.
+- It raises output tokens per second (up to 2.5x); the first token does not come sooner.
+- Fast mode has its own rate limit. Past it Anthropic answers 429 with `retry-after` and does not fall back to standard speed. Kite treats it like any 429 (one retry after a wait of at most 60 s). The request does not move to the standard worker by itself, because that worker serves another model name.
+- Prompt caches are not shared between speeds: switching a conversation between fast and standard reads no cache.
+- A spend journal line of an Anthropic worker carries `speed` when Anthropic reports it (`fast` or `standard`).
+
+To use it for the chat's lead agent: `kite chat setup --force --model opus-fast && kite chat reload` (on Compose: `sudo kite-stack kite chat setup --force --model opus-fast`, then `sudo kite-stack restart web`, which restarts the chat too).
+
+Measure: `kite bench run --models opus,opus-fast --suites speed` compares the seconds of the same short answer (an API worker reports no llama-server timings, so look at seconds), and `kite worker spend` / `kite journal summary` show what it costs. Remove the worker (web Workers tab) to turn it off.
+
 Meta: a model name ending in `-contributor` is refused unless `allow_training_on_my_data: true`, because Meta's contributor tier may use your prompts, code and answers to train its models. `prompt_cache_key` passes through to OpenAI-style APIs. Set it in an alias's `params` as a stable name (for example `kite-agent`), never per request. An alias for a Muse model with `reasoning_effort` `none` is refused (Meta answers 400; use `minimal` or `low`).
+
+Responses API (Muse): `--responses` on `kite worker add-api` (config `relay.protocol: responses`) makes an OpenAI-compatible worker call `POST <base_url>/responses` instead of `/chat/completions`. Off by default. Reason: on Chat Completions Meta hides a Muse model's reasoning from outside keys, so each turn of an agent loop reasons again from the start. The Responses API returns it encrypted.
+
+Kite asks for it statelessly: `store: false` and `include: ["reasoning.encrypted_content"]` (no `previous_response_id`). Each answer's items with encrypted reasoning are kept in the gateway's memory only, by the same rules as `keep_thinking` (an hour after last use, at most 2000 turns per worker, never in a log, the journal, a prompt or the answer the client sees), and sent back with that turn on the next requests. After a gateway restart the turns are rebuilt without reasoning, as on Chat Completions.
+
+Translation:
+
+- Function tools are sent flat.
+- A forced `tool_choice` is left out (Meta accepts only `auto`; the spend line says `tool_choice_dropped`).
+- `stop` and `response_format` are dropped.
+- `reasoning_effort` becomes `reasoning.effort`.
+- `max_tokens` becomes `max_output_tokens` (at most the worker's `max_tokens`, at least 16).
+- `prompt_cache_key`, `temperature`, `top_p` and `parallel_tool_calls` pass.
+- Cached and reasoning tokens are read from Meta's usage and priced as on Chat Completions.
+
+Use `--stream`: Meta says a long non-streamed request can end with HTTP 504. Add it as a second worker with its own model name next to the Chat Completions one, so the two can be compared:
+
+```sh
+kite worker add-api muse-r --kind openai --base-url https://api.meta.ai/v1 --model muse-r=muse-spark-1.3 \
+  --price-in 1.25 --price-cached 0.15 --price-out 4.25 --max-tokens 32768 --stream --context 200000 \
+  --daily-cap 2 --monthly-cap 20 --responses
+kite bench run --models muse --suites code --polyglot <clone> --label muse-chat
+kite bench run --models muse-r --suites code --polyglot <clone> --label muse-responses
+kite bench compare <muse-chat run> --vs <muse-responses run>
+```
+
+Keep it only if the compare shows a real gain (pass rate, or fewer agent turns and re-reads at the same pass rate). The worker form has no field for it: use the CLI or the config key.
+
+##### Roles and effort
+
+A gateway alias is a base model plus fixed `params`, so one model gets one name per effort, and an effort never changes inside a conversation (changing it can lose the prompt cache). Example, where `sonnet`, `opus`, `muse` and `wonder` are the Kite model names of your workers:
+
+```yaml
+gateway:
+  aliases:
+    sonnet-medium: {model: sonnet, params: {reasoning_effort: medium}}
+    sonnet-high:   {model: sonnet, params: {reasoning_effort: high}}
+    opus-medium:   {model: opus, params: {reasoning_effort: medium}}
+    opus-high:     {model: opus, params: {reasoning_effort: high}}
+    muse-agent:    {model: muse, params: {reasoning_effort: high, prompt_cache_key: kite-agent}}
+    wonder-high:   {model: wonder, params: {reasoning_effort: high}}
+```
+
+Starting points from Anthropic's docs, not measured on Kite:
+
+- Chat lead: Sonnet 5.5 medium (latency).
+- Coding agent: Sonnet 5.5 medium (high for hard or long work) or Opus 5.5 medium.
+- Hardest step: Opus 5.5 high or Fable 5.2 high.
+- One-call reviewer (`sandbox.review_model`): Opus 5.5.
+- Cheap summaries: Haiku 5.5.
+- Anthropic's defaults are medium on Opus 5.5 and Haiku 5.5, high on Sonnet 5.5 and Fable 5.2.
+- For Sonnet 5.5 as a coding agent Anthropic suggests a 128000-token answer limit with streaming (`--max-tokens 128000`). The spend reservation of each request grows with it.
+
+Where the names go: the chat lead with `kite chat setup --force --model <name>`, coding steps in `routing.cascade.coding`, the reviewer in `sandbox.review_model`.
+
+Effort sweep (Anthropic's effort docs say to sweep on your own evals): one alias per effort, one bench run each on the same tasks, then compare:
+
+```sh
+kite bench run --models sonnet-medium --suites code --polyglot <clone> --label sonnet-medium
+kite bench run --models sonnet-high --suites code --polyglot <clone> --label sonnet-high
+kite bench compare <sonnet-medium run> --vs <sonnet-high run>
+```
+
+Change a default only when the compare shows a real difference (pass rate, time, USD per task passed). This is configuration only; nothing changes until you set it.
+
+Muse Wonder 1.0 as the top step: a preview model, Standard tier only. Prices per million tokens: $4.00 input, $0.20 cached input, $20.00 output; the worker form's Meta preset has them. Its default effort is `max`: give it a lower one through an alias (for example `wonder-high` above) and measure.
+
+```sh
+kite worker add-api wonder --kind openai --base-url https://api.meta.ai/v1 --model wonder=muse-wonder-1.0 \
+  --price-in 4 --price-cached 0.2 --price-out 20 --max-tokens 32768 --stream --context 200000 --daily-cap 3 --monthly-cap 30
+```
+
+```yaml
+routing:
+  cascade:
+    coding: [qwen3.6, muse-agent, sonnet-medium, wonder-high]   # Wonder as the last step instead of Opus
+```
+
+Compare it with Opus (or Fable) as the last step using two bench runs and `kite bench compare`. Meta's API is a public preview with no stated SLA: keep another worker for the same role.
 
 The worker form's Anthropic and Meta presets carry Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and Muse Spark 1.3, Muse Wonder 1.0 with their cache prices. Haiku 5.5 is filled with the price of prompts over 100,000 tokens (an overestimate). Fable 5.2 is a Covered Model: Anthropic keeps its data 30 days.
 
 Bench: each task's USD comes from the spend lines with the task's tag. The bench report has a USD column per task and a "Tiền API" table with USD per task passed, and `kite bench compare` shows each side's USD over all its runs. A Kaggle task costs 0 USD.
 
 Routing between workers: a free worker gets a request first (a paid one waits 5 s for it); a task keeps the worker that took its first request until that worker is gone, stopped or at its cap; the model name `kite-auto` goes to any free worker, which answers with its own model.
+
+##### Anthropic account (once, by hand)
+
+1. In the Claude Console, open Workspaces, click Create workspace and make one for Kite. Create Kite's API key inside that workspace: a key scoped to a workspace can only reach that workspace's resources. Prompt caches are separate per workspace too.
+2. Set the workspace's monthly spend limit (Console, Spend limits, Workspace limits, the workspace, Set limit next to Monthly spend limit) a little above the sum of Kite's `caps.monthly_usd` for its Claude workers. Kite's cap then stops first, and the workspace limit is the server-side backstop. A workspace limit can keep spending below the organization's limit, never above it. Rate limits can be set per workspace too (Console, Rate limits).
+3. Type the key only into Kite's hidden prompt (`kite worker add-api`) or the web Workers form. Kite keeps it in its own 0600 file in the `secrets` folder (sealed when the web writes it) and never shows it again. Never paste it in a chat, an issue or the repository (it is public). To rotate: create a new key in the same workspace, put it into the worker's key field in the web Workers form (it replaces the file), restart the gateway, check `kite doctor`, then delete the old key in the Console.
+4. Data: Anthropic says retained data is never used for training without your express permission. Conversation content is not retained by default, except for Covered Models (Claude Fable 5.2, Mythos 5.2, Fable 5.1, Mythos 5.1, Fable 5, Mythos 5), which need 30-day retention; flagged content may be kept up to 2 years. Use Fable 5.2 only if you accept the 30 days.
+
+Sources: https://platform.claude.com/docs/en/manage-claude/workspaces , https://platform.claude.com/docs/en/manage-claude/api-and-data-retention , https://platform.claude.com/docs/en/build-with-claude/fast-mode , https://platform.claude.com/docs/en/about-claude/pricing , https://platform.claude.com/docs/en/build-with-claude/effort , https://dev.meta.ai/docs/protocols/responses , https://dev.meta.ai/docs/reasoning .
 
 ### Bootstrap notebook (stub)
 
