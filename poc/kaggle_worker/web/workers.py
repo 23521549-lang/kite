@@ -8,11 +8,12 @@ always show the same workers. A change takes effect when the gateway restarts (`
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 import re
-import secrets as token_secrets
 import shutil
 import subprocess
 import tempfile
@@ -22,9 +23,22 @@ from urllib.parse import urlparse
 
 from ..config import ConfigError, validate_config
 from ..relay import ANTHROPIC_VERSION
+from .workers_store import new_worker_token, token_digest, worker_kind
 
-TYPES = ("kaggle", "openai", "anthropic", "runpod")
+TYPES = ("kaggle", "openai", "anthropic", "runpod", "muse")
 _ID = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+
+# Muse qua sidecar CLIProxyAPI (quyết định 29/11, khôi phục 30/11 — lệnh Thuận 30/11 ~06:28
+# bỏ hướng API trực tiếp https://api.meta.ai/v1 và hướng muse-gateway): relay kind openai
+# trỏ tới sidecar local http://127.0.0.1:8317/v1, khóa là khóa client do Kite sinh
+# (xem muse_sidecar.py: BASE_URL — giữ đồng bộ với giá trị này). Giá 0/token vì gọi qua
+# gói đăng ký Meta của chủ, không theo token. Chỉ model Standard: bản -contributor để Meta
+# dùng prompt/code để huấn luyện, Kite từ chối nó (config.py đã chặn -contributor khi validate).
+MUSE_BASE_URL = "http://127.0.0.1:8317/v1"
+MUSE_MODELS = ("muse-spark-1.3", "muse-wonder-1.0")
+# PROVIDER_TYPES cố tình không thêm "muse": test_web.py pin danh sách 4 loại của form API-key
+# chung; worker Muse tạo qua form device-code riêng (type "muse" ở body) — xem
+# _build_muse_provider và web/workers_api.py (route device-code login của Muse).
 
 PROVIDER_TYPES = [
     {"type": "kaggle", "label": "Kaggle", "cost": "miễn phí, quota GPU theo tuần",
@@ -56,11 +70,9 @@ except ImportError:  # the brand catalog (presets.py) is optional: without it ev
 
 
 def kind_of(provider) -> str:
-    if provider.adapter == "pull":
-        return "kaggle"
-    if provider.relay is not None and provider.relay.pod is not None:
-        return "runpod"
-    return provider.relay.kind if provider.relay is not None else provider.adapter
+    """The worker kind — one rule, owned by ``workers_store.worker_kind``
+    (pull -> kaggle, relay with a pod -> runpod, else the relay kind)."""
+    return worker_kind(provider)
 
 
 def brand_for(provider, presets=PROVIDER_PRESETS) -> str:
@@ -71,6 +83,8 @@ def brand_for(provider, presets=PROVIDER_PRESETS) -> str:
     if relay is not None and relay.pod is not None:
         return "RunPod"
     if relay is not None and relay.base_url:
+        if relay.base_url.rstrip("/") == MUSE_BASE_URL:
+            return "Meta (Muse)"
         host = urlparse(relay.base_url).hostname
         if host:
             for preset in presets:
@@ -138,7 +152,9 @@ def _save(path: Path, raw: dict) -> Path:
     import yaml
 
     validate_config(raw)
-    backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    # Microsecond suffix: with second resolution only, two saves in the same second
+    # overwrote each other (config.yaml.bak-<timestamp>), losing the older backup.
+    backup = path.with_name(f"{path.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}")
     shutil.copy2(path, backup)
     text = (json.dumps(raw, ensure_ascii=False, indent=2) + "\n" if path.suffix == ".json"
             else yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
@@ -184,6 +200,81 @@ def read_secret(path: Path, sealer=None) -> str:
     return text
 
 
+# ---------------------------------------------------------------- Kaggle token, minted before the worker exists
+# The Kaggle form's Step 1 shows the KITE_WORKER_TOKEN before Step 2 creates the worker, so the
+# token is minted first (POST /api/workers/kaggle/token, web/workers_api.py) and only its SHA-256
+# digest is kept here until the worker is created. The plaintext token is shown to the owner
+# exactly once by that endpoint and is never written to this file.
+PENDING_KAGGLE_TOKENS_FILE = "kaggle_pending_tokens.json"
+PENDING_KAGGLE_TOKEN_TTL_SECONDS = 24 * 3600   # a minted token not used within a day lapses
+MAX_PENDING_KAGGLE_TOKENS = 10                # the oldest mint lapses when the list would grow past this
+
+
+def _token_digest(token: str) -> str:
+    """SHA-256 hex of a token — ``workers_store.token_digest`` (the same digest
+    ``gateway._digest`` uses); kept as a name so the pending-token helpers below
+    read the same way they always did."""
+    return token_digest(token)
+
+
+def _pending_tokens_path(state_dir: Path) -> Path:
+    return Path(state_dir) / PENDING_KAGGLE_TOKENS_FILE
+
+
+def _load_pending_tokens(state_dir: Path) -> list[dict]:
+    try:
+        data = json.loads(_pending_tokens_path(state_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict) and isinstance(e.get("digest"), str)]
+
+
+def _save_pending_tokens(state_dir: Path, entries: list[dict]) -> None:
+    path = _pending_tokens_path(state_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(entries, ensure_ascii=False) + "\n")
+    os.replace(temp, path)
+
+
+def mint_kaggle_token(state_dir: Path) -> str:
+    """Mint a Kaggle worker token before the worker exists: the token is returned once; only its
+    SHA-256 digest is kept (with the mint time) until creation redeems it."""
+    token = new_worker_token()
+    now = time.time()
+    entries = [e for e in _load_pending_tokens(state_dir)
+               if now - float(e.get("created_at") or 0) <= PENDING_KAGGLE_TOKEN_TTL_SECONDS]
+    entries.append({"digest": _token_digest(token), "created_at": now})
+    _save_pending_tokens(state_dir, entries[-MAX_PENDING_KAGGLE_TOKENS:])
+    return token
+
+
+def has_pending_kaggle_token(state_dir: Path, token: str) -> bool:
+    """True when this token was minted and not yet redeemed or lapsed (constant-time digest match)."""
+    if not isinstance(token, str) or not token:
+        return False
+    digest = _token_digest(token)
+    now = time.time()
+    return any(hmac.compare_digest(str(e.get("digest") or ""), digest)
+               and now - float(e.get("created_at") or 0) <= PENDING_KAGGLE_TOKEN_TTL_SECONDS
+               for e in _load_pending_tokens(state_dir))
+
+
+def consume_pending_kaggle_token(state_dir: Path, token: str) -> bool:
+    """Redeem a minted token (one use): drop its digest. False when it was never minted / already used."""
+    digest = _token_digest(token) if isinstance(token, str) and token else ""
+    entries = _load_pending_tokens(state_dir)
+    kept = [e for e in entries if not hmac.compare_digest(str(e.get("digest") or ""), digest)]
+    if len(kept) == len(entries):
+        return False
+    _save_pending_tokens(state_dir, kept)
+    return True
+
+
 def _models(items: list[str]) -> tuple[list[str], dict[str, str]]:
     names, upstream = [], {}
     for item in items:
@@ -212,8 +303,70 @@ def _display_label(body: dict) -> str | None:
     return label.strip() or None
 
 
-def build_provider(body: dict, raw: dict, secrets_dir: Path) -> tuple[dict, dict[Path, str], dict]:
-    """The config entry for a new worker, the key files to write, and what to tell the owner."""
+def _muse_models(body: dict) -> list[str]:
+    """The Muse models for a worker: both Standard models by default, or the owner's subset.
+    A -contributor model is refused here as well as by validate_config."""
+    wanted_raw = body.get("models") or []
+    if isinstance(wanted_raw, str):
+        wanted_raw = [wanted_raw]
+    wanted = [str(m).strip() for m in wanted_raw if str(m).strip()]
+    if not wanted:
+        return list(MUSE_MODELS)
+    bad = [m for m in wanted if m not in MUSE_MODELS]
+    if bad:
+        raise ConfigError("worker Muse chỉ dùng model Standard: " + ", ".join(MUSE_MODELS) +
+                          f" (không nhận: {', '.join(bad)}; bản -contributor để Meta dùng code để huấn luyện)")
+    return wanted
+
+
+def _is_muse_provider(provider: dict) -> bool:
+    """A stored provider whose relay is the local CLIProxyAPI sidecar."""
+    relay = provider.get("relay") or {}
+    return str(relay.get("base_url") or "").rstrip("/") == MUSE_BASE_URL
+
+
+def _build_muse_provider(body: dict, secrets_dir: Path) -> tuple[dict, dict[Path, str], dict]:
+    """A Muse worker: an OpenAI-compatible relay at the local CLIProxyAPI sidecar.
+
+    The sidecar key is generated by Kite (``new_worker_token``) and sealed into the
+    worker's 0600 secret file like every other API key; it is returned once in the
+    report (the sidecar's ``access.api-keys`` entry) and never logged. It is NOT the
+    owner's Meta credential — that lives in the sidecar's auth dir, minted by
+    ``--meta-login``. The price is 0/token: calls through the sidecar ride the owner's
+    Muse subscription (see ``muse_sidecar.py``).
+    """
+    wid = str(body.get("id") or "")
+    names = _muse_models(body)
+    api_key = new_worker_token()
+    files = {secrets_dir / f"api_key_{wid}": api_key}
+    relay: dict[str, Any] = {"kind": "openai", "base_url": MUSE_BASE_URL,
+                             "price": {"input": 0, "output": 0}}
+    if _caps(body):
+        relay["caps"] = _caps(body)
+    provider: dict[str, Any] = {
+        "id": wid, "adapter": "relay", "enabled": True, "owner": "self", "model": names[0],
+        "models": names[1:], "capabilities": ["coding"],
+        "quota": {"gpu_seconds": 0, "concurrency": int(body.get("concurrency") or 2)},
+        "secrets": {"api_key": f"file:{secrets_dir / f'api_key_{wid}'}"}, "relay": relay}
+    label = _display_label(body)
+    if label is not None:
+        provider["label"] = label
+    report: dict[str, Any] = {
+        "added": wid, "type": "muse", "api_key": api_key,
+        "next": "Khởi động sidecar CLIProxyAPI rồi đăng nhập Meta (--meta-login); "
+                "khởi động lại gateway để gateway nhận worker mới.",
+        "pricing": "0/token — gọi qua gói đăng ký (subscription) Muse của chủ, không tính theo token"}
+    return provider, files, report
+
+
+def build_provider(body: dict, raw: dict, secrets_dir: Path,
+                   pre_minted_token: str | None = None) -> tuple[dict, dict[Path, str], dict]:
+    """The config entry for a new worker, the key files to write, and what to tell the owner.
+
+    ``pre_minted_token`` is a Kaggle token minted at the form's Step 1 (POST
+    /api/workers/kaggle/token) and already verified against its stored digest by ``add_worker``;
+    without one a fresh token is made here, as before.
+    """
     kind, wid = body.get("type"), str(body.get("id") or "")
     if kind not in TYPES:
         raise ConfigError(f"type phải là một trong: {', '.join(TYPES)}")
@@ -229,7 +382,9 @@ def build_provider(body: dict, raw: dict, secrets_dir: Path) -> tuple[dict, dict
         names = list(body.get("models") or []) or (
             [template["model"], *(template.get("models") or [])] if template else [])
         names, _ = _models(names)
-        token = token_secrets.token_urlsafe(32)
+        # A token minted at Step 1 arrives here already verified by add_worker; without one
+        # a fresh token is made, as before.
+        token = pre_minted_token or new_worker_token()
         files[secrets_dir / f"worker_token_{wid}"] = token
         report["worker_token"] = token
         report["next"] = ("Dán worker_token vào Kaggle (Add-ons → Secrets) tên KITE_WORKER_TOKEN, bật cho notebook; "
@@ -254,6 +409,8 @@ def build_provider(body: dict, raw: dict, secrets_dir: Path) -> tuple[dict, dict
             provider["launch"] = {"kernel": body["kernel"], "idle_minutes": int(body.get("idle_minutes") or 30),
                                   "token": "per-launch", "via": body.get("via") or "api"}
         return provider, files, report
+    if kind == "muse":
+        return _build_muse_provider(body, secrets_dir)
     names, upstream = _models(list(body.get("models") or []))
     relay: dict[str, Any] = {"kind": "openai" if kind == "runpod" else kind}
     if body.get("base_url"):
@@ -284,6 +441,11 @@ def build_provider(body: dict, raw: dict, secrets_dir: Path) -> tuple[dict, dict
         path = secrets_dir / f"api_key_{wid}"
         files[path] = str(body["api_key"])
         secrets["api_key"] = f"file:{path}"
+    # NOTE for Huỳnh Ngọc Thuận — NOT changed here: a relay worker of kind "openai" can be created
+    # without api_key. config._validate_relay only requires secrets.api_key for Anthropic and for
+    # RunPod pods, so an OpenAI relay without a key passes validation. Whether that is intentional
+    # (a key added later / a keyless local endpoint) or a missing check is still open; deciding it
+    # is Thuận's call, so this code keeps the current behaviour and only records the question.
     provider = {"id": wid, "adapter": "relay", "enabled": True, "owner": "self", "model": names[0],
                 "models": names[1:], "capabilities": ["coding"],
                 "quota": {"gpu_seconds": 0, "concurrency": concurrency}, "secrets": secrets, "relay": relay}
@@ -296,12 +458,22 @@ def build_provider(body: dict, raw: dict, secrets_dir: Path) -> tuple[dict, dict
 def add_worker(config_path: Path, body: dict, sealer=None) -> dict:
     raw = _load(config_path)
     secrets_dir = config_path.parent / "secrets"
-    provider, files, report = build_provider(body, raw, secrets_dir)
+    pre_minted = None
+    if body.get("type") == "kaggle" and isinstance(body.get("worker_token"), str) and body["worker_token"]:
+        pre_minted = str(body["worker_token"])
+        # The mint stays pending until the write below succeeds, so a refused create
+        # (bad kernel, duplicate id, ...) can be retried with the same token.
+        if not has_pending_kaggle_token(config_path.parent, pre_minted):
+            raise ConfigError("token Kaggle chưa được cấp ở Bước 1 hoặc đã dùng rồi: "
+                              "mở lại Bước 1 để lấy token mới")
+    provider, files, report = build_provider(body, raw, secrets_dir, pre_minted_token=pre_minted)
     raw["providers"] = [*(raw.get("providers") or []), provider]
     validate_config(raw)                       # before any key is written: a typo costs nothing
     for path, value in files.items():
         write_secret(path, value, sealer=sealer)
     report["backup"] = str(_save(config_path, raw))
+    if pre_minted is not None:
+        consume_pending_kaggle_token(config_path.parent, pre_minted)
     report["restart_needed"] = True
     return report
 
@@ -323,6 +495,17 @@ def update_worker(config_path: Path, worker_id: str, changes: dict, sealer=None)
     relay, launch = provider.get("relay") or {}, provider.get("launch")
     pod = relay.get("pod") if relay else None
     for key, value in changes.items():
+        if _is_muse_provider(provider):
+            # A Muse worker's address is the local CLIProxyAPI sidecar, fixed; its price is
+            # 0 (subscription) and its key is Kite's sidecar key — none of them is editable
+            # here. Label, models and the other generic fields stay editable below.
+            if key in ("base_url", "price_in", "price_out", "price_cached", "api_key"):
+                raise ConfigError(f"worker Muse dùng sidecar CLIProxyAPI {MUSE_BASE_URL}: "
+                                  f"không sửa được {key} ở đây")
+            if key == "models":
+                names = _muse_models({"models": value})
+                provider["model"], provider["models"] = names[0], names[1:]
+                continue
         if key == "enabled":
             provider["enabled"] = bool(value)
         elif key == "concurrency":
@@ -408,8 +591,17 @@ async def test_connection(body: dict, *, session_factory=None, runner=None) -> d
     factory = session_factory or aiohttp.ClientSession
     timeout = aiohttp.ClientTimeout(total=20)
     try:
-        if kind in ("openai", "anthropic"):
-            base = str(body.get("base_url") or ("https://api.anthropic.com" if kind == "anthropic" else "")).rstrip("/")
+        if kind in ("openai", "anthropic", "muse"):
+            # Muse is probed at the local CLIProxyAPI sidecar, like any other
+            # OpenAI-compatible relay: the address is fixed and the key is Kite's
+            # sidecar key, generated when the worker was added.
+            if kind == "muse":
+                if not body.get("api_key"):
+                    return {"ok": False,
+                            "detail": "worker Muse cần khóa sidecar (khóa Kite đã tạo khi thêm worker)"}
+                base = MUSE_BASE_URL
+            else:
+                base = str(body.get("base_url") or ("https://api.anthropic.com" if kind == "anthropic" else "")).rstrip("/")
             if not base.startswith(("https://", "http://")):
                 return {"ok": False, "detail": "cần base URL dạng https://..."}
             headers = ({"x-api-key": str(body.get("api_key") or ""), "anthropic-version": ANTHROPIC_VERSION}

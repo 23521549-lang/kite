@@ -4,7 +4,10 @@ import {
   IconActivity,
   IconBriefcase,
   IconBooks,
+  IconBrowser,
   IconChartBar,
+  IconChevronLeft,
+  IconChevronRight,
   IconCpu,
   IconFolders,
   IconLayoutDashboard,
@@ -17,11 +20,12 @@ import {
   IconSun,
   IconUser,
 } from '@tabler/icons-react'
-import { useEffect, type ComponentType } from 'react'
+import { useEffect, useState, type ComponentType } from 'react'
 import { post, setUnauthorizedHandler } from './api'
 import { Dot } from './components/common'
 import { useLanguage, useT } from './i18n'
 import Bench from './pages/Bench'
+import Browser from './pages/Browser'
 import Chat from './pages/Chat'
 import Connect from './pages/Connect'
 import Environments from './pages/Environments'
@@ -64,12 +68,15 @@ function Shell() {
   const { language, setLanguage } = useLanguage()
   const TABS: Tab[] = [
     { path: '', label: t('nav.overview'), icon: IconLayoutDashboard, page: Overview },
-    { path: 'workspace', label: t('nav.workspace'), icon: IconBriefcase, page: Workspace },
+    // Workspace/Task không còn trên nav (wave 2): vẫn giữ route (hidden) để
+    // deep link cũ không vỡ; nav chính không liệt kê chúng nữa.
+    { path: 'workspace', label: t('nav.workspace'), icon: IconBriefcase, page: Workspace, hidden: true },
     { path: 'chat', label: t('nav.chat'), icon: IconMessages, page: Chat },
-    { path: 'tasks', label: t('nav.tasks'), icon: IconListCheck, page: Tasks },
+    { path: 'tasks', label: t('nav.tasks'), icon: IconListCheck, page: Tasks, hidden: true },
     { path: 'environments', label: t('nav.environments'), icon: IconFolders, page: Environments },
     { path: 'repos', label: t('nav.repos'), icon: IconFolders, page: Repos, hidden: true },
     { path: 'workers', label: t('nav.workers'), icon: IconCpu, page: Workers },
+    { path: 'browser', label: t('nav.browser'), icon: IconBrowser, page: Browser },
     { path: 'connect', label: t('nav.connect'), icon: IconPuzzle, page: Connect },
     { path: 'knowledge', label: t('nav.knowledge'), icon: IconBooks, page: Knowledge },
     { path: 'bench', label: t('nav.bench'), icon: IconChartBar, page: Bench },
@@ -77,6 +84,8 @@ function Shell() {
     { path: 'settings', label: t('nav.settings'), icon: IconSettings, page: Settings },
   ]
   const [opened, { toggle, close }] = useDisclosure()
+  // Panel trái mặc định thu gọn 64px (chỉ icon), bấm nút thu/mở để mở rộng 210px.
+  const [navCollapsed, setNavCollapsed] = useState(true)
   const path = useRoute((s) => s.path)
   const go = useRoute((s) => s.go)
   const me = useKite((s) => s.me)
@@ -92,11 +101,17 @@ function Shell() {
   const PageComponent = tab.page
   const isChat = tab.path === 'chat'
 
+  // D3: trang Chat có panel/icon rail của riêng nó nên không dùng AppShell
+  // header + navbar — /chat render toàn màn hình, không có top bar.
+  if (isChat) {
+    return <PageComponent parts={parts.slice(1)} />
+  }
+
   return (
     <AppShell
       header={{ height: 52 }}
-      navbar={{ width: 210, breakpoint: 'sm', collapsed: { mobile: !opened } }}
-      padding={isChat ? 0 : 'md'}
+      navbar={{ width: { base: 210, sm: navCollapsed ? 64 : 210 }, breakpoint: 'sm', collapsed: { mobile: !opened } }}
+      padding="md"
     >
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
@@ -166,26 +181,38 @@ function Shell() {
         </Group>
       </AppShell.Header>
       <AppShell.Navbar p="xs">
+        <ActionIcon
+          variant="subtle"
+          onClick={() => setNavCollapsed((v) => !v)}
+          title={navCollapsed ? t('header.expand-panel') : t('header.collapse-panel')}
+          aria-label={navCollapsed ? t('header.expand-panel') : t('header.collapse-panel')}
+          mb="xs"
+        >
+          {navCollapsed ? <IconChevronRight size={16} /> : <IconChevronLeft size={16} />}
+        </ActionIcon>
         {TABS.filter((t) => !t.hidden).map((t) => (
-          <NavLink
-            key={t.path}
-            href={`/${t.path}`}
-            label={t.label}
-            leftSection={<t.icon size={18} stroke={1.6} />}
-            active={t === tab}
-            onClick={(e) => {
-              e.preventDefault()
-              go(`/${t.path}`)
-              close()
-            }}
-          />
+          <Tooltip key={t.path} label={t.label} position="right" disabled={!navCollapsed}>
+            <NavLink
+              href={`/${t.path}`}
+              label={navCollapsed ? '' : t.label}
+              leftSection={<t.icon size={18} stroke={1.6} />}
+              active={t === tab}
+              onClick={(e) => {
+                e.preventDefault()
+                go(`/${t.path}`)
+                close()
+              }}
+            />
+          </Tooltip>
         ))}
-        <Group mt="auto" gap={6} px="xs" pb={4}>
-          <IconActivity size={14} color="var(--mantine-color-dimmed)" />
-          <Text size="xs" c="dimmed">
-            {t('header.never-push')}
-          </Text>
-        </Group>
+        {!navCollapsed ? (
+          <Group mt="auto" gap={6} px="xs" pb={4}>
+            <IconActivity size={14} color="var(--mantine-color-dimmed)" />
+            <Text size="xs" c="dimmed">
+              {t('header.never-push')}
+            </Text>
+          </Group>
+        ) : null}
       </AppShell.Navbar>
       <AppShell.Main>
         <PageComponent parts={parts.slice(1)} />

@@ -1,0 +1,31 @@
+/* Overview page only: Mantine dark + indigo, panel #17171d on #070709, accent
+ * #6c6ce5. The Be Vietnam Pro / JetBrains Mono names are first in the stacks
+ * so the page uses them where the app loads them; the system stacks are the
+ * fallback (no webfont is bundled app-wide yet). Scrollbars are hidden
+ * inside this page only. */
+.overview-page {
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background: #070709;
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.overview-page .mono,
+.overview-page code {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.overview-page .overview-hub {
+  background: #17171d;
+  border-color: #26272e;
+}
+
+.overview-page * {
+  scrollbar-width: none;
+}
+
+.overview-page *::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}

@@ -1,179 +1,229 @@
-import { Alert, Badge, Button, Card, Group, Modal, SimpleGrid, Stack, Switch, Text, Title } from '@mantine/core'
+// Trang Worker: lưới khung worker — 3 cột desktop, 2 tablet, 1 mobile, mọi
+// khung cùng kích thước. Không khung chi phí/biểu đồ, không dòng tóm tắt.
+import './Workers.css'
+import { ActionIcon, Alert, Badge, Button, Card, Group, Menu, Modal, Progress, Stack, Switch, Text } from '@mantine/core'
+import { IconBrowser, IconDotsVertical, IconPlayerPlay, IconPlayerStop, IconSettings, IconTrash } from '@tabler/icons-react'
 import { useState } from 'react'
-import { get, post, type WorkerRow } from '../api'
-import { Bars, Dot, Empty, KeyValue, Loading, Page, useWorkerStateLabel } from '../components/common'
-import { useT } from '../i18n'
 import KaggleScreen from '../components/KaggleScreen'
+import { Dot, Empty, Loading, Page, useWorkerStateLabel } from '../components/common'
+import { useT } from '../i18n'
 import { go } from '../router'
-import { attempt, duration, notifyError, notifyOk, short, usd, useLoad, workerState } from '../util'
+import { attempt, notifyError, useLoad, workerState } from '../util'
+import type { WorkerRow } from './Workers.api'
+import {
+  deleteWorker,
+  displayModel,
+  fmtHours,
+  fmtUsd,
+  getGpuQuota,
+  listWorkers,
+  openKaggleBrowser,
+  parseGpuQuota,
+  runpodHours,
+  setWorkerAuto,
+  startWorker,
+  stopWorker,
+  usdCap,
+  workerKind,
+} from './Workers.api'
 import WorkerForm from './WorkerForm'
 
 export default function Workers({ parts }: { parts: string[] }) {
   const t = useT()
-  const { data, error, reload } = useLoad(() => get<{ gateway_up: boolean; workers: WorkerRow[] }>('/api/workers'), [], 5000)
-  const spend = useLoad(() => get<{ days: { day: string; usd: number; workers: Record<string, number> }[] }>('/api/spend?days=31'), [], 60000)
-  const [screen, setScreen] = useState<string | null>(null)
+  const { data, error, reload } = useLoad(listWorkers, [], 5000)
+  const quota = useLoad(getGpuQuota, [], 60000)
+  const [browserWorker, setBrowserWorker] = useState<string | null>(null)
   if (!data) return <Loading error={error} />
   if (parts[0] === 'new') return <WorkerForm key="new" mode="new" />
   const editing = parts[0] ? data.workers.find((w) => w.id === parts[0]) : undefined
   if (editing) return <WorkerForm key={editing.id} mode="edit" workerId={editing.id} />
   return (
-    <Page title={t('workers.title')} actions={<Button onClick={() => go('/workers/new')}>{t('workers.create')}</Button>}>
-      {!data.gateway_up ? <Alert color="red">{t('workers.gateway-down')}</Alert> : null}
-      {data.workers.length ? (
-        <SimpleGrid cols={{ base: 1, lg: 2 }}>
-          {data.workers.map((w) => (
-            <WorkerCard key={w.id} worker={w} onChanged={reload} onScreen={() => setScreen(w.id)} />
-          ))}
-        </SimpleGrid>
-      ) : (
-        <Empty>{t('workers.no-workers')}</Empty>
-      )}
-      <Card withBorder>
-        <Title order={5} mb="xs">
-          {t('workers.spend-31')}
-        </Title>
-        <Bars items={(spend.data?.days ?? []).map((d) => ({ label: d.day.slice(5), value: d.usd }))} format={(v) => usd(v)} color="teal" />
-      </Card>
-      <Modal opened={!!screen} onClose={() => setScreen(null)} title={t('workers.kaggle-browser')} size="90%" keepMounted={false}>
-        {screen ? <KaggleScreen worker={screen} /> : null}
-      </Modal>
-    </Page>
+    <div className="workers-page">
+      <Page title={t('workers.title')} actions={<Button onClick={() => go('/workers/new')}>{t('workers.create')}</Button>}>
+        {!data.gateway_up ? <Alert color="red">{t('workers.gateway-down')}</Alert> : null}
+        {data.workers.length ? (
+          <div className="workers-grid">
+            {data.workers.map((w) => (
+              <WorkerCard
+                key={w.id}
+                worker={w}
+                quotaDetail={quota.data?.[w.id]?.detail}
+                onChanged={reload}
+                onBrowser={() => {
+                  setBrowserWorker(w.id)
+                  void attempt(() => openKaggleBrowser(w.id))
+                }}
+              />
+            ))}
+          </div>
+        ) : (
+          <Empty>Chưa có worker nào — bấm “Tạo worker” để thêm.</Empty>
+        )}
+        <Modal opened={!!browserWorker} onClose={() => setBrowserWorker(null)} title={t('workers.kaggle-browser')} size="90%" keepMounted={false}>
+          {browserWorker ? <KaggleScreen worker={browserWorker} /> : null}
+        </Modal>
+      </Page>
+    </div>
   )
 }
 
-function WorkerCard({ worker: w, onChanged, onScreen }: { worker: WorkerRow; onChanged: () => void; onScreen: () => void }) {
-  const t = useT()
+function WorkerCard({
+  worker: w,
+  quotaDetail,
+  onChanged,
+  onBrowser,
+}: {
+  worker: WorkerRow
+  quotaDetail?: string
+  onChanged: () => void
+  onBrowser: () => void
+}) {
   const workerStateLabel = useWorkerStateLabel()
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [starting, setStarting] = useState(false)
   const st = workerState(w)
-  const api = w.type === 'openai' || w.type === 'anthropic'
-  const start = w.start ?? null
-  async function turnOn() {
-    setStarting(true)
-    if (!api) notifyOk(t('workers.starting-note'))
+  const kind = workerKind(w)
+  const label = w.label || w.id
+
+  async function toggleSwitch(on: boolean) {
+    if (kind === 'api') {
+      await attempt(() => (on ? startWorker(w.id) : stopWorker(w.id)))
+    } else {
+      await attempt(() => setWorkerAuto(w.id, on))
+    }
+    onChanged()
+  }
+
+  async function confirmDelete() {
+    setDeleting(true)
     try {
-      const res = await post(`/api/workers/${w.id}/start`, {})
-      if (res?.state === 'none' || res?.error) notifyError(res.detail ?? res.error)
+      await deleteWorker(w.id)
+      setDeleteOpen(false)
+      onChanged()
     } catch (e) {
       notifyError(e)
     } finally {
-      setStarting(false)
-      onChanged()
+      setDeleting(false)
     }
   }
+
   return (
-    <Card withBorder>
+    <Card withBorder padding="md" className="worker-card">
       <Group justify="space-between" wrap="nowrap">
-        <Group gap={8} wrap="nowrap">
+        <Group gap={8} wrap="nowrap" style={{ minWidth: 0 }}>
           <Dot color={st.color} />
-          <Text fw={600}>{w.label || w.id}</Text>
-          <Badge variant="outline" size="sm">
-            {w.type}
+          <Text fw={600} truncate>
+            {label}
+          </Text>
+          <Badge variant="outline" size="sm" style={{ flexShrink: 0 }}>
+            {w.brand}
           </Badge>
         </Group>
-        <Badge color={st.color} variant="light">
+        <Badge color={st.color} variant="light" style={{ flexShrink: 0 }}>
           {workerStateLabel(st.key)}
         </Badge>
       </Group>
-      <Text size="sm" c="dimmed">
-        {w.brand} · {w.models[0] ?? ''}
+
+      <Text size="sm" c="dimmed" mt="xs">
+        Model · <span className="workers-mono">{displayModel(w)}</span>
       </Text>
-      <Stack gap="xs" mt="sm">
-        <KeyValue
-          rows={[
-            [t('workers.card.model'), w.loaded_model ? t('workers.card.loading-model', { model: w.loaded_model }) : w.models.join(', ')],
-            [t('workers.card.jobs'), w.alive ? t('workers.card.jobs-running', { running: w.running, slots: w.slots ?? w.concurrency }) : '—'],
-            [t('workers.card.last-signal'), w.seconds_since_heartbeat !== null && w.seconds_since_heartbeat !== undefined ? t('workers.card.last-signal-ago', { duration: duration(w.seconds_since_heartbeat) }) : '—'],
-            [t('workers.card.spent'), t('workers.card.spent-value', { today: usd(w.spend.today_usd), month: usd(w.spend.month_usd) })],
-            ...(w.version ? ([[t('workers.card.version'), w.version]] as [string, string][]) : []),
-          ]}
-        />
-        {start ? (
-          <Text size="sm" c={start.state === 'error' ? 'red' : 'yellow'}>
-            {[start.state, start.detail, start.kaggle ? `Kaggle: ${start.kaggle}` : null, start.reason ? `(${start.reason})` : null]
-              .filter(Boolean)
-              .map((x) => short(x, 160))
-              .join(' · ')}
-          </Text>
-        ) : null}
-        <Group gap="lg">
-          {api ? (
-            <Switch
-              label={t('workers.switch.on')}
-              checked={w.switch.on}
-              onChange={async (e) => {
-                const on = e.currentTarget.checked
-                await attempt(() => post(`/api/workers/${w.id}/${on ? 'start' : 'stop'}`, {}))
-                onChanged()
-              }}
-            />
-          ) : null}
-          {!api ? (
-            <Switch
-              label={t('workers.switch.auto')}
-              checked={w.switch.auto}
-              onChange={async (e) => {
-                const on = e.currentTarget.checked
-                await attempt(() => post(`/api/workers/${w.id}/auto`, { on }))
-                onChanged()
-              }}
-            />
-          ) : null}
-          {w.kaggle ? (
-            <Switch
-              label={t('workers.switch.auto-click')}
-              checked={w.kaggle.auto_click}
-              onChange={async (e) => {
-                const on = e.currentTarget.checked
-                if (on && !confirm(t('workers.auto-click-confirm'))) return
-                await attempt(() => post(`/api/workers/${w.id}/auto-click`, { on }))
-                onChanged()
-              }}
-            />
-          ) : null}
-        </Group>
-        <Group gap="xs">
-          <Button size="xs" variant="light" onClick={() => go(`/workers/${w.id}`)}>
-            {t('workers.configure')}
-          </Button>
-          {!api && !w.alive ? (
-            <Button size="xs" loading={starting} onClick={turnOn}>
-              {t('workers.start-now')}
-            </Button>
-          ) : null}
-          {!api && (w.alive || start) ? (
-            <Button
-              size="xs"
-              variant="light"
-              color="red"
-              onClick={async () => {
-                await attempt(() => post(`/api/workers/${w.id}/stop`, {}), t('workers.stop-requested'))
-                onChanged()
-              }}
-            >
-              {t('workers.stop')}
-            </Button>
-          ) : null}
-          {w.kaggle ? (
-            <Button
-              size="xs"
-              variant="light"
-              onClick={async () => {
-                onScreen()
-                await attempt(() => post(`/api/workers/${w.id}/browser`, {}))
-              }}
-            >
-              {t('workers.kaggle-browser-btn')}
-            </Button>
-          ) : null}
-          {w.kaggle ? (
-            <Button size="xs" variant="subtle" component="a" href={w.kaggle.url} target="_blank" rel="noreferrer">
-              {t('workers.open-kaggle')}
-            </Button>
-          ) : null}
-        </Group>
+
+      <Stack gap={4} mt="sm">
+        <MetricCell worker={w} quotaDetail={quotaDetail} />
       </Stack>
+
+      <Group justify="space-between" wrap="nowrap" className="worker-card-foot">
+        <Switch
+          size="sm"
+          label={kind === 'api' ? 'Bật' : 'Tự động'}
+          checked={kind === 'api' ? w.switch.on : w.switch.auto}
+          onChange={(e) => void toggleSwitch(e.currentTarget.checked)}
+          aria-label={kind === 'api' ? `Bật/tắt worker ${label}` : `Tự động bật worker ${label}`}
+        />
+        <Menu position="top-end" withinPortal>
+          <Menu.Target>
+            <ActionIcon variant="subtle" aria-label={`Tùy chọn worker ${label}`}>
+              <IconDotsVertical size={18} />
+            </ActionIcon>
+          </Menu.Target>
+          <Menu.Dropdown>
+            <Menu.Item leftSection={<IconSettings size={14} />} onClick={() => go(`/workers/${w.id}`)}>
+              Cấu hình
+            </Menu.Item>
+            {kind === 'kaggle' ? (
+              <Menu.Item leftSection={<IconBrowser size={14} />} onClick={onBrowser}>
+                Trình duyệt Kaggle
+              </Menu.Item>
+            ) : null}
+            {kind === 'runpod' ? (
+              <Menu.Item
+                leftSection={w.alive ? <IconPlayerStop size={14} /> : <IconPlayerPlay size={14} />}
+                disabled={starting}
+                onClick={async () => {
+                  setStarting(true)
+                  try {
+                    await attempt(() => (w.alive ? stopWorker(w.id) : startWorker(w.id)))
+                  } finally {
+                    setStarting(false)
+                    onChanged()
+                  }
+                }}
+              >
+                {w.alive ? 'Dừng' : 'Bật ngay'}
+              </Menu.Item>
+            ) : null}
+            <Menu.Divider />
+            <Menu.Item color="red" leftSection={<IconTrash size={14} />} onClick={() => setDeleteOpen(true)}>
+              Xóa
+            </Menu.Item>
+          </Menu.Dropdown>
+        </Menu>
+      </Group>
+
+      <Modal opened={deleteOpen} onClose={() => setDeleteOpen(false)} title={`Xóa worker ${label}?`} centered>
+        <Stack>
+          <Text size="sm">Worker sẽ dừng nhận việc và bị xóa khỏi danh sách.</Text>
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setDeleteOpen(false)}>
+              Hủy
+            </Button>
+            <Button color="red" loading={deleting} onClick={() => void confirmDelete()}>
+              Xóa worker
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </Card>
+  )
+}
+
+/** Đúng một ô số liệu theo loại worker. */
+function MetricCell({ worker: w, quotaDetail }: { worker: WorkerRow; quotaDetail?: string }) {
+  const kind = workerKind(w)
+  if (kind === 'kaggle') {
+    const parsed = parseGpuQuota(quotaDetail)
+    if (parsed) {
+      const pct = Math.round((parsed.remaining / parsed.total) * 100)
+      return (
+        <Stack gap={4}>
+          <Text size="sm">
+            Quota GPU còn lại {fmtHours(parsed.remaining)} · {pct}%
+          </Text>
+          <Progress value={pct} size="sm" color="indigo" aria-label={`Quota GPU còn lại ${pct}%`} />
+        </Stack>
+      )
+    }
+    return <Text size="sm">{quotaDetail ? `Quota GPU: ${quotaDetail}` : 'Quota GPU: chưa đọc được'}</Text>
+  }
+  if (kind === 'runpod') {
+    const hours = runpodHours(w)
+    return <Text size="sm">{hours ? `${fmtHours(hours.remaining)} / ${fmtHours(hours.total)}` : 'Không giới hạn'}</Text>
+  }
+  const cap = usdCap(w)
+  return (
+    <Text size="sm">
+      {cap ? `Còn lại trong trần ${fmtUsd(Math.max(0, cap.cap - cap.spent))} / ${fmtUsd(cap.cap)}` : 'Không giới hạn'}
+    </Text>
   )
 }

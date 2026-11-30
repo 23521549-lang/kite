@@ -29,18 +29,17 @@ import threading
 import time
 import uuid
 from typing import Any, Awaitable, Callable
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 
 from ..config import ConfigError, load_config
 from ..journal import FILES, Journal, read_jsonl, summarize
 from ..mcp_server import KiteToolError, stop_stale_chat_processes, sweep_stale_mcp_processes
-from . import codemap_job
-from . import env_context
 from . import knowledge as know
 from . import security as sec
 from . import workers as wk
@@ -371,24 +370,6 @@ class ChatSessionIn(BaseModel):
 
 class ChatMoveIn(BaseModel):
     to_env: str
-
-
-class EnvIn(BaseModel):
-    name: str = Field(max_length=100)
-    path: str = Field(default="", max_length=500)
-    url: str = Field(default="", max_length=500)
-    branch: str | None = Field(default=None, max_length=200)
-    pat: str | None = Field(default=None, max_length=500)
-
-
-class EnvPatchIn(BaseModel):
-    """F4: the owner's description of what a repo is for (written by the
-    owner, never generated). Empty clears it."""
-    description: str = Field(default="", max_length=2000)
-
-
-class PatIn(BaseModel):
-    pat: str = Field(max_length=500)
 
 
 # ---------------------------------------------------------------- the app
@@ -1070,7 +1051,12 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", body.name):
             raise HTTPException(400, "tên repo chỉ gồm chữ, số, '.', '_', '-'")
         await ctx.ops().repo_status(body.path)          # inside the allowed folders, a Git repo with a commit
-        repo_id = ctx.store.add_repo(body.name, str(Path(body.path).expanduser().resolve()), body.url)
+        try:
+            repo_id = ctx.store.add_repo(body.name, str(Path(body.path).expanduser().resolve()), body.url)
+        except IntegrityError:
+            # Unique name (repos.name): a duplicate is a 409, never a 500
+            # (same rule as POST /api/environments in environments_api.py).
+            raise HTTPException(409, "tên repo đã tồn tại") from None
         audit(session, "repo_add", body.name, True, {"path": body.path})
         return {"id": repo_id}
 
@@ -1342,303 +1328,6 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
                 raise HTTPException(404, "không có session này")
             return {"moves": store.list_session_moves(kite_session_id)}
 
-    async def env_card(env: dict[str, Any]) -> dict[str, Any]:
-        """One environment's card: identity + live repo state + counts. Every source is
-        best-effort (a missing repo, a store without the registry, or a lesson lookup that
-        fails leaves that field null instead of failing the whole list). Cost counts only
-        task-attributed spend (see env_cost_usd); chat/pod/bench spend is excluded, so the
-        number is a lower bound, never a fabrication."""
-        card: dict[str, Any] = {**env, "branch": None, "head": None, "clean": None,
-                                "last_sync": None, "session_count": None, "task_count": None,
-                                "cost_usd": None, "spend_month_usd": None,
-                                "lesson_count": None, "recent_commits": []}
-        if env["path"]:
-            try:
-                status = await ctx.ops().repo_status(env["path"])
-                card["branch"] = status.get("branch")
-                card["head"] = status.get("head")
-                changes = status.get("changes") or ""
-                card["clean"] = changes == "(không có thay đổi)"
-                card["recent_commits"] = [line for line in (status.get("recent_commits") or "").splitlines()
-                                          if line.strip()]
-                fetch_head = Path(env["path"]) / ".git" / "FETCH_HEAD"
-                if fetch_head.is_file():
-                    card["last_sync"] = fetch_head.stat().st_mtime
-            except Exception:
-                pass
-            try:
-                lessons = (await ctx.ops().memory_show(env["path"])).get("lessons")
-                card["lesson_count"] = len(lessons) if isinstance(lessons, list) else None
-            except Exception:
-                pass
-        try:
-            with scheduler_store() as store:
-                card["session_count"] = len(store.list_chat_sessions(status="active",
-                                                                     environment_id=env["id"]))
-                tasks = store.list_tasks()
-                card["task_count"] = len([t for t in tasks
-                                          if t.get("environment_id") == env["id"]])
-                card["cost_usd"] = env_cost_usd(ctx.journal(), tasks, str(env["id"]))
-                # The card's "Chi tháng này" reads spend_month_usd: the same
-                # task-attributed spend, restricted to the current UTC month
-                # (env_cost_usd month_only). cost_usd stays the all-time
-                # lower bound for any other consumer.
-                card["spend_month_usd"] = env_cost_usd(ctx.journal(), tasks, str(env["id"]),
-                                                        month_only=True, now=ctx.clock())
-        except Exception:
-            pass
-        return card
-
-    @app.get("/api/environments")
-    async def environments(request: Request):
-        auth(request)
-        return {"environments": [await env_card(env) for env in env_rows()]}
-
-    @app.get("/api/environments/{env_id}")
-    async def environment(env_id: str, request: Request):
-        auth(request)
-        return await env_card(require_env(env_id))
-
-    @app.post("/api/environments")
-    async def add_environment(body: EnvIn, request: Request):
-        session = auth(request)
-        if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", body.name):
-            raise HTTPException(400, "tên môi trường chỉ gồm chữ, số, '.', '_', '-'")
-        name, url = body.name.strip(), (body.url or "").strip()
-        path = (body.path or "").strip()
-        branch = (body.branch or "").strip() or None
-        pat = (body.pat or "").strip() or None
-        # First character not '-': the branch goes on git's command line.
-        if branch is not None and not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}", branch):
-            raise HTTPException(400, "tên branch không hợp lệ")
-        if branch is not None and not url:
-            raise HTTPException(400, "branch chỉ dùng khi clone từ URL")
-        if pat is not None and not url:
-            raise HTTPException(400, "PAT chỉ dùng khi clone từ URL")
-        if url and not path:
-            report = await clone_environment(name, url, branch, pat)
-            audit(session, "env_add", name, True, {"path": report["path"], "cloned": True})
-            return report
-        if not path:
-            raise HTTPException(400, "cần path của repo đã có hoặc URL để clone")
-        await ctx.ops().repo_status(path)          # inside the allowed folders, a Git repo with a commit
-        resolved = str(Path(path).expanduser().resolve())
-        repo_id = ctx.store.add_repo(name, resolved, url)
-        audit(session, "env_add", name, True, {"path": path})
-        return {"id": str(repo_id), "path": resolved, "cloned": False}
-
-    async def clone_environment(name: str, url: str, branch: str | None,
-                                pat: str | None) -> dict[str, Any]:
-        """Clone a repo URL into a Kite-managed folder and register it as an environment.
-
-        With a PAT the credentialed helper clones (PAT sealed at rest, never in the URL);
-        without one the repo must be public and plain ``git clone`` runs. Either way the
-        row, the folder and the PAT file are all removed again when the clone fails, so a
-        failed clone leaves no half-registered environment behind."""
-        try:
-            from ..github_env import GitHubEnvError, clone_with_pat
-        except ImportError:
-            raise HTTPException(501, "clone từ URL chưa sẵn sàng (module github_env của worker (b))") from None
-        local = urlsplit(url)
-        if local.scheme == "file":
-            # A repository on this machine: only from the folders a path may be added from.
-            await ctx.ops().repo_status(unquote(local.path))
-        dest = ctx.state_dir / "envs" / f"clone-{uuid.uuid4().hex[:12]}" / "repo"
-        if dest.exists():
-            raise HTTPException(409, "thư mục đích đã tồn tại; thử lại")
-        repo_id = ctx.store.add_repo(name, str(dest), url)
-        pat_path = ctx.state_dir / "secrets" / f"github_pat_{repo_id}"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if pat is not None:
-                wk.write_secret(pat_path, pat, sealer=ctx.sealer)
-                await asyncio.to_thread(clone_with_pat, url, str(dest), pat_path, sealer=ctx.sealer)
-            else:
-                _plain_clone(url, dest)
-        except Exception as exc:
-            ctx.store.drop_repo(repo_id)
-            shutil.rmtree(dest.parent, ignore_errors=True)
-            try:
-                pat_path.unlink()
-            except OSError:
-                pass
-            if isinstance(exc, GitHubEnvError):
-                raise HTTPException(400, str(exc)) from exc
-            raise
-        if branch is not None:
-            done = subprocess.run(["git", "-C", str(dest), "checkout", branch, "--"],
-                                  capture_output=True, text=True)
-            if done.returncode != 0:
-                ctx.store.drop_repo(repo_id)
-                shutil.rmtree(dest.parent, ignore_errors=True)
-                try:
-                    pat_path.unlink()
-                except OSError:
-                    pass
-                raise HTTPException(400, f"không checkout được branch {branch}: "
-                                         + (done.stderr or done.stdout).strip()[-200:])
-        return {"id": str(repo_id), "path": str(dest), "cloned": True}
-
-    @app.post("/api/environments/{env_id}/sync")
-    async def sync_environment(env_id: str, request: Request):
-        session = auth(request)
-        env = require_env(env_id)
-        if env_id == "default":
-            raise HTTPException(409, "môi trường Default không có repo để đồng bộ")
-        if not env["url"]:
-            return await ctx.ops().repo_status(env["path"])
-        try:
-            from ..github_env import GitHubEnvError, clone_with_pat, pull_with_pat
-        except ImportError:
-            raise HTTPException(501, "đồng bộ GitHub chưa sẵn sàng (module github_env của worker (b))") from None
-        pat_path = ctx.state_dir / "secrets" / f"github_pat_{env_id}"
-        path = Path(env["path"])
-        try:
-            # The PAT file is sealed with the web key: the helper needs the sealer to read it.
-            if path.is_dir():
-                result = pull_with_pat(str(path), pat_path, sealer=ctx.sealer)
-            else:
-                result = clone_with_pat(env["url"], str(path), pat_path, sealer=ctx.sealer)
-            if asyncio.iscoroutine(result):
-                result = await result
-        except GitHubEnvError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        audit(session, "env_sync", env_id, True)
-        return result if isinstance(result, dict) else {"ok": True, "result": str(result)}
-
-    @app.delete("/api/environments/{env_id}")
-    async def remove_environment(env_id: str, request: Request):
-        session = auth(request)
-        require_env(env_id)
-        if env_id == "default":
-            raise HTTPException(409, "không xóa được môi trường Default")
-        with scheduler_store() as store:
-            active = store.list_chat_sessions(status="active", environment_id=env_id)
-            if active:
-                raise HTTPException(409, f"còn {len(active)} session đang mở trong môi trường này")
-            busy = [t for t in store.list_tasks()
-                    if t.get("environment_id") == env_id and t.get("state") in ("QUEUED", "LEASED")]
-            if busy:
-                raise HTTPException(409, f"còn {len(busy)} task đang chạy trong môi trường này")
-        if not ctx.store.drop_repo(int(env_id)):
-            raise HTTPException(404, "không có môi trường này")
-        pat_path = ctx.state_dir / "secrets" / f"github_pat_{env_id}"
-        try:
-            pat_path.unlink()
-        except OSError:
-            pass
-        audit(session, "env_remove", env_id)
-        return {"ok": True}
-
-    @app.post("/api/environments/{env_id}/pat")
-    async def set_env_pat(env_id: str, body: PatIn, request: Request):
-        session = auth(request)
-        env = require_env(env_id)
-        if env_id == "default" or not env["url"]:
-            raise HTTPException(409, "chỉ repo GitHub mới dùng PAT")
-        pat = (body.pat or "").strip()
-        if not pat:
-            raise HTTPException(400, "PAT trống")
-        # Sealed at rest with the web key; never returned to the browser.
-        wk.write_secret(ctx.state_dir / "secrets" / f"github_pat_{env_id}", pat, sealer=ctx.sealer)
-        audit(session, "env_pat_set", env_id)
-        return {"ok": True}
-
-    @app.delete("/api/environments/{env_id}/pat")
-    async def delete_env_pat(env_id: str, request: Request):
-        session = auth(request)
-        require_env(env_id)
-        pat_path = ctx.state_dir / "secrets" / f"github_pat_{env_id}"
-        try:
-            pat_path.unlink()
-        except FileNotFoundError:
-            raise HTTPException(404, "môi trường này chưa có PAT") from None
-        audit(session, "env_pat_delete", env_id)
-        return {"ok": True}
-
-    @app.patch("/api/environments/{env_id}")
-    async def update_environment(env_id: str, body: EnvPatchIn, request: Request):
-        """F4: save the owner's description of a repo. Only the description is
-        editable here — the technical id never changes (Gói 1 rule)."""
-        session = auth(request)
-        env = require_env(env_id)
-        if env_id == "default":
-            raise HTTPException(409, "môi trường Default không có mô tả riêng")
-        description = (body.description or "").strip()
-        if not ctx.store.set_repo_description(int(env_id), description):
-            raise HTTPException(404, "không có môi trường này")
-        audit(session, "env_update", env_id)
-        return await env_card({**env, "description": description})
-
-    @app.get("/api/environments/{env_id}/context")
-    async def environment_context(env_id: str, request: Request):
-        """F4 (Điểm 9): the four parts of the Context tab in one call — the
-        owner's description, the codemap, the repo's AGENTS.md, and the
-        "what Kite sees" preview assembled from the same sources the task
-        pipeline loads (approved experience document, or approved lessons).
-        Every source is best-effort: a missing piece leaves that part empty
-        instead of failing the whole tab."""
-        auth(request)
-        env = require_env(env_id)
-        repo_path = env.get("path") or None
-        description = env.get("description") or None
-        codemap = await asyncio.to_thread(env_context.codemap_status, ctx.state_dir, env_id,
-                                          repo_path,
-                                          building=codemap_job.is_building(ctx.state_dir, env_id))
-        agents_md = await asyncio.to_thread(env_context.read_agents_md, repo_path)
-        experience_text, lessons_text = "", ""
-        if repo_path:
-            from .. import experience_store, memory
-
-            experience_text = await asyncio.to_thread(experience_store.experience_note,
-                                                     ctx.state_dir, repo_path)
-            lessons_text = await asyncio.to_thread(memory.lessons_note, ctx.state_dir, repo_path)
-        try:
-            knowledge_docs = await asyncio.to_thread(know.list_documents, ctx.state_dir,
-                                                     "environment", env_id, None)
-        except Exception:
-            knowledge_docs = []
-        recent_tasks: list[dict[str, Any]] = []
-        try:
-            with scheduler_store() as store:
-                rows = [t for t in store.list_tasks() if t.get("environment_id") == env_id]
-            rows.sort(key=lambda t: t.get("created_at") or 0, reverse=True)
-            for row in rows[:5]:
-                goal = ""
-                try:
-                    goal = str(json.loads(row.get("payload_json") or "{}").get("goal") or "")
-                except (ValueError, AttributeError):
-                    goal = ""
-                recent_tasks.append({"task_id": row.get("task_id"), "state": row.get("state"),
-                                     "goal": goal})
-        except Exception:
-            recent_tasks = []
-        preview = env_context.assemble_preview(
-            env_name=env.get("name") or env_id, description=description,
-            experience_text=experience_text, lessons_text=lessons_text, codemap=codemap,
-            agents_md=agents_md,
-            knowledge_docs=[{"doc_id": d.get("doc_id"),
-                             "title": d.get("title") or d.get("filename") or d.get("doc_id")}
-                            for d in knowledge_docs],
-            recent_tasks=recent_tasks)
-        return {"env_id": env_id, "description": description, "codemap": codemap,
-                "agents_md": agents_md, "preview": preview}
-
-    @app.post("/api/environments/{env_id}/codemap/rebuild")
-    async def rebuild_environment_codemap(env_id: str, request: Request):
-        """F4: start a codemap rebuild in the background (graphify can take
-        minutes on a big repo, so it never runs inline in the request)."""
-        session = auth(request)
-        env = require_env(env_id)
-        try:
-            result = codemap_job.request_rebuild(ctx.state_dir, env_id, env.get("path") or None)
-        except ValueError as exc:
-            text = str(exc)
-            if "chưa cài graphify" in text:
-                raise HTTPException(503, text) from exc
-            raise HTTPException(409, text) from exc
-        audit(session, "env_codemap_rebuild", env_id)
-        return result
 
     # ------------------------------------------------------------------ journal
     @app.get("/api/journal/summary")
@@ -2114,6 +1803,36 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
     from . import connect as connect_api
 
     app.include_router(connect_api.build_router(ctx, auth))
+
+    # ------------------------------------------------------------------ Wave 2: UI rebuild
+    # One router per page, mounted BEFORE the /{path:path} catch-all below, or
+    # the catch-all would 404 every new /api/* route. The inline
+    # /api/environments* routes + EnvIn/EnvPatchIn/PatIn used to live in this
+    # file; they are gone — environments_api.create_router owns them now
+    # (Starlette matches routes in registration order, so the inline routes
+    # would have shadowed the router).
+    from .bench_api import create_router as create_bench_router
+    from .browser_api import create_router as create_browser_router
+    from .chat_api import create_router as create_chat_router
+    from .connect_api import build_connect_api_router
+    from .environments_api import create_router as create_environments_router
+    from .knowledge_api import create_router as create_knowledge_router
+    from .monitor_api import create_router as create_monitor_router
+    from .overview_api import create_router as create_overview_router
+    from .settings_api import create_router as create_settings_router
+    from .workers_api import register_kaggle_token_route, register_muse_routes
+
+    app.include_router(create_knowledge_router(ctx, auth, audit))
+    app.include_router(create_environments_router(ctx, auth, audit))
+    app.include_router(create_chat_router(ctx, auth, audit))
+    register_kaggle_token_route(app, ctx, auth, audit)
+    register_muse_routes(app, ctx, auth, audit)
+    app.include_router(create_browser_router(ctx, auth, audit))
+    app.include_router(create_overview_router(ctx, auth, audit))
+    app.include_router(build_connect_api_router(ctx, auth))
+    app.include_router(create_bench_router(ctx, auth, audit))
+    app.include_router(create_monitor_router(ctx, auth, audit))
+    app.include_router(create_settings_router(ctx, auth, audit))
 
     # ------------------------------------------------------------------ the page
     @app.get("/kite-mini.js")

@@ -8,6 +8,8 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
+from loopback_port import free_loopback_port
+
 from poc.kaggle_worker.integration import ReviewBundle
 from poc.kaggle_worker.temporal_workflow import (
     CodingTaskInput,
@@ -116,7 +118,7 @@ def test_workflow_runs_checkpoint_review_and_route_settlement_in_order():
             events.append(("release", route.lease_id, run_result.usage_gpu_seconds, status))
 
         activities = [validate, prepare, reserve, prepare_session, run_opencode, checkpoint_and_stop, build_review, release]
-        async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with await WorkflowEnvironment.start_time_skipping(port=free_loopback_port()) as env:
             async with Worker(
                 env.client,
                 task_queue="kite-workflow-test",
@@ -213,7 +215,7 @@ def test_workflow_waits_for_a_route_and_rechecks_before_running():
             events.append("release")
 
         activities = [validate, prepare, reserve, prepare_session, run_opencode, checkpoint_and_stop, build_review, release]
-        async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with await WorkflowEnvironment.start_time_skipping(port=free_loopback_port()) as env:
             async with Worker(
                 env.client, task_queue="kite-route-wait-test",
                 workflows=[CodingTaskWorkflow], activities=activities,
@@ -305,7 +307,7 @@ def test_pause_checkpoints_before_resume_instruction_continues_opencode_session(
             return None
 
         activities = [validate, prepare, reserve, prepare_session, run_opencode, interrupt_opencode, checkpoint_and_stop, build_review, release]
-        async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with await WorkflowEnvironment.start_time_skipping(port=free_loopback_port()) as env:
             async with Worker(
                 env.client, task_queue="kite-pause-test",
                 workflows=[CodingTaskWorkflow], activities=activities,
@@ -399,7 +401,7 @@ def test_reject_or_cancel_checkpoints_before_releasing_provider(signal_name, exp
             events.append(("release", outcome))
 
         activities = [validate, prepare, reserve, prepare_session, run_opencode, interrupt_opencode, checkpoint_and_stop, release]
-        async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with await WorkflowEnvironment.start_time_skipping(port=free_loopback_port()) as env:
             async with Worker(
                 env.client, task_queue=f"kite-stop-{signal_name}",
                 workflows=[CodingTaskWorkflow], activities=activities,
@@ -493,7 +495,7 @@ def test_retryable_opencode_failure_retries_same_route_then_checkpoints():
             validate, prepare, reserve, prepare_session, run_opencode, checkpoint_and_stop,
             build_review, release,
         ]
-        async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with await WorkflowEnvironment.start_time_skipping(port=free_loopback_port()) as env:
             async with Worker(
                 env.client, task_queue="kite-retry-test",
                 workflows=[CodingTaskWorkflow], activities=activities,
@@ -532,7 +534,7 @@ def test_nonretryable_validation_error_stops_before_route_reservation():
             events.append("reserve")
             return route_lease()
 
-        async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with await WorkflowEnvironment.start_time_skipping(port=free_loopback_port()) as env:
             async with Worker(
                 env.client, task_queue="kite-nonretry-test",
                 workflows=[CodingTaskWorkflow], activities=[validate, prepare, reserve],

@@ -327,9 +327,9 @@ def ensure_secretary_dir(*, config: Any, state_dir: str | Path, lead_model: str 
     if kite_command is None:
         if config_path is None:
             raise ValueError("ensure_secretary_dir cần kite_command hoặc config_path")
-        from .cli import _kite_executable
+        from .kite_executable import kite_executable
 
-        kite_command = [*_kite_executable(), "--config", str(Path(config_path).expanduser().resolve()),
+        kite_command = [*kite_executable(), "--config", str(Path(config_path).expanduser().resolve()),
                         "mcp", "serve", "--lead-model", lead, "--chat-dir", str(folder)]
     files = chat_files(config, lead_model=lead, kite_command=list(kite_command),
                        allowed_roots=roots, state_dir=Path(state_dir))

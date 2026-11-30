@@ -1,0 +1,61 @@
+/* Trang Worker: Mantine dark, primary indigo, panel #17171d.
+   Font Be Vietnam Pro + JetBrains Mono (chưa có gói font trong web/ nên
+   trình duyệt dùng fallback hệ thống cho tới khi shell nạp font thật). */
+.workers-page {
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  scrollbar-width: none;
+}
+
+.workers-page ::-webkit-scrollbar {
+  display: none;
+}
+
+.workers-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* Lưới khung worker: 1 cột mobile, 2 cột tablet, 3 cột desktop.
+   grid-auto-rows: 1fr + khung cao 100% = tất cả khung cùng kích thước. */
+.workers-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-auto-rows: 1fr;
+  gap: 16px;
+}
+
+@media (min-width: 640px) {
+  .workers-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1100px) {
+  .workers-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.worker-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: #17171d;
+}
+
+[data-mantine-color-scheme='light'] .worker-card {
+  background: var(--mantine-color-white);
+}
+
+/* Hàng dưới của khung (công tắc trái, nút ⋯ phải) luôn dính đáy khung. */
+.worker-card-foot {
+  margin-top: auto;
+  padding-top: 12px;
+}
+
+/* Khung trình duyệt Kaggle trong modal tạo worker: cao đúng 400px. */
+.kaggle-browser-frame {
+  height: 400px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #000;
+}

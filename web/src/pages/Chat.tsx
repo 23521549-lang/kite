@@ -1,6 +1,15 @@
-// Chat with Kite's lead agent through the OpenCode 2 server the TUI also uses (sessions are shared).
-// History comes from /api/session/{id}/message; while the agent works, its text and tool calls stream in
-// from the server's event stream and the history is read again when a step ends.
+// Chat page — Kite lead-agent chat, rebuilt to the approved demo layout:
+// icon rail (64px collapsed, brand row with collapse toggle) | history
+// column (270px, grouped by environment, right of the rail) | 768px chat
+// | right rail (46px strip, opens to 326px, Kế hoạch / Báo cáo tabs).
+// No secretary bubble on this page. No seeded sample messages: the empty
+// state is real (intro + new session).
+//
+// The conversation engine is unchanged: messages stream from the real
+// OpenCode server (/api/opencode/api), sessions live in /api/chat/sessions.
+// Page-specific API contracts live in Chat.api.ts; shared styles stay in
+// app.css — this file only imports its own Chat.css.
+import './Chat.css'
 import {
   ActionIcon,
   Alert,
@@ -15,6 +24,7 @@ import {
   Loader,
   Menu,
   Paper,
+  Popover,
   Radio,
   ScrollArea,
   Select,
@@ -27,26 +37,49 @@ import {
 } from '@mantine/core'
 import { useMediaQuery } from '@mantine/hooks'
 import {
+  IconActivity,
   IconAlertTriangle,
   IconArchive,
+  IconBooks,
+  IconBrandGithub,
+  IconBrowser,
+  IconCalendarClock,
+  IconChartBar,
   IconCheck,
   IconChevronDown,
+  IconChevronLeft,
   IconChevronRight,
+  IconCpu,
   IconDots,
+  IconFileReport,
+  IconFolder,
+  IconFolders,
+  IconLayoutDashboard,
+  IconLayoutSidebarRight,
+  IconLock,
+  IconMenu2,
+  IconMessages,
+  IconPencil,
+  IconStack,
   IconPlayerStopFilled,
   IconPlus,
+  IconPuzzle,
   IconSend,
+  IconSettings,
   IconTool,
   IconTrash,
-  IconPencil,
+  IconX,
 } from '@tabler/icons-react'
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import {
+  ApiError,
   archiveChatSession,
   createChatSession,
+  createEnvironment,
   del,
   envDisplayName,
   get,
+  getEnvContext,
   listChatSessions,
   listEnvironments,
   moveChatSession,
@@ -56,6 +89,40 @@ import {
   type EnvironmentRow,
   type KiteChatSession,
 } from '../api'
+import {
+  CONTEXT_TOKEN_BUDGET,
+  LAYOUT_KEYS,
+  WEEKDAYS,
+  createPlan,
+  createPlanSchedule,
+  deletePlanSchedule,
+  estimateTokens,
+  getLeadAgent,
+  getPlan,
+  getSessionContext,
+  isLeadAgentReady,
+  leadAgentLabel,
+  listLeadAgents,
+  listPlans,
+  listSchedules,
+  listSecretaryReports,
+  loadAskBeforeRun,
+  loadBoolean,
+  loadLeadWorker,
+  loadNumber,
+  loadSecretaryReport,
+  plansFromFiles,
+  saveAskBeforeRun,
+  saveLeadWorker,
+  scheduleSummary,
+  setLeadAgent,
+  updatePlanSchedule,
+  type LeadAgent,
+  type PlanFile,
+  type PlanRow,
+  type ScheduleRow,
+  type SecretaryReport,
+} from './Chat.api'
 import { ConfirmButton, JsonView, Loading, Markdown } from '../components/common'
 import { go } from '../router'
 import { useT, type DictKey, type TFunction } from '../i18n'
@@ -173,6 +240,67 @@ function parseJson(text: string): any {
   }
 }
 
+function clamp(n: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, n))
+}
+
+// Drag a vertical divider; the width is stored in localStorage so it
+// survives reloads. Pointer capture keeps the drag alive outside the bar.
+function useResizable(key: string, fallback: number, min: number, max: number, dir: 1 | -1 = 1) {
+  const [width, setWidth] = useState(() => loadNumber(key, fallback, min, max))
+  const [dragging, setDragging] = useState(false)
+  const drag = useRef<{ x: number; w: number } | null>(null)
+  useEffect(() => {
+    if (!dragging) return
+    const move = (e: PointerEvent) => {
+      if (drag.current) setWidth(clamp(drag.current.w + dir * (e.clientX - drag.current.x), min, max))
+    }
+    const up = () => {
+      setDragging(false)
+      if (drag.current) {
+        try {
+          localStorage.setItem(key, String(clamp(drag.current.w, min, max)))
+        } catch {
+          /* layout only */
+        }
+      }
+      // The final width is the state value; persist it on the next tick.
+      setWidth((w) => {
+        try {
+          localStorage.setItem(key, String(w))
+        } catch {
+          /* layout only */
+        }
+        return w
+      })
+      drag.current = null
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up, { once: true })
+    return () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+    }
+  }, [dragging, key, min, max, dir])
+  const onPointerDown = (e: React.PointerEvent) => {
+    e.preventDefault()
+    drag.current = { x: e.clientX, w: width }
+    setDragging(true)
+  }
+  return { width, dragging, onPointerDown }
+}
+
+// Minimal stingray mark for the brand row (no logo asset exists in the
+// repo yet — see the final report; this is a placeholder, not the final art).
+function KiteMark({ size = 26 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" className="chat-kite-mark">
+      <path d="M16 5 C20 9 26 11 29 13 C25 15 21 16 18 18 L17 27 C16.6 29 15.4 29 15 27 L14 18 C11 16 7 15 3 13 C6 11 12 9 16 5 Z" fill="#6c6ce5" />
+      <circle cx="16" cy="12" r="1.4" fill="#070709" />
+    </svg>
+  )
+}
+
 // ---------------------------------------------------------------- the page
 export default function Chat({ parts }: { parts: string[] }) {
   const t = useT()
@@ -181,16 +309,66 @@ export default function Chat({ parts }: { parts: string[] }) {
   const sessionId = parts[0] ?? null
   const wide = useMediaQuery('(min-width: 62em)')
   const { data: info, error: infoError, reload: reloadInfo } = useLoad(() => get<ChatInfo>('/api/chat/info'), [], 30000)
-  // Kite session registry (Gói 2 contract). Missing endpoint (worker (a) not
-  // merged yet) degrades to the legacy OpenCode-only list below.
   const { data: kiteSessions, reload: reloadKite } = useLoad(() => listChatSessions().catch(() => [] as KiteChatSession[]), [])
-  const { data: envs } = useLoad(() => listEnvironments().catch(() => [] as EnvironmentRow[]), [])
+  const { data: envs, reload: reloadEnvs } = useLoad(() => listEnvironments().catch(() => [] as EnvironmentRow[]), [])
   const [sessions, setSessions] = useState<Session[] | null>(null)
+
+  const [railOpen, setRailOpen] = useState(() => loadBoolean(LAYOUT_KEYS.railOpen, false))
+  const [rightOpen, setRightOpen] = useState(() => loadBoolean(LAYOUT_KEYS.rightOpen, false))
+  const [rightTab, setRightTab] = useState<'plans' | 'reports'>(() => {
+    try {
+      return localStorage.getItem(LAYOUT_KEYS.rightTab) === 'reports' ? 'reports' : 'plans'
+    } catch {
+      return 'plans'
+    }
+  })
+  const historySize = useResizable(LAYOUT_KEYS.historyWidth, 270, 200, 400)
+  const rightSize = useResizable(LAYOUT_KEYS.rightWidth, 326, 260, 500, -1)
+  const [mobileHistory, setMobileHistory] = useState(false)
+  const [mobileRight, setMobileRight] = useState(false)
+  // Environment picked before any session exists; new sessions start in it.
+  const [pendingEnv, setPendingEnv] = useState('default')
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYOUT_KEYS.railOpen, String(railOpen))
+    } catch {
+      /* layout only */
+    }
+  }, [railOpen])
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYOUT_KEYS.rightOpen, String(rightOpen))
+    } catch {
+      /* layout only */
+    }
+  }, [rightOpen])
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYOUT_KEYS.rightTab, rightTab)
+    } catch {
+      /* layout only */
+    }
+  }, [rightTab])
 
   const kiteById = useMemo(() => new Map((kiteSessions ?? []).map((s) => [s.kite_session_id, s])), [kiteSessions])
   const envById = useMemo(() => new Map((envs ?? []).map((e) => [e.id, e])), [envs])
   const currentKite = sessionId ? kiteById.get(sessionId) : undefined
   const opencodeId = currentKite?.opencode_session_id ?? sessionId
+
+  const schedulesLoad = useLoad(() => listSchedules().catch(() => [] as ScheduleRow[]), [], 60000)
+  const plansLoad = useLoad(() => listPlans().catch(() => [] as PlanFile[]), [], 60000)
+  const reportsLoad = useLoad(() => listSecretaryReports().catch(() => [] as SecretaryReport[]), [], 60000)
+  // Kế hoạch .md đọc từ máy chủ (/api/chat/plans), ghép với lịch chạy của nó.
+  const plans = useMemo(
+    () => plansFromFiles(plansLoad.data ?? [], schedulesLoad.data ?? []),
+    [plansLoad.data, schedulesLoad.data],
+  )
+  const reloadPlans = () => {
+    schedulesLoad.reload()
+    plansLoad.reload()
+  }
+  const reports = reportsLoad.data ?? []
 
   const loadSessions = useCallback(async () => {
     if (!info?.chat_dir) return
@@ -212,11 +390,9 @@ export default function Chat({ parts }: { parts: string[] }) {
     if (info?.opencode.reachable && info.ready) loadSessions()
   }, [info?.opencode.reachable, info?.ready, loadSessions])
 
-  async function newSession() {
-    // New sessions start in Default; the environment picker (Default only)
-    // can move them to a repo afterwards.
+  async function newSession(envId: string = pendingEnv) {
     try {
-      const created = await createChatSession({ environment_id: 'default' })
+      const created = await createChatSession({ environment_id: envId })
       if (created?.kite_session_id) {
         await reloadAll()
         go(`/chat/${created.kite_session_id}`)
@@ -232,11 +408,18 @@ export default function Chat({ parts }: { parts: string[] }) {
     }
   }
 
-  if (!info) return <Box p="md">{<Loading error={infoError} />}</Box>
+  // Trang Chat tự làm <main> (không có AppShell — quyết định D3): cả trạng
+  // thái chờ/không sẵn sàng cũng phải render <main> để landmark luôn có.
+  if (!info)
+    return (
+      <Box component="main" p="md">
+        {<Loading error={infoError} />}
+      </Box>
+    )
   const problem = chatProblem(info, t)
   if (problem)
     return (
-      <Box p="md">
+      <Box component="main" p="md">
         <Alert color="yellow" title={t('chat.not-ready')} icon={<IconAlertTriangle />}>
           {problem}
           <Group mt="sm">
@@ -253,43 +436,30 @@ export default function Chat({ parts }: { parts: string[] }) {
       ? t('chat.version-mismatch', { version: info.opencode.version, tested: info.tested_version })
       : null
 
-  const list = (
+  const history = (
     <SessionList
       sessions={sessions}
       kiteSessions={kiteSessions ?? []}
       envById={envById}
       current={sessionId}
-      onNew={newSession}
+      onNew={() => newSession()}
       onChanged={reloadAll}
     />
   )
+
   return (
-    <Box style={{ display: 'flex', height: 'calc(100dvh - 52px)' }}>
-      {wide ? (
-        <Box w={270} style={{ borderRight: '1px solid var(--mantine-color-default-border)', display: 'flex', flexDirection: 'column' }}>
-          {list}
-        </Box>
+    <Box component="main" className="chat-page">
+      {wide ? <IconRail open={railOpen} onToggle={() => setRailOpen((o) => !o)} current="chat" /> : null}
+      {wide || mobileHistory ? (
+        <>
+          {mobileHistory && !wide ? <Box className="chat-overlay-backdrop" onClick={() => setMobileHistory(false)} /> : null}
+          <Box className={`chat-history${mobileHistory && !wide ? ' mobile-open' : ''}`} style={{ width: wide ? historySize.width : 300 }}>
+            {history}
+          </Box>
+          {wide ? <Box className={`chat-resizer${historySize.dragging ? ' dragging' : ''}`} onPointerDown={historySize.onPointerDown} /> : null}
+        </>
       ) : null}
-      <Box style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-        {!wide ? (
-          <Group p="xs" gap="xs" wrap="nowrap" style={{ borderBottom: '1px solid var(--mantine-color-default-border)' }}>
-            <Select
-              style={{ flex: 1 }}
-              placeholder={t('chat.select-session')}
-              data={(sessions ?? []).map((s) => {
-                const k = kiteById.get(s.id)
-                const envName = k?.environment_id ? (envById.get(k.environment_id)?.display_name ?? envById.get(k.environment_id)?.name ?? k.environment_id) : null
-                return { value: k?.kite_session_id ?? s.id, label: `${s.title || t('chat.untitled')}${envName ? ` · ${envName}` : ''}` }
-              })}
-              value={sessionId}
-              onChange={(v) => v && go(`/chat/${v}`)}
-              searchable
-            />
-            <ActionIcon variant="light" size="lg" onClick={newSession} title={t('chat.new-session')}>
-              <IconPlus size={18} />
-            </ActionIcon>
-          </Group>
-        ) : null}
+      <Box className="chat-centre">
         {versionNote ? (
           <Alert color="yellow" py={6} radius={0}>
             {versionNote}
@@ -302,22 +472,58 @@ export default function Chat({ parts }: { parts: string[] }) {
             kiteSession={currentKite ?? null}
             envs={envs ?? []}
             chatDir={info.chat_dir!}
+            wide={wide}
             onSessionsChanged={reloadAll}
             onKiteChanged={reloadKite}
+            onEnvsChanged={reloadEnvs}
+            onOpenHistory={() => setMobileHistory(true)}
+            onOpenRight={() => setMobileRight(true)}
           />
         ) : (
-          <Stack align="center" justify="center" style={{ flex: 1 }} p="xl">
-            <Text c="dimmed" ta="center">
-              {t('chat.intro-1')}
-              <br />
-              {t('chat.intro-2')}
-            </Text>
-            <Button leftSection={<IconPlus size={16} />} onClick={newSession}>
-              {t('chat.new-session-title')}
-            </Button>
-          </Stack>
+          <EmptyChat
+            envs={envs ?? []}
+            pendingEnv={pendingEnv}
+            onPickEnv={setPendingEnv}
+            onNew={() => newSession()}
+            onEnvsChanged={reloadEnvs}
+            wide={wide}
+            onOpenHistory={() => setMobileHistory(true)}
+            onOpenRight={() => setMobileRight(true)}
+          />
         )}
       </Box>
+      {wide ? (
+        rightOpen ? (
+          <>
+            <Box className={`chat-resizer${rightSize.dragging ? ' dragging' : ''}`} onPointerDown={rightSize.onPointerDown} />
+            <RightPanel
+              width={rightSize.width}
+              tab={rightTab}
+              onTab={setRightTab}
+              plans={plans}
+              reports={reports}
+              onSchedulesChanged={reloadPlans}
+              onClose={() => setRightOpen(false)}
+            />
+          </>
+        ) : (
+          <RightStrip planCount={plans.length} reportCount={reports.length} onOpen={(tab) => { setRightTab(tab); setRightOpen(true) }} />
+        )
+      ) : mobileRight ? (
+        <>
+          <Box className="chat-overlay-backdrop" onClick={() => setMobileRight(false)} />
+          <RightPanel
+            width={320}
+            tab={rightTab}
+            onTab={setRightTab}
+            plans={plans}
+            reports={reports}
+            onSchedulesChanged={reloadPlans}
+            onClose={() => setMobileRight(false)}
+            mobile
+          />
+        </>
+      ) : null}
     </Box>
   )
 }
@@ -340,6 +546,54 @@ function chatProblem(info: ChatInfo, t: TFunction): ReactNode {
   return null
 }
 
+// ---------------------------------------------------------------- left icon rail
+type NavItem = { path: string; labelKey: DictKey; icon: ComponentType<{ size?: number; stroke?: number }> }
+
+const NAV_ITEMS: NavItem[] = [
+  { path: '', labelKey: 'nav.overview', icon: IconLayoutDashboard },
+  { path: 'chat', labelKey: 'nav.chat', icon: IconMessages },
+  { path: 'environments', labelKey: 'nav.environments', icon: IconFolders },
+  { path: 'workers', labelKey: 'nav.workers', icon: IconCpu },
+  { path: 'browser', labelKey: 'nav.browser', icon: IconBrowser },
+  { path: 'connect', labelKey: 'nav.connect', icon: IconPuzzle },
+  { path: 'knowledge', labelKey: 'nav.knowledge', icon: IconBooks },
+  { path: 'bench', labelKey: 'nav.bench', icon: IconChartBar },
+  { path: 'giam-sat', labelKey: 'nav.monitor', icon: IconActivity },
+  { path: 'settings', labelKey: 'nav.settings', icon: IconSettings },
+]
+
+function IconRail({ open, onToggle, current }: { open: boolean; onToggle: () => void; current: string }) {
+  const t = useT()
+  return (
+    <Box className="chat-rail" style={{ width: open ? 200 : 64 }}>
+      <Box className="chat-rail-brand">
+        <KiteMark />
+        {open ? <span>Kite</span> : null}
+        <ActionIcon variant="subtle" size="sm" onClick={onToggle} title={open ? 'Thu panel' : 'Mở panel'} style={{ marginLeft: 'auto' }}>
+          {open ? <IconChevronLeft size={16} /> : <IconChevronRight size={16} />}
+        </ActionIcon>
+      </Box>
+      <Box className="chat-rail-nav">
+        {NAV_ITEMS.map((item) => (
+          <Tooltip key={item.path} label={open ? '' : t(item.labelKey)} position="right" disabled={open}>
+            <button
+              type="button"
+              className={`chat-rail-item${item.path === current ? ' active' : ''}`}
+              onClick={() => go(`/${item.path}`)}
+              aria-current={item.path === current ? 'page' : undefined}
+            >
+              <item.icon size={18} stroke={1.6} />
+              {open ? <span>{t(item.labelKey)}</span> : null}
+            </button>
+          </Tooltip>
+        ))}
+      </Box>
+      <Box className="chat-rail-foot">{open ? t('header.never-push') : ''}</Box>
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------- history column
 type SessionRow = {
   key: string
   kiteId: string | null
@@ -389,14 +643,37 @@ function SessionList({
     }
     return list.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))
   }, [sessions, kiteSessions, t])
+
+  // Grouped by environment: Default first, then by environment name, then
+  // sessions with no environment. No search box on this page by design.
+  const groups = useMemo(() => {
+    const map = new Map<string, SessionRow[]>()
+    for (const r of rows) {
+      const key = r.envId ?? ''
+      if (!map.has(key)) map.set(key, [])
+      map.get(key)!.push(r)
+    }
+    const label = (key: string) =>
+      key === 'default' ? t('chat.environment-default') : key === '' ? 'Chưa gắn môi trường' : (envById.get(key) ? envDisplayName(envById.get(key)!) : key)
+    return [...map.entries()]
+      .sort(([a], [b]) => {
+        if (a === 'default') return -1
+        if (b === 'default') return 1
+        if (a === '') return 1
+        if (b === '') return -1
+        return label(a).localeCompare(label(b), 'vi')
+      })
+      .map(([key, items]) => ({ key, label: label(key), items }))
+  }, [rows, envById, t])
+
   return (
     <>
-      <Box p="xs">
+      <Box className="chat-history-head">
         <Button fullWidth leftSection={<IconPlus size={16} />} variant="light" onClick={onNew}>
           {t('chat.new-session')}
         </Button>
       </Box>
-      <ScrollArea style={{ flex: 1 }} px="xs">
+      <ScrollArea className="chat-history-list" px={0}>
         {sessions === null && kiteSessions.length === 0 ? (
           <Loading />
         ) : rows.length === 0 ? (
@@ -404,42 +681,31 @@ function SessionList({
             {t('chat.no-sessions')}
           </Text>
         ) : (
-          <Stack gap={2} pb="md">
-            {rows.map((s) => {
-              const env = s.envId ? envById.get(s.envId) : undefined
-              const envName = s.envId === 'default' ? t('chat.environment-default') : (env ? envDisplayName(env) : (s.envId ?? ''))
-              return (
-                <Group
-                  key={s.key}
-                  gap={4}
-                  wrap="nowrap"
-                  px={8}
-                  py={6}
-                  className="clickable"
-                  style={{ borderRadius: 8, background: s.key === current ? 'var(--mantine-color-default-hover)' : undefined }}
-                  onClick={() => go(`/chat/${s.key}`)}
-                >
-                  <Box style={{ flex: 1, minWidth: 0 }}>
-                    <Text size="sm" truncate fw={s.key === current ? 600 : 400}>
-                      {s.title}
-                    </Text>
-                    <Group gap={4}>
-                      {s.envId ? (
-                        <Badge size="xs" variant="light" color={s.envId === 'default' ? 'gray' : 'indigo'}>
-                          {envName}
-                        </Badge>
-                      ) : null}
+          <Stack gap={0} pb="md">
+            {groups.map((g) => (
+              <Box key={g.key}>
+                <Text className="chat-history-group">{g.label}</Text>
+                {g.items.map((s) => (
+                  <Box
+                    key={s.key}
+                    className={`chat-history-row${s.key === current ? ' active' : ''}`}
+                    onClick={() => go(`/chat/${s.key}`)}
+                  >
+                    <Box style={{ flex: 1, minWidth: 0 }}>
+                      <Text size="sm" truncate fw={s.key === current ? 600 : 400}>
+                        {s.title}
+                      </Text>
                       {s.updated ? (
                         <Text size="xs" c="dimmed">
                           {ago(s.updated)}
                         </Text>
                       ) : null}
-                    </Group>
+                    </Box>
+                    <SessionMenu row={s} onChanged={onChanged} />
                   </Box>
-                  <SessionMenu row={s} onChanged={onChanged} />
-                </Group>
-              )
-            })}
+                ))}
+              </Box>
+            ))}
           </Stack>
         )}
       </ScrollArea>
@@ -515,21 +781,104 @@ function SessionMenu({ row, onChanged }: { row: SessionRow; onChanged: () => voi
   )
 }
 
+// ---------------------------------------------------------------- empty state (real: no seeded messages)
+function EmptyChat({
+  envs,
+  pendingEnv,
+  onPickEnv,
+  onNew,
+  onEnvsChanged,
+  wide,
+  onOpenHistory,
+  onOpenRight,
+}: {
+  envs: EnvironmentRow[]
+  pendingEnv: string
+  onPickEnv: (id: string) => void
+  onNew: () => void
+  onEnvsChanged: () => void
+  wide: boolean
+  onOpenHistory: () => void
+  onOpenRight: () => void
+}) {
+  const t = useT()
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const picked = envs.find((e) => e.id === pendingEnv)
+  return (
+    <Box className="chat-body">
+      <Box className="chat-head">
+        <Group justify="space-between" wrap="nowrap">
+          <Group gap="xs" wrap="nowrap" style={{ minWidth: 0 }}>
+            {!wide ? (
+              <ActionIcon variant="subtle" onClick={onOpenHistory} aria-label="Lịch sử chat">
+                <IconMenu2 size={18} />
+              </ActionIcon>
+            ) : null}
+            <Text fw={600} truncate>
+              {t('chat.new-session-title')}
+            </Text>
+          </Group>
+          {!wide ? (
+            <ActionIcon variant="subtle" onClick={onOpenRight} aria-label="Kế hoạch và báo cáo">
+              <IconLayoutSidebarRight size={18} />
+            </ActionIcon>
+          ) : null}
+        </Group>
+      </Box>
+      <Stack align="center" justify="center" style={{ flex: 1 }} p="xl">
+        <Text c="dimmed" ta="center">
+          {t('chat.intro-1')}
+          <br />
+          {t('chat.intro-2')}
+        </Text>
+        <EnvPickerPopover
+          envs={envs}
+          selectedId={pendingEnv}
+          locked={false}
+          opened={pickerOpen}
+          onOpenedChange={setPickerOpen}
+          onSelect={(id) => {
+            onPickEnv(id)
+            setPickerOpen(false)
+          }}
+          onEnvsChanged={onEnvsChanged}
+          trigger={
+            <Button variant="default" leftSection={<IconFolders size={16} />}>
+              {pendingEnv === 'default' ? t('chat.environment-default') : (picked ? envDisplayName(picked) : pendingEnv)}
+            </Button>
+          }
+        />
+        <Button leftSection={<IconPlus size={16} />} onClick={onNew}>
+          {t('chat.new-session-title')}
+        </Button>
+      </Stack>
+    </Box>
+  )
+}
+
 // ---------------------------------------------------------------- one conversation
 function Conversation({
   sessionId,
   kiteSession,
   envs,
   chatDir,
+  wide,
   onSessionsChanged,
   onKiteChanged,
+  onEnvsChanged,
+  onOpenHistory,
+  onOpenRight,
 }: {
   sessionId: string
   kiteSession: KiteChatSession | null
   envs: EnvironmentRow[]
   chatDir: string
+  wide: boolean
   onSessionsChanged: () => void
   onKiteChanged: () => void
+  onEnvsChanged: () => void
+  onOpenHistory: () => void
+  onOpenRight: () => void
 }) {
   const t = useT()
   const envId = kiteSession?.environment_id ?? 'default'
@@ -546,8 +895,58 @@ function Conversation({
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [agents, setAgents] = useState<{ id: string; name: string; description?: string }[]>([])
+  const [contextOpen, setContextOpen] = useState(false)
   const viewport = useRef<HTMLDivElement>(null)
   const nearBottom = useRef(true)
+
+  // Lead agent (BE chuẩn, wave 2): danh sách từ GET /api/chat/lead-agents,
+  // lựa chọn của session Kite từ GET .../lead-agent. CHỈ khi endpoint trả
+  // 404 (router chat chưa mount) mới dùng lựa chọn đã lưu ở máy này và
+  // hiện rõ "chỉ lưu ở máy này". Mặc định hiển thị: worker ready đầu tiên.
+  // Danh sách chỉ có worker đang bật: worker tắt (enabled=false) KHÔNG
+  // hiện trong menu (BE bỏ qua); worker chưa ready hiện "— chưa kết nối"
+  // + disabled, không chọn được.
+  const kiteSessionId = kiteSession?.kite_session_id ?? null
+  const leadAgentsLoad = useLoad(
+    () => listLeadAgents().catch(() => ({ gateway_up: false, lead_agents: [] as LeadAgent[], ready_count: 0 })),
+    [],
+    30000,
+  )
+  const leadAgents = leadAgentsLoad.data?.lead_agents ?? []
+  const [leadWorkerId, setLeadWorkerId] = useState<string | null>(() => loadLeadWorker(kiteSessionId ?? sessionId))
+  const [leadFallback, setLeadFallback] = useState(false)
+  useEffect(() => {
+    if (!kiteSessionId) return
+    let cancelled = false
+    getLeadAgent(kiteSessionId)
+      .then((choice) => {
+        if (cancelled) return
+        setLeadFallback(false)
+        if (choice.worker_id) setLeadWorkerId(choice.worker_id)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        // 404 = router chat chưa mount: dùng lựa chọn lưu ở máy này.
+        // Lỗi khác (401/500, lỗi shape) không nuốt vào fallback.
+        if (e instanceof ApiError && e.status === 404) {
+          setLeadFallback(true)
+          setLeadWorkerId(loadLeadWorker(kiteSessionId))
+        } else {
+          notifyError(e, 'Không tải được Agent trưởng')
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [kiteSessionId])
+  useEffect(() => {
+    if (!leadWorkerId && leadAgents.length > 0) {
+      const first = leadAgents.find(isLeadAgentReady) ?? leadAgents[0]
+      if (first) setLeadWorkerId(first.worker_id)
+    }
+  }, [leadAgents, leadWorkerId])
+  const leadWorker = leadAgents.find((w) => w.worker_id === leadWorkerId) ?? leadAgents.find(isLeadAgentReady) ?? null
+  const leadAvailable = leadWorker ? leadWorker.ready : false
 
   const loadMessages = useCallback(async () => {
     try {
@@ -709,7 +1108,7 @@ function Conversation({
     if (ok !== undefined) setPermissions((ps) => ps.filter((x) => x.id !== p.id))
   }
 
-  // Environment picker (Claude-app style): only Default sessions show it.
+  // Environment move (Claude-app style): only Default sessions can move.
   // Picking a repo moves the session there for good (one-way, per contract).
   async function moveEnv(to: string) {
     if (!kiteSession || to === envId) return
@@ -719,70 +1118,89 @@ function Conversation({
     else onKiteChanged()
   }
 
-  const envPicker: ReactNode = !kiteSession ? null : isDefault ? (
-    <Stack gap={2} maw={900} mx="auto" mb="xs">
-      <Select
-        size="xs"
-        label={t('chat.picker-label')}
-        description={t('chat.picker-help')}
-        placeholder={t('chat.picker-placeholder')}
-        data={[
-          { value: 'default', label: t('chat.environment-default') },
-          ...envs
-            .filter((e) => e.id !== 'default')
-            .map((e) => ({ value: e.id, label: envDisplayName(e) })),
-        ]}
-        value={pickedEnv}
-        onChange={(v) => v && moveEnv(v)}
-        allowDeselect={false}
-      />
-    </Stack>
-  ) : (
-    <Text size="xs" c="dimmed" maw={900} mx="auto" mb="xs">
-      {t('chat.picker-locked')}
-    </Text>
-  )
+  async function changeLeadWorker(id: string) {
+    setLeadWorkerId(id)
+    if (!kiteSessionId) {
+      // Session OpenCode cũ, không gắn session Kite: chỉ lưu ở máy này.
+      saveLeadWorker(sessionId, id)
+      setLeadFallback(true)
+      return
+    }
+    try {
+      await setLeadAgent(kiteSessionId, id)
+      setLeadFallback(false)
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        // Router chat chưa mount: giữ lựa chọn ở máy này, hiện rõ.
+        saveLeadWorker(kiteSessionId, id)
+        setLeadFallback(true)
+      } else {
+        notifyError(e, 'Không đổi được Agent trưởng')
+      }
+    }
+  }
 
   return (
-    <>
-      <Group px="md" py={8} justify="space-between" wrap="nowrap" style={{ borderBottom: '1px solid var(--mantine-color-default-border)' }}>
-        <Box style={{ minWidth: 0 }}>
-          <Group gap="xs" wrap="nowrap">
-            <Text fw={600} truncate>
-              {session?.title || t('chat.untitled')}
-            </Text>
-            <Badge size="sm" variant="light" color={isDefault ? 'gray' : 'indigo'}>
-              {isDefault ? t('chat.environment-default') : env ? envDisplayName(env) : envId}
-            </Badge>
+    <Box className="chat-body">
+      <Box className="chat-head">
+        <Group justify="space-between" wrap="nowrap">
+          <Group gap="xs" wrap="nowrap" style={{ minWidth: 0, flex: 1 }}>
+            {!wide ? (
+              <ActionIcon variant="subtle" onClick={onOpenHistory} aria-label="Lịch sử chat">
+                <IconMenu2 size={18} />
+              </ActionIcon>
+            ) : null}
+            <Box style={{ minWidth: 0, flex: 1 }}>
+              <Group gap="xs" wrap="nowrap">
+                <h1 style={{ flex: 1, minWidth: 0 }}>{session?.title || t('chat.untitled')}</h1>
+                <Badge size="sm" variant="light" color={isDefault ? 'gray' : 'indigo'}>
+                  {isDefault ? t('chat.environment-default') : env ? envDisplayName(env) : envId}
+                </Badge>
+              </Group>
+              {/* D1 — the lead-agent indicator lives ONLY on this line. */}
+              <div className="chat-head-line2">
+                <span className={`chat-dot${busy ? ' busy' : leadAvailable ? '' : ' off'}`} />
+                <span>
+                  Agent trưởng · {leadWorker ? leadAgentLabel(leadWorker) : '—'}
+                  {busy ? ' · đang làm việc' : leadWorker && !leadAvailable ? ' · chưa kết nối' : ''}
+                  {leadFallback ? ' · chỉ lưu ở máy này' : ''}
+                </span>
+                {session?.tokens ? (
+                  <span>
+                    · {session.tokens.input.toLocaleString('vi-VN')} in / {session.tokens.output.toLocaleString('vi-VN')} out
+                  </span>
+                ) : null}
+              </div>
+            </Box>
           </Group>
-          {session?.tokens ? (
-            <Text size="xs" c="dimmed">
-              {t('chat.tokens', { input: session.tokens.input.toLocaleString('vi-VN'), output: session.tokens.output.toLocaleString('vi-VN') })}
-            </Text>
-          ) : null}
-        </Box>
-        <Group gap="xs" wrap="nowrap">
-          {agents.length > 1 ? (
-            <Select
-              size="xs"
-              w={190}
-              data={agents.map((a) => ({ value: a.id, label: a.name || a.id }))}
-              value={session?.agent ?? agents[0]?.id}
-              onChange={async (v) => {
-                if (!v) return
-                const ok = await attempt(() => post(`${OC}/session/${sessionId}/agent`, { agent: v }))
-                if (ok !== undefined) setSession((s) => (s ? { ...s, agent: v } : s))
-              }}
-              allowDeselect={false}
-            />
-          ) : null}
-          {busy ? (
-            <Badge color="blue" variant="light" leftSection={<Loader size={10} />}>
-              {t('chat.working')}
-            </Badge>
-          ) : null}
+          <Group gap="xs" wrap="nowrap">
+            {agents.length > 1 ? (
+              <Select
+                size="xs"
+                w={190}
+                data={agents.map((a) => ({ value: a.id, label: a.name || a.id }))}
+                value={session?.agent ?? agents[0]?.id}
+                onChange={async (v) => {
+                  if (!v) return
+                  const ok = await attempt(() => post(`${OC}/session/${sessionId}/agent`, { agent: v }))
+                  if (ok !== undefined) setSession((s) => (s ? { ...s, agent: v } : s))
+                }}
+                allowDeselect={false}
+              />
+            ) : null}
+            <Tooltip label="Ngữ cảnh session">
+              <ActionIcon variant="subtle" onClick={() => setContextOpen(true)} aria-label="Ngữ cảnh session">
+                <IconStack size={18} />
+              </ActionIcon>
+            </Tooltip>
+            {!wide ? (
+              <ActionIcon variant="subtle" onClick={onOpenRight} aria-label="Kế hoạch và báo cáo">
+                <IconLayoutSidebarRight size={18} />
+              </ActionIcon>
+            ) : null}
+          </Group>
         </Group>
-      </Group>
+      </Box>
       <ScrollArea
         className="chat-scroll"
         viewportRef={viewport}
@@ -791,7 +1209,7 @@ function Conversation({
           if (el) nearBottom.current = el.scrollHeight - y - el.clientHeight < 80
         }}
       >
-        <Stack gap="md" p="md" maw={900} mx="auto">
+        <Stack gap="md" className="chat-scroll-inner">
           {error ? <Alert color="red">{error}</Alert> : null}
           {messages === null ? (
             <Loading />
@@ -825,17 +1243,35 @@ function Conversation({
       </ScrollArea>
       <Composer
         busy={busy}
-        envPicker={envPicker}
+        envId={envId}
+        pickedEnv={pickedEnv}
+        envs={envs}
+        kiteSession={kiteSession}
+        leadAgents={leadAgents}
+        leadWorkerId={leadWorker?.worker_id ?? null}
+        leadFallback={leadFallback}
+        sessionId={sessionId}
+        onMoveEnv={moveEnv}
+        onLeadWorker={changeLeadWorker}
+        onEnvsChanged={onEnvsChanged}
         onSend={send}
         onStop={() => attempt(() => post(`${OC}/session/${sessionId}/interrupt`, {}))}
       />
-    </>
+      {contextOpen ? (
+        <ContextPanel
+          sessionId={kiteSession?.kite_session_id ?? sessionId}
+          envId={envId}
+          envName={isDefault ? t('chat.environment-default') : env ? envDisplayName(env) : envId}
+          onClose={() => setContextOpen(false)}
+        />
+      ) : null}
+    </Box>
   )
 }
 
 // Context card shown at the start of a session: which environment this
 // session belongs to, what the agent knows about it, and a link to the
-// environment's Context section.
+// environment's Context section. Real data only.
 function ContextCard({ env, envId, isDefault }: { env: EnvironmentRow | null; envId: string; isDefault: boolean }) {
   const t = useT()
   const lessons = env?.lessons ?? env?.lesson_count ?? null
@@ -888,6 +1324,738 @@ function putTool(live: Live | null, messageId: string, id: string, name: string 
     state: { ...(existing?.state ?? { status: 'streaming' }), ...state } as ToolState,
   }
   return { ...l, order: existing ? l.order : [...l.order, key], parts: { ...l.parts, [key]: next } }
+}
+
+// ---------------------------------------------------------------- composer + chips
+function Composer({
+  busy,
+  envId,
+  pickedEnv,
+  envs,
+  kiteSession,
+  leadAgents,
+  leadWorkerId,
+  leadFallback,
+  sessionId,
+  onMoveEnv,
+  onLeadWorker,
+  onEnvsChanged,
+  onSend,
+  onStop,
+}: {
+  busy: boolean
+  envId: string
+  pickedEnv: string
+  envs: EnvironmentRow[]
+  kiteSession: KiteChatSession | null
+  leadAgents: LeadAgent[]
+  leadWorkerId: string | null
+  leadFallback: boolean
+  sessionId: string
+  onMoveEnv: (to: string) => void
+  onLeadWorker: (id: string) => void
+  onEnvsChanged: () => void
+  onSend: (text: string) => Promise<boolean>
+  onStop: () => void
+}) {
+  const t = useT()
+  const [text, setText] = useState('')
+  const [sending, setSending] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  // "Hỏi trước khi chạy lệnh": kept per session in this browser (see
+  // Chat.api.ts — no back-end flag exists yet). The real enforcement is the
+  // permission card the agent raises; this chip records the preference.
+  const [askBeforeRun, setAskBeforeRun] = useState(() => loadAskBeforeRun(sessionId))
+  const isDefault = envId === 'default'
+  const envLocked = !!kiteSession && !isDefault
+  const picked = envs.find((e) => e.id === pickedEnv)
+  const leadWorker = leadAgents.find((w) => w.worker_id === leadWorkerId) ?? null
+
+  async function submit() {
+    const value = text.trim()
+    if (!value || sending) return
+    setSending(true)
+    if (await onSend(value)) setText('')
+    setSending(false)
+  }
+
+  function toggleAsk() {
+    const next = !askBeforeRun
+    setAskBeforeRun(next)
+    saveAskBeforeRun(sessionId, next)
+  }
+
+  return (
+    <Box className="chat-composer">
+      <Box className="chat-composer-inner">
+        <div className="chat-chips">
+          <EnvPickerPopover
+            envs={envs}
+            selectedId={pickedEnv}
+            locked={envLocked}
+            opened={pickerOpen}
+            onOpenedChange={setPickerOpen}
+            onSelect={(id) => {
+              setPickerOpen(false)
+              if (kiteSession && isDefault) onMoveEnv(id)
+            }}
+            onEnvsChanged={onEnvsChanged}
+            trigger={
+              <button type="button" className="chat-chip" disabled={envLocked} title={envLocked ? 'Môi trường đã khóa cho phiên này' : 'Chọn môi trường'}>
+                {envLocked ? <IconLock size={13} /> : <IconFolders size={13} />}
+                <span>{picked ? envDisplayName(picked) : isDefault ? t('chat.environment-default') : envId}</span>
+                {envLocked ? null : <IconChevronDown size={13} />}
+              </button>
+            }
+          />
+          <Menu position="top-start" withinPortal>
+            <Menu.Target>
+              <button type="button" className="chat-chip" title="Agent trưởng">
+                <IconCpu size={13} />
+                <span>Agent trưởng · {leadWorker ? leadAgentLabel(leadWorker) : '—'}</span>
+                <IconChevronDown size={13} />
+              </button>
+            </Menu.Target>
+            <Menu.Dropdown>
+              <Menu.Label>Agent trưởng chạy trên worker</Menu.Label>
+              {leadFallback ? <Menu.Item disabled>Endpoint lead-agent chưa có trên máy chủ — lựa chọn chỉ lưu ở máy này.</Menu.Item> : null}
+              {leadAgents.length === 0 ? <Menu.Item disabled>Chưa có worker nào</Menu.Item> : null}
+              {leadAgents.map((w) => {
+                const available = w.ready
+                return (
+                  <Menu.Item
+                    key={w.worker_id}
+                    disabled={!available}
+                    leftSection={w.worker_id === leadWorkerId ? <IconCheck size={14} /> : undefined}
+                    onClick={() => onLeadWorker(w.worker_id)}
+                  >
+                    {leadAgentLabel(w)}
+                    {available ? '' : ' — chưa kết nối'}
+                  </Menu.Item>
+                )
+              })}
+            </Menu.Dropdown>
+          </Menu>
+          <button type="button" className="chat-chip" aria-pressed={askBeforeRun} onClick={toggleAsk} title="Agent hỏi trước khi chạy lệnh">
+            <IconCheck size={13} />
+            <span>Hỏi trước khi chạy lệnh</span>
+          </button>
+        </div>
+        <Group gap="xs" align="flex-end" wrap="nowrap">
+          <Textarea
+            style={{ flex: 1 }}
+            autosize
+            minRows={1}
+            maxRows={8}
+            placeholder={busy ? t('chat.composer-busy') : t('chat.composer-placeholder')}
+            value={text}
+            onChange={(e) => setText(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                submit()
+              }
+            }}
+          />
+          {busy ? (
+            <Tooltip label={t('chat.stop-turn')}>
+              <ActionIcon size={36} color="red" variant="light" onClick={onStop}>
+                <IconPlayerStopFilled size={18} />
+              </ActionIcon>
+            </Tooltip>
+          ) : null}
+          <ActionIcon size={36} onClick={submit} loading={sending} disabled={!text.trim()} title={t('chat.send')}>
+            <IconSend size={18} />
+          </ActionIcon>
+        </Group>
+      </Box>
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------- environment picker (340px, Claude style)
+function envPathLabel(e: EnvironmentRow): string {
+  return e.path ?? e.url ?? (e.owner && e.repo ? `${e.owner}/${e.repo}` : e.id)
+}
+
+function EnvPickerPopover({
+  envs,
+  selectedId,
+  locked,
+  opened,
+  onOpenedChange,
+  onSelect,
+  onEnvsChanged,
+  trigger,
+}: {
+  envs: EnvironmentRow[]
+  selectedId: string
+  locked: boolean
+  opened: boolean
+  onOpenedChange: (open: boolean) => void
+  onSelect: (id: string) => void
+  onEnvsChanged: () => void
+  trigger: ReactNode
+}) {
+  const t = useT()
+  const [showAdd, setShowAdd] = useState(false)
+  useEffect(() => {
+    if (!opened) setShowAdd(false)
+  }, [opened])
+  return (
+    <Popover opened={opened} onChange={onOpenedChange} width={340} position="top-start" withinPortal>
+      <Popover.Target>{trigger}</Popover.Target>
+      <Popover.Dropdown p={6}>
+        {locked ? (
+          <Text size="xs" c="dimmed" px={8} py={6}>
+            Môi trường đã khóa cho phiên này — không đổi được giữa chừng.
+          </Text>
+        ) : null}
+        <Stack gap={0}>
+          <EnvPickerRow
+            name={t('chat.environment-default')}
+            path="Phiên chưa gắn repo"
+            selected={selectedId === 'default'}
+            onClick={() => onSelect('default')}
+          />
+          {envs
+            .filter((e) => e.id !== 'default')
+            .map((e) => (
+              <EnvPickerRow
+                key={e.id}
+                name={envDisplayName(e)}
+                path={envPathLabel(e)}
+                selected={selectedId === e.id}
+                onClick={() => onSelect(e.id)}
+              />
+            ))}
+        </Stack>
+        <Box style={{ borderTop: '1px solid var(--mantine-color-default-border)', marginTop: 4, paddingTop: 4 }}>
+          {showAdd ? (
+            <AddEnvironmentForm
+              onAdded={(created) => {
+                onEnvsChanged()
+                onSelect(created.id)
+              }}
+              onCancel={() => setShowAdd(false)}
+            />
+          ) : (
+            <button type="button" className="chat-env-row" onClick={() => setShowAdd(true)}>
+              <IconPlus size={15} />
+              <span className="chat-env-name">Thêm môi trường</span>
+            </button>
+          )}
+        </Box>
+      </Popover.Dropdown>
+    </Popover>
+  )
+}
+
+function EnvPickerRow({ name, path, selected, onClick }: { name: string; path: string; selected: boolean; onClick: () => void }) {
+  return (
+    <button type="button" className="chat-env-row" onClick={onClick}>
+      <Box style={{ flex: 1, minWidth: 0 }}>
+        <span className="chat-env-name">{name}</span>
+        <span className="chat-env-path">{path}</span>
+      </Box>
+      {selected ? <IconCheck size={15} color="var(--mantine-color-indigo-4)" /> : null}
+    </button>
+  )
+}
+
+// The same create-environment form as the Environments page (name, kind,
+// path, GitHub URL). Creating here adds the environment to the picker,
+// selects it, and the Environments page shows it too — one list, one
+// back end (POST /api/environments).
+function AddEnvironmentForm({ onAdded, onCancel }: { onAdded: (e: EnvironmentRow) => void; onCancel: () => void }) {
+  const t = useT()
+  const [kind, setKind] = useState<'github' | 'local'>('github')
+  const [name, setName] = useState('')
+  const [url, setUrl] = useState('')
+  const [path, setPath] = useState('')
+  const [busy, setBusy] = useState(false)
+  const valid = name.trim() && path.trim()
+  return (
+    <Stack gap="xs" p={8}>
+      <Text fw={600} size="sm">
+        {t('env.add-title')}
+      </Text>
+      <TextInput label={t('env.form-name')} placeholder={t('env.form-name-ph')} value={name} onChange={(e) => setName(e.currentTarget.value)} />
+      <Select
+        label={t('env.form-kind')}
+        data={[
+          { value: 'github', label: t('env.kind-github') },
+          { value: 'local', label: t('env.kind-local') },
+        ]}
+        value={kind}
+        onChange={(v) => setKind(v === 'local' ? 'local' : 'github')}
+        allowDeselect={false}
+      />
+      <TextInput
+        label={t('env.form-path')}
+        placeholder={t('env.form-path-ph')}
+        description={kind === 'github' ? t('env.form-path-desc-github') : t('env.form-path-desc-local')}
+        value={path}
+        onChange={(e) => setPath(e.currentTarget.value)}
+        leftSection={<IconFolder size={16} />}
+      />
+      {kind === 'github' ? (
+        <TextInput
+          label={t('env.form-url')}
+          placeholder={t('env.form-url-ph')}
+          value={url}
+          onChange={(e) => setUrl(e.currentTarget.value)}
+          leftSection={<IconBrandGithub size={16} />}
+        />
+      ) : null}
+      <Group justify="flex-end">
+        <Button variant="default" size="xs" onClick={onCancel}>
+          {t('env.form-cancel')}
+        </Button>
+        <Button
+          size="xs"
+          leftSection={<IconPlus size={14} />}
+          loading={busy}
+          disabled={!valid}
+          onClick={async () => {
+            setBusy(true)
+            const res = await attempt(
+              () =>
+                createEnvironment({
+                  name: name.trim(),
+                  path: path.trim(),
+                  url: kind === 'github' ? url.trim() || undefined : undefined,
+                }),
+              t('env.form-added'),
+            )
+            setBusy(false)
+            if (res) onAdded(res)
+          }}
+        >
+          {t('env.form-add')}
+        </Button>
+      </Group>
+    </Stack>
+  )
+}
+
+// ---------------------------------------------------------------- right rail
+function RightStrip({ planCount, reportCount, onOpen }: { planCount: number; reportCount: number; onOpen: (tab: 'plans' | 'reports') => void }) {
+  return (
+    <Box className="chat-right-strip">
+      <button type="button" className="chat-strip-btn" onClick={() => onOpen('plans')} title="Kế hoạch" aria-label="Kế hoạch">
+        <IconCalendarClock size={18} />
+        {planCount > 0 ? <span className="chat-strip-count">{planCount}</span> : null}
+      </button>
+      <button type="button" className="chat-strip-btn" onClick={() => onOpen('reports')} title="Báo cáo" aria-label="Báo cáo">
+        <IconFileReport size={18} />
+        {reportCount > 0 ? <span className="chat-strip-count">{reportCount}</span> : null}
+      </button>
+    </Box>
+  )
+}
+
+function RightPanel({
+  width,
+  tab,
+  onTab,
+  plans,
+  reports,
+  onSchedulesChanged,
+  onClose,
+  mobile,
+}: {
+  width: number
+  tab: 'plans' | 'reports'
+  onTab: (tab: 'plans' | 'reports') => void
+  plans: PlanRow[]
+  reports: SecretaryReport[]
+  onSchedulesChanged: () => void
+  onClose: () => void
+  mobile?: boolean
+}) {
+  return (
+    <Box className={`chat-right${mobile ? ' mobile-open' : ''}`} style={{ width }}>
+      <Box className="chat-right-head">
+        <div className="chat-pill-tabs" role="tablist">
+          <button type="button" role="tab" aria-selected={tab === 'plans'} className={`chat-pill-tab${tab === 'plans' ? ' active' : ''}`} onClick={() => onTab('plans')}>
+            Kế hoạch
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'reports'} className={`chat-pill-tab${tab === 'reports' ? ' active' : ''}`} onClick={() => onTab('reports')}>
+            Báo cáo
+          </button>
+        </div>
+        <ActionIcon variant="subtle" size="sm" onClick={onClose} aria-label="Thu khung phải">
+          <IconX size={16} />
+        </ActionIcon>
+      </Box>
+      <Box className="chat-right-body">
+        {tab === 'plans' ? <PlansTab plans={plans} onChanged={onSchedulesChanged} /> : <ReportsTab reports={reports} />}
+      </Box>
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------- Kế hoạch tab
+function WeekdayPicker({ value, onChange }: { value: number[]; onChange: (v: number[]) => void }) {
+  return (
+    <div className="chat-weekdays">
+      {WEEKDAYS.map((d) => (
+        <button
+          key={d.value}
+          type="button"
+          className="chat-weekday"
+          aria-pressed={value.includes(d.value)}
+          onClick={() => onChange(value.includes(d.value) ? value.filter((v) => v !== d.value) : [...value, d.value].sort())}
+        >
+          {d.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function PlansTab({ plans, onChanged }: { plans: PlanRow[]; onChanged: () => void }) {
+  const [editing, setEditing] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [openDraft, setOpenDraft] = useState<string | null>(null)
+  // Nội dung .md đọc từ máy chủ (/api/chat/plans/{name}), không còn bản nháp localStorage.
+  const [contents, setContents] = useState<Record<string, string>>({})
+  const openPlan = async (name: string) => {
+    setOpenDraft((o) => (o === name ? null : name))
+    if (contents[name] === undefined) {
+      try {
+        const got = await getPlan(name)
+        setContents((c) => ({ ...c, [name]: got.content }))
+      } catch (e) {
+        notifyError(e, 'Không tải được nội dung kế hoạch')
+      }
+    }
+  }
+
+  return (
+    <Stack gap={0}>
+      {plans.length === 0 && !adding ? (
+        <Text size="sm" c="dimmed">
+          Chưa có kế hoạch nào. Thêm kế hoạch để Agent trưởng chạy theo lịch.
+        </Text>
+      ) : null}
+      {plans.map((plan) => (
+        <Box key={plan.plan_path} className="chat-plan-row">
+          <Group justify="space-between" wrap="nowrap">
+            <Text size="sm" fw={600} truncate style={{ cursor: 'pointer' }} onClick={() => void openPlan(plan.name)}>
+              {plan.name}
+            </Text>
+            {editing === plan.plan_path ? null : (
+              <button type="button" className="chat-link-btn" onClick={() => setEditing(plan.plan_path)}>
+                Sửa
+              </button>
+            )}
+          </Group>
+          {editing === plan.plan_path ? (
+            <ScheduleEditor
+              planPath={plan.plan_path}
+              schedule={plan.schedule}
+              onDone={() => {
+                setEditing(null)
+                onChanged()
+              }}
+              onCancel={() => setEditing(null)}
+            />
+          ) : (
+            <div className="chat-schedule-line">
+              {plan.schedule ? (
+                <>
+                  Lịch chạy: {scheduleSummary(plan.schedule)} ·{' '}
+                  <button type="button" className="chat-link-btn" onClick={() => setEditing(plan.plan_path)}>
+                    Sửa
+                  </button>
+                </>
+              ) : (
+                <>
+                  Chưa đặt lịch chạy ·{' '}
+                  <button type="button" className="chat-link-btn" onClick={() => setEditing(plan.plan_path)}>
+                    Đặt lịch
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+          {openDraft === plan.name ? (
+            <Text size="sm" c="dimmed" mt={6} style={{ whiteSpace: 'pre-wrap' }}>
+              {contents[plan.name] === undefined ? 'Đang tải…' : contents[plan.name] || '(Kế hoạch chưa có nội dung.)'}
+            </Text>
+          ) : null}
+        </Box>
+      ))}
+      {adding ? (
+        <AddPlanForm onDone={() => { setAdding(false); onChanged() }} onCancel={() => setAdding(false)} />
+      ) : (
+        <Button variant="light" size="sm" leftSection={<IconPlus size={15} />} onClick={() => setAdding(true)}>
+          Thêm kế hoạch
+        </Button>
+      )}
+    </Stack>
+  )
+}
+
+// Compact schedule editor: one line by default, the edit form only opens
+// on "Sửa" / "Đặt lịch", and collapses again after save or delete.
+function ScheduleEditor({ planPath, schedule, onDone, onCancel }: { planPath: string; schedule: ScheduleRow | null; onDone: () => void; onCancel: () => void }) {
+  const [weekdays, setWeekdays] = useState<number[]>(schedule?.weekdays ?? [1, 3, 5])
+  const [runAt, setRunAt] = useState(schedule?.run_at ?? '08:00')
+  const [busy, setBusy] = useState(false)
+  const valid = /^\d{2}:\d{2}$/.test(runAt) && weekdays.length > 0
+  return (
+    <Stack gap={6} mt={8}>
+      <WeekdayPicker value={weekdays} onChange={setWeekdays} />
+      <Group gap={6} wrap="nowrap">
+        <TextInput type="time" value={runAt} onChange={(e) => setRunAt(e.currentTarget.value)} w={110} size="xs" aria-label="Giờ chạy" />
+        <Button
+          size="xs"
+          loading={busy}
+          disabled={!valid}
+          onClick={async () => {
+            setBusy(true)
+            const res = schedule
+              ? await attempt(() => updatePlanSchedule(schedule.id, { run_at: runAt, weekdays }), 'Đã lưu lịch chạy')
+              : await attempt(() => createPlanSchedule({ plan_path: planPath, run_at: runAt, weekdays }), 'Đã đặt lịch chạy')
+            setBusy(false)
+            if (res) onDone()
+          }}
+        >
+          Lưu
+        </Button>
+        <button type="button" className="chat-link-btn" onClick={onCancel}>
+          Hủy
+        </button>
+      </Group>
+      {schedule ? (
+        <Box>
+          <button
+            type="button"
+            className="chat-link-btn danger"
+            onClick={async () => {
+              const done = await attempt(() => deletePlanSchedule(schedule.id), 'Đã xóa lịch chạy')
+              if (done !== undefined) onDone()
+            }}
+          >
+            Xóa lịch
+          </button>
+        </Box>
+      ) : null}
+    </Stack>
+  )
+}
+
+function AddPlanForm({ onDone, onCancel }: { onDone: () => void; onCancel: () => void }) {
+  const [name, setName] = useState('')
+  const [content, setContent] = useState('')
+  const [weekdays, setWeekdays] = useState<number[]>([1, 3, 5])
+  const [runAt, setRunAt] = useState('08:00')
+  const [busy, setBusy] = useState(false)
+  const valid = name.trim() && /^\d{2}:\d{2}$/.test(runAt) && weekdays.length > 0
+  return (
+    <Card withBorder p="sm" mt={8}>
+      <Stack gap="xs">
+        <Text fw={600} size="sm">
+          Thêm kế hoạch
+        </Text>
+        <TextInput label="Tên kế hoạch" placeholder="vd: dọn inbox cuối tuần" value={name} onChange={(e) => setName(e.currentTarget.value)} />
+        <Textarea label="Nội dung (.md)" placeholder="Mục tiêu, các bước, tiêu chí xong…" autosize minRows={3} maxRows={8} value={content} onChange={(e) => setContent(e.currentTarget.value)} />
+        <Text size="xs" fw={500}>
+          Lịch chạy lặp
+        </Text>
+        <WeekdayPicker value={weekdays} onChange={setWeekdays} />
+        <TextInput type="time" value={runAt} onChange={(e) => setRunAt(e.currentTarget.value)} w={110} size="xs" aria-label="Giờ chạy" />
+        <Group justify="flex-end">
+          <Button variant="default" size="xs" onClick={onCancel}>
+            Hủy
+          </Button>
+          <Button
+            size="xs"
+            loading={busy}
+            disabled={!valid}
+            onClick={async () => {
+              const planPath = name.trim().endsWith('.md') ? name.trim() : `${name.trim()}.md`
+              setBusy(true)
+              // Một lệnh tạo cả file .md lẫn lịch chạy trên máy chủ (/api/chat/plans).
+              const res = await attempt(
+                () => createPlan({ name: planPath, content, schedule: { weekdays, run_at: runAt } }),
+                'Đã thêm kế hoạch',
+              )
+              setBusy(false)
+              if (res) onDone()
+            }}
+          >
+            Thêm kế hoạch
+          </Button>
+        </Group>
+      </Stack>
+    </Card>
+  )
+}
+
+// ---------------------------------------------------------------- Báo cáo tab
+function ReportsTab({ reports }: { reports: SecretaryReport[] }) {
+  const [current, setCurrent] = useState<{ date: string; markdown: string } | null>(null)
+  if (current)
+    return (
+      <Stack gap="xs">
+        <Group gap="xs">
+          <button type="button" className="chat-link-btn" onClick={() => setCurrent(null)}>
+            ← Báo cáo
+          </button>
+          <Text size="sm" fw={600}>
+            {current.date}
+          </Text>
+        </Group>
+        <Markdown text={current.markdown} />
+      </Stack>
+    )
+  return (
+    <Stack gap={6}>
+      {reports.length === 0 ? (
+        <Text size="sm" c="dimmed">
+          Chưa có báo cáo thư ký 00:00 nào.
+        </Text>
+      ) : (
+        reports.map((r) => (
+          <button
+            key={r.date}
+            type="button"
+            className="chat-env-row"
+            onClick={async () => {
+              const data = await attempt(() => loadSecretaryReport(r.date))
+              if (data) setCurrent(data)
+            }}
+          >
+            <Box style={{ flex: 1, minWidth: 0 }}>
+              <span className="chat-env-name">{r.title || `Báo cáo ${r.date}`}</span>
+              <span className="chat-env-path">{r.date}</span>
+            </Box>
+            <IconChevronRight size={15} />
+          </button>
+        ))
+      )}
+    </Stack>
+  )
+}
+
+// ---------------------------------------------------------------- session context panel (3 tiers)
+function ContextPanel({ sessionId, envId, envName, onClose }: { sessionId: string; envId: string; envName: string; onClose: () => void }) {
+  const [loading, setLoading] = useState(true)
+  const [tiers, setTiers] = useState<{ key: string; label: string; tokens: number | null; detail: string | null; estimated?: boolean }[]>([])
+  const [total, setTotal] = useState<number | null>(null)
+  const [estimated, setEstimated] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      // Endpoint thật (shape chuẩn: tiers/total_tokens). CHỈ 404 (router
+      // chưa mount) mới rơi về ngữ cảnh môi trường với nhãn "ước tính";
+      // lỗi khác — kể cả lỗi shape — hiện thẳng, không nuốt vào fallback.
+      try {
+        const ctx = await getSessionContext(sessionId)
+        if (cancelled) return
+        setTiers(ctx.tiers.map((tier) => ({ ...tier, estimated: false })))
+        setTotal(ctx.total_tokens)
+        setEstimated(false)
+      } catch (e) {
+        if (cancelled) return
+        if (!(e instanceof ApiError && e.status === 404)) {
+          const message = e instanceof Error ? e.message : String(e)
+          setTiers([
+            { key: 'repo', label: 'Repo (.kite.md)', tokens: null, detail: `Không tải được ngữ cảnh: ${message}` },
+            { key: 'session', label: 'Session', tokens: null, detail: `Không tải được ngữ cảnh: ${message}` },
+            { key: 'task', label: 'Task', tokens: null, detail: `Không tải được ngữ cảnh: ${message}` },
+          ])
+          setTotal(null)
+          return
+        }
+        try {
+          const envCtx = await getEnvContext(envId)
+          if (cancelled) return
+          const chars =
+            (envCtx.preview?.length ?? 0) + (envCtx.agents_md?.content?.length ?? 0) + (envCtx.description?.length ?? 0)
+          const repoTokens = estimateTokens(chars)
+          setTiers([
+            { key: 'repo', label: 'Repo (.kite.md)', tokens: repoTokens, detail: envCtx.description ?? envName, estimated: true },
+            { key: 'session', label: 'Session', tokens: null, detail: 'Chưa có dữ liệu — cần endpoint GET /api/chat/sessions/{id}/context.' },
+            { key: 'task', label: 'Task', tokens: null, detail: 'Chưa có dữ liệu — cần endpoint GET /api/chat/sessions/{id}/context.' },
+          ])
+          setTotal(repoTokens)
+          setEstimated(true)
+        } catch {
+          if (!cancelled) {
+            setTiers([
+              { key: 'repo', label: 'Repo (.kite.md)', tokens: null, detail: 'Không tải được ngữ cảnh môi trường.' },
+              { key: 'session', label: 'Session', tokens: null, detail: 'Chưa có dữ liệu.' },
+              { key: 'task', label: 'Task', tokens: null, detail: 'Chưa có dữ liệu.' },
+            ])
+            setTotal(null)
+          }
+        }
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId, envId, envName])
+
+  const pct = total === null ? 0 : Math.min(100, Math.round((total / CONTEXT_TOKEN_BUDGET) * 100))
+  return (
+    <Box className="chat-context-panel">
+      <Box className="chat-right-head">
+        <Text fw={600} size="sm" style={{ flex: 1 }}>
+          Ngữ cảnh session
+        </Text>
+        <ActionIcon variant="subtle" size="sm" onClick={onClose} aria-label="Đóng ngữ cảnh">
+          <IconX size={16} />
+        </ActionIcon>
+      </Box>
+      <Box className="chat-context-body">
+        <Text size="sm" fw={600} mb={4}>
+          {total === null ? '—' : `~${total.toLocaleString('vi-VN')}`} / {CONTEXT_TOKEN_BUDGET.toLocaleString('vi-VN')} token
+        </Text>
+        <Box className="chat-meter" mb={4}>
+          <div style={{ width: `${pct}%` }} />
+        </Box>
+        {estimated ? (
+          <Text size="xs" c="dimmed" mb="sm">
+            Số token là ước tính (số ký tự ÷ 4) từ ngữ cảnh môi trường thật; Session và Task chưa có dữ liệu.
+          </Text>
+        ) : (
+          <Text size="xs" c="dimmed" mb="sm">
+            Tổng so với trần {CONTEXT_TOKEN_BUDGET.toLocaleString('vi-VN')} token.
+          </Text>
+        )}
+        {loading ? (
+          <Loading />
+        ) : (
+          tiers.map((tier) => (
+            <Box key={tier.key} className="chat-tier">
+              <Group justify="space-between" wrap="nowrap">
+                <Text size="sm" fw={600}>
+                  {tier.label}
+                </Text>
+                <Text size="sm" c="dimmed">
+                  {tier.tokens === null ? '—' : `${tier.estimated ? '~' : ''}${tier.tokens.toLocaleString('vi-VN')} token`}
+                </Text>
+              </Group>
+              {tier.detail ? (
+                <Text size="xs" c="dimmed" mt={4} style={{ whiteSpace: 'pre-wrap' }}>
+                  {tier.detail}
+                </Text>
+              ) : null}
+            </Box>
+          ))
+        )}
+      </Box>
+    </Box>
+  )
 }
 
 // ---------------------------------------------------------------- messages
@@ -1198,50 +2366,5 @@ function FormCard({ form, sessionId, onDone }: { form: Form; sessionId: string; 
         </Group>
       </Stack>
     </Card>
-  )
-}
-
-function Composer({ busy, envPicker, onSend, onStop }: { busy: boolean; envPicker?: ReactNode; onSend: (text: string) => Promise<boolean>; onStop: () => void }) {
-  const t = useT()
-  const [text, setText] = useState('')
-  const [sending, setSending] = useState(false)
-  async function submit() {
-    const value = text.trim()
-    if (!value || sending) return
-    setSending(true)
-    if (await onSend(value)) setText('')
-    setSending(false)
-  }
-  return (
-    <Box p="sm" style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}>
-      {envPicker}
-      <Group gap="xs" align="flex-end" wrap="nowrap" maw={900} mx="auto">
-        <Textarea
-          style={{ flex: 1 }}
-          autosize
-          minRows={1}
-          maxRows={8}
-          placeholder={busy ? t('chat.composer-busy') : t('chat.composer-placeholder')}
-          value={text}
-          onChange={(e) => setText(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault()
-              submit()
-            }
-          }}
-        />
-        {busy ? (
-          <Tooltip label={t('chat.stop-turn')}>
-            <ActionIcon size={36} color="red" variant="light" onClick={onStop}>
-              <IconPlayerStopFilled size={18} />
-            </ActionIcon>
-          </Tooltip>
-        ) : null}
-        <ActionIcon size={36} onClick={submit} loading={sending} disabled={!text.trim()} title={t('chat.send')}>
-          <IconSend size={18} />
-        </ActionIcon>
-      </Group>
-    </Box>
   )
 }

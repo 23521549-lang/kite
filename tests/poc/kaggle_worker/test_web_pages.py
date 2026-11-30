@@ -20,8 +20,13 @@ pytestmark = pytest.mark.skipif(os.environ.get("KITE_WEB_PAGES") != "1",
                                 reason="KITE_WEB_PAGES=1 runs the page in a browser (CI's web-pages job)")
 
 ROOT = Path(__file__).resolve().parents[3]
-TABS = ("workspace", "chat", "tasks", "environments", "workers", "connect", "knowledge", "bench", "giam-sat",
+# Tabs trên nav (wave 2): Workspace/Tasks đã ẩn khỏi nav (route vẫn giữ để
+# deep-link, kiểm riêng bằng goto trực tiếp ở cuối test); Trình duyệt mới
+# thêm sau Worker. Thứ tự theo nav trong App.tsx.
+TABS = ("chat", "environments", "workers", "browser", "connect", "knowledge", "bench", "giam-sat",
         "settings", "")
+# Route ẩn khỏi nav nhưng vẫn phải mở được không lỗi JS.
+HIDDEN_ROUTES = ("workspace", "tasks")
 # Counts the page's fetches; the page has settled once none ran for a few frames in a row.
 SETTLE_SCRIPT = """(() => {
   let running = 0
@@ -98,7 +103,21 @@ def test_every_tab_opens_without_a_javascript_error(server):
             menu = page.get_by_role("navigation")
             menu.wait_for()
             for tab in TABS:
-                menu.locator(f'a[href="/{tab}"]').click()
+                # Đi thẳng bằng goto (quyết định 3b, 30/11): bấm nav từ Tổng quan
+                # kẹt ở bước scroll-into-view của Playwright vì vòng lặp 3D
+                # (scene.ts) chiếm main thread trên Chrome headless không GPU.
+                # Chat không có AppShell nav cũng không còn là vấn đề: goto đi
+                # thẳng tới tab tiếp theo, không cần quay về "/" lấy menu.
+                page.goto(server["url"] + f"/{tab}")
+                page.wait_for_url(f"{server['url']}/{tab}")
+                page.evaluate("window.__kiteQuietFrames = 0")
+                page.wait_for_function("() => window.__kiteSettled()", polling="raf", timeout=15_000)
+                if errors:
+                    break
+                assert page.locator("main").inner_text(timeout=5_000).strip(), f"/{tab} shows nothing"
+            # Route ẩn khỏi nav: mở bằng goto trực tiếp, vẫn phải không lỗi JS.
+            for tab in HIDDEN_ROUTES:
+                page.goto(f"{server['url']}/{tab}")
                 page.wait_for_url(f"{server['url']}/{tab}")
                 page.evaluate("window.__kiteQuietFrames = 0")
                 page.wait_for_function("() => window.__kiteSettled()", polling="raf", timeout=15_000)

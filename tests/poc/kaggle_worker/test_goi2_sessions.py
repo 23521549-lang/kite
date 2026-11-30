@@ -425,6 +425,11 @@ def test_sync_uses_sealed_pat(site, stub_github_env):
     make_repo(site["path"] / "sample")
     env = make_env(site, headers, name="demo", path=site["path"] / "sample",
                    url="https://github.com/x/y")
+    # Gap 2 (router Môi trường mới): chưa có file PAT thì sync dùng git pull
+    # thường — trên repo stub không có upstream nên rớt 400. Đặt PAT trước
+    # để đi nhánh pull_with_pat như test này muốn kiểm (như test_environments_page).
+    assert site["client"].post(f"/api/environments/{env['id']}/pat",
+                               json={"pat": "ghp_testpat123"}, headers=headers).status_code == 200
     response = site["client"].post(f"/api/environments/{env['id']}/sync", headers=headers)
     assert response.status_code == 200, response.text
     assert response.json()["result"] == "newhead123"

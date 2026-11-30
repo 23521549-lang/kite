@@ -8,6 +8,14 @@ scan fails closed until worker (a)'s evaluation registers a skill-scanner adapte
 
 Nothing secret ever leaves here: a remote MCP's Authorization token is sealed into
 its own file with ``write_secret`` and only a ``has_auth`` flag reaches the browser.
+
+Tương thích với ConnectStore (đợt tích hợp WAVE 2): router mở rộng
+(``connect_api.py``) đọc/ghi qua ``connect_store.ConnectStore`` và chỉ giữ
+``tools.json`` làm gương đọc-tương-thích. Router này vẫn đọc ``tools.json``
+(inventory — nay gộp cả platform tự thêm mà gương giữ trong đó) và các route
+ghi cũ vẫn ghi thẳng ``tools.json`` (store nhận lại ở request sau); riêng
+route xóa cũng xóa luôn row trong store để gương không hồi sinh mục đã xóa.
+Chuyển hẳn các route ghi cũ sang store là đề xuất riêng, chưa làm ở đây.
 """
 
 from __future__ import annotations
@@ -80,6 +88,16 @@ def build_router(ctx, auth) -> APIRouter:
             if stored:
                 item.update({k: v for k, v in stored.items() if k != "id"})
             item["status"] = item.get("status") or _platform_status(ctx, entry["id"])
+            platforms.append(item)
+        # Platform tự thêm (router mở rộng ghi qua ConnectStore, gương giữ
+        # trong tools.json): gộp vào inventory để FE khỏi phải gộp hai nguồn.
+        # Không bao giờ lộ key: mục registry không có has_api_key/api_key.
+        catalogue_ids = {e["id"] for e in PLATFORM_CATALOGUE}
+        for stored in registry.get("platforms", []):
+            if stored.get("id") in catalogue_ids:
+                continue
+            item = dict(stored)
+            item["status"] = item.get("status") or "not_configured"
             platforms.append(item)
         return {"mcp": public_list("mcp"), "skills": public_list("skills"),
                 "platforms": platforms}
@@ -223,6 +241,22 @@ def build_router(ctx, auth) -> APIRouter:
             try:
                 secret.unlink()
             except OSError:
+                pass
+            # Đồng bộ store (best-effort, không phá route xóa cũ): router mở
+            # rộng ghi gương từ store, nên row store còn sót sẽ hồi sinh mục
+            # vừa xóa ở lần ghi gương sau. Lỗi ở đây không chặn response xóa.
+            try:
+                from .connect_store import ConnectStore
+
+                _store = ConnectStore(ctx.state_dir)
+                try:
+                    if collection == "mcp":
+                        _store.delete_mcp(tool_id)
+                    else:
+                        _store.delete_skill(tool_id)
+                finally:
+                    _store.close()
+            except Exception:
                 pass
             audit(session, f"connect.{singular}.delete", tool_id, {})
             return {"deleted": tool_id}

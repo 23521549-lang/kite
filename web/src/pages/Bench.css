@@ -1,0 +1,45 @@
+/* Bench — style riêng của trang Bench (không sửa app.css).
+   Tông: nền panel #17171d, accent #6c6ce5, chữ Be Vietnam Pro (rơi về
+   system-ui khi máy chưa cài font này), số dùng JetBrains Mono. */
+.bench-page {
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+.bench-page .bench-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.bench-card {
+  background: #17171d;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+/* Thanh điểm một trục: rãnh + phần đầy theo % (0-100%). */
+.bench-axis-track {
+  height: 8px;
+  border-radius: 999px;
+  background: light-dark(var(--mantine-color-gray-2), var(--mantine-color-dark-5));
+  overflow: hidden;
+  flex: 1;
+  min-width: 0;
+}
+
+.bench-axis-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #6c6ce5;
+}
+
+/* Vùng kéo-thả file bộ đề. */
+.bench-dropzone {
+  border: 1px dashed var(--mantine-color-dimmed);
+  border-radius: var(--mantine-radius-md);
+  padding: 16px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.bench-dropzone[data-active='true'] {
+  border-color: #6c6ce5;
+  background: rgba(108, 108, 229, 0.08);
+}

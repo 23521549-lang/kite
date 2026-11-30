@@ -1,0 +1,49 @@
+/* Trang Giám sát — CSS riêng (không sửa app.css). */
+.monitor-map {
+  background: #070709;
+  border: 1px solid #26262e;
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.monitor-map-3d {
+  width: 100%;
+  height: 460px;
+  touch-action: none;
+}
+
+.monitor-map-3d canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.monitor-map-2d {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.monitor-legend-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+}
+
+/* Bảng chi phí: cuộn ngang trên mobile nhưng không hiện thanh cuộn. */
+.monitor-table-wrap {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.monitor-table-wrap::-webkit-scrollbar {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .monitor-map-3d {
+    height: 380px;
+  }
+}

@@ -27,6 +27,7 @@ from .config import (ConfigError, LIVE_ADAPTERS, gateway_models, gateway_workers
                      sync_config_to_store, validate_config)
 from .integration import StaleWorkerResult, build_review_bundle
 from .journal import Journal, show_task, summarize, task_usage
+from .kite_executable import kite_executable as _kite_executable
 from .protocol import ScheduledTask, WorkerResult
 from .sandbox import SandboxError
 from .scheduler import WorkerScheduler
@@ -1800,12 +1801,6 @@ def _mcp_command(args: argparse.Namespace) -> int:
     ops.wake_soon(model=getattr(args, "lead_model", None), reason="chat")
     build_server(ops).run(transport="stdio")
     return 0
-
-
-def _kite_executable() -> list[str]:
-    """How to run this Kite again (the chat's MCP server, detached jobs started from the chat)."""
-    kite = Path(sys.argv[0]).resolve() if Path(sys.argv[0]).exists() else Path(shutil.which("kite") or "kite")
-    return [str(kite)]
 
 
 def _busy_command(args: argparse.Namespace) -> int:

@@ -1,0 +1,152 @@
+/* Trang Môi trường — style riêng của trang (không sửa app.css).
+   Tông tối: nền #070709, panel #17171d, accent #6c6ce5.
+   Font: Be Vietnam Pro / JetBrains Mono nếu máy đã cài (chưa có link font
+   chung ở index.html — xem ghi chú trong báo cáo lane). */
+.env-page {
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background: #070709;
+}
+
+.env-page .env-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.env-page .env-card {
+  background: #17171d;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  height: 100%;
+}
+
+.env-page .env-card:hover {
+  border-color: rgba(108, 108, 229, 0.45);
+}
+
+.env-page .env-stat {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.02);
+  min-width: 0;
+}
+
+.env-page button.env-stat-btn {
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.env-page button.env-stat-btn:hover {
+  border-color: #6c6ce5;
+  background: rgba(108, 108, 229, 0.12);
+}
+
+.env-page button.env-stat-btn:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 1px;
+}
+
+.env-page .env-stat-label {
+  display: block;
+  font-size: 11px;
+  color: var(--mantine-color-dimmed);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.env-page .env-stat-value {
+  display: block;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+/* Menu ⋯: định vị fixed, mặc định mở lên trên (JS tự đảo xuống khi thiếu chỗ). */
+.env-menu {
+  position: fixed;
+  z-index: 400;
+  width: 248px;
+  background: #17171d;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  padding: 4px;
+}
+
+.env-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.env-menu button:hover:not(:disabled) {
+  background: rgba(108, 108, 229, 0.16);
+}
+
+.env-menu button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.env-menu button.env-menu-danger:not(:disabled) {
+  color: #ff8787;
+}
+
+/* Hàng bấm được trong modal Ngữ cảnh. */
+.env-page .env-ctx-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.env-page button.env-ctx-row:hover:not(:disabled) {
+  border-color: #6c6ce5;
+  background: rgba(108, 108, 229, 0.1);
+}
+
+.env-page .env-ctx-row:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Khung cuộn của trang: không hiện thanh cuộn. */
+.env-page .env-scroll,
+.env-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.env-page .env-scroll::-webkit-scrollbar,
+.env-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.env-page .env-required {
+  color: #ff6b6b;
+}

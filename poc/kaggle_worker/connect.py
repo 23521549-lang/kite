@@ -17,6 +17,12 @@ The five package limits from the plan are enforced in code, not in prose:
    rights — the API answers carry that warning (``runtime_warning``) so the UI shows it,
    and enable is the owner's explicit acceptance of that residual risk.
 
+A scan stamps the exact code it covered (``scan_fingerprint``: a hash of the scanned
+config — command, source path, URL, package + version, server command, skill scanner).
+``can_enable`` refuses when the stamp no longer matches the current config, so editing
+a tool always forces a rescan; entries scanned before this stamp existed (no
+``scan_fingerprint`` key) keep the old behaviour instead of breaking.
+
 Network decision for the package download step (Gói 5, option (b)): the tarball is fetched
 on the host with a plain HTTPS GET, hash-checked, then copied into the scan container,
 which stays offline. The container never touches the Internet (law D3: setup is offline
@@ -1517,6 +1523,9 @@ def scan_tool(state_dir: Path, tool_id: str, *, collection: str = "mcp",
     if tool is None:
         raise ConnectError(f"không có tool {tool_id!r} trong {collection}")
     report = scan_tool_config(tool, state_dir=state_dir, now=now, **kwargs)
+    # Stamp the exact code this scan covered (see config_fingerprint): the enable
+    # gate compares it against the current config, so an edit forces a rescan.
+    tool["scan_fingerprint"] = config_fingerprint(tool)
     stamp = utcnow_iso(now).replace(":", "").replace("-", "").replace("T", "-")
     scans = scans_dir(state_dir)
     scans.mkdir(parents=True, exist_ok=True)
@@ -1563,14 +1572,40 @@ def verify_tool_lock(tool: dict, *, registry_get: Callable[[str], dict] | None =
         return False, f"không kiểm được lock với registry: {exc}"
 
 
+# Fields of a tool that decide what code runs: a change to any of them means the
+# last scan no longer covers the tool. The name is deliberately excluded (a rename
+# changes no code), and so are secrets (they live in sealed files, not the config).
+_SCANNED_CONFIG_KEYS = ("command", "path", "url", "package", "version", "ecosystem",
+                        "registry", "server_command", "scanner")
+
+
+def config_fingerprint(tool: dict) -> str:
+    """A hash of the code a scan covers: the tool kind plus the scanned config
+    fields, canonicalised (sorted keys). Two tools with the same fingerprint run
+    the same code; any edit to a scanned field changes it."""
+    config = tool.get("config", {}) or {}
+    material: dict = {"kind": tool.get("kind")}
+    for key in _SCANNED_CONFIG_KEYS:
+        if key in config:
+            material[key] = config[key]
+    canonical = json.dumps(material, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def can_enable(tool: dict, *, registry_get: Callable[[str], dict] | None = None
                ) -> tuple[bool, str]:
-    """The enable gate: last scan must be ``pass``, and a package lock must verify.
-    Anything else is refused with the reason, so the UI can show why."""
+    """The enable gate: last scan must be ``pass``, the scanned code must be
+    unchanged since that scan (fingerprint, when one was stamped), and a package
+    lock must verify. Anything else is refused with the reason, so the UI can
+    show why."""
     last = tool.get("last_scan") or {}
     if last.get("verdict") != "pass":
         return False, (f"chưa quét đạt (verdict hiện tại: {last.get('verdict', 'chưa quét')}) — "
                        "quét lại rồi mới bật")
+    stamped = tool.get("scan_fingerprint")
+    if stamped is not None and stamped != config_fingerprint(tool):
+        return False, ("mã đã đổi sau lần quét gần nhất (lệnh chạy/địa chỉ/phiên bản/mã "
+                       "nguồn) — quét lại rồi mới bật")
     if tool.get("kind") == "package":
         ok, reason = verify_tool_lock(tool, registry_get=registry_get)
         if not ok:
@@ -1615,6 +1650,10 @@ def owner_mcp_entries(env_id: str | None, state_dir: Path, *,
             continue
         if (tool.get("last_scan") or {}).get("verdict") != "pass":
             continue
+        stamped = tool.get("scan_fingerprint")
+        if stamped is not None and stamped != config_fingerprint(tool):
+            continue  # code changed after the passing scan — the enable gate
+        # would refuse it too; chat setup must not merge stale code.
         config = tool.get("config", {}) or {}
         kind = tool.get("kind")
         if kind in ("local", "source"):

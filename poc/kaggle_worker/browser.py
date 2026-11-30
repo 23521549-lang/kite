@@ -8,16 +8,20 @@ page, so Kite runs the browser itself (Playwright) and streams its screen:
 * ``GET /kite/browser`` (loopback only; reach it through ``ssh -L``, later through Kite's web) shows
   the screen and sends the owner's mouse and keyboard back. The screen comes from Chromium's
   screencast (CDP ``Page.startScreencast``): JPEG frames over a WebSocket, no VNC server.
-* The owner signs in to Kaggle once (email and password: Google's sign-in may refuse a browser that
-  runs on a server). The session (cookies, local storage) is kept encrypted with a key in a 0600 file;
-  Chromium keeps no profile on disk.
+* The owner signs in to Kaggle once, by typing email and password into the Kaggle page itself
+  (Google's sign-in may refuse a browser that runs on a server). Kite never sees or stores the
+  password: only the session Chromium saves (cookies, local storage) is kept, encrypted with a
+  key in a 0600 file; Chromium keeps no profile on disk. "Quên đăng nhập" deletes that saved
+  session, so the next open starts signed out.
 * Only kaggle.com pages (and Google's sign-in page) open in the main frame: any other address is
   refused, so the browser is no general proxy.
 * "Kite tự bấm" (off by default, per worker): with it on, Kite presses Save Version -> Save & Run All
   -> Save itself when a worker must start. Kaggle's terms forbid automated access outside its API;
   switching it on is the owner's decision. With it off, Kite only opens the notebook's editor and
   the owner presses the buttons.
-* Chromium starts when needed and closes after ``idle_close_seconds`` without a viewer (~0.5 GB RAM).
+* The browser runs on in the background: closing the window only hides it (``hide`` stops the
+  screencast, Chromium and the saved session keep running, and the idle timer no longer closes
+  it). Only an explicit stop (``stop`` / ``close``) closes Chromium for real (~0.5 GB RAM freed).
 """
 
 from __future__ import annotations
@@ -215,6 +219,7 @@ class KiteBrowser:
         self.viewers: set[Viewer] = set()
         self.lock = asyncio.Lock()
         self.busy = 0
+        self.background = False        # hidden (not stopped): the idle timer must not close it
         self.last_used = clock()
         self.url, self.title, self.blocked, self.error = "", "", "", ""
         self._pw = self._browser = self.context = self.page = self._cdp = None
@@ -250,7 +255,10 @@ class KiteBrowser:
             return self.page
 
     async def close(self) -> None:
+        """Stop the browser for real: save the session, then close Chromium. This is the only
+        call that stops it; closing the window calls ``hide`` instead."""
         async with self.lock:
+            self.background = False
             if self.page is None:
                 return
             await self.save_state()
@@ -268,6 +276,18 @@ class KiteBrowser:
             self.url = self.title = ""
         await self._broadcast_status()
 
+    async def hide(self) -> dict[str, Any]:
+        """Hide the window without stopping the browser: the screencast stops, Chromium and the
+        saved Kaggle session keep running in the background, and the idle timer no longer
+        closes it. A later viewer (or ``open``) shows the same page again."""
+        async with self.lock:
+            self.background = True
+            if self.page is not None:
+                await self._cast(False)
+                await self.save_state()
+        await self._broadcast_status()
+        return self.status()
+
     async def save_state(self) -> None:
         if self.context is None:
             return
@@ -283,7 +303,8 @@ class KiteBrowser:
             try:
                 if self.page is None:
                     continue
-                if not self.viewers and not self.busy and self.clock() - self.last_used >= self.idle_close_seconds:
+                if not self.viewers and not self.busy and not self.background \
+                        and self.clock() - self.last_used >= self.idle_close_seconds:
                     await self.close()
                 else:
                     await self.save_state()
@@ -365,8 +386,9 @@ class KiteBrowser:
             viewer.offer("frame", message)
 
     def status(self) -> dict[str, Any]:
-        return {"t": "status", "open": self.is_open, "url": self.url, "title": self.title,
-                "blocked": self.blocked, "busy": bool(self.busy), "error": self.error or self.vault.error or "",
+        return {"t": "status", "open": self.is_open, "background": self.background, "url": self.url,
+                "title": self.title, "blocked": self.blocked, "busy": bool(self.busy),
+                "error": self.error or self.vault.error or "",
                 "workers": [{"id": wid, "kernel": kernel, "auto": auto_click_on(self.state_dir, wid)}
                             for wid, kernel in sorted(self.kernels.items())]}
 
@@ -475,8 +497,10 @@ class KiteBrowser:
                 await self.open_worker(str(message.get("worker")))
             elif kind == "goto":
                 await self.open(str(message.get("u", ""))[:2000])
-            elif kind == "close":
-                await self.close()
+            elif kind == "hide":
+                await self.hide()               # window closed: keep running in the background
+            elif kind == "close" or kind == "stop":
+                await self.close()              # explicit stop only: Chromium closes for real
             elif kind == "logout":
                 await self.close()
                 self.vault.forget()
@@ -570,6 +594,10 @@ def add_routes(app, browser: KiteBrowser, local_only: Callable[[Any], None]) -> 
             await browser.remove_viewer(viewer)
         return ws
 
+    async def status_page(request: web.Request) -> web.Response:
+        local_only(request)
+        return web.json_response(browser.status())
+
     async def open_page(request: web.Request) -> web.Response:
         local_only(request)
         try:
@@ -578,8 +606,16 @@ def add_routes(app, browser: KiteBrowser, local_only: Callable[[Any], None]) -> 
             body = {}
         body = body if isinstance(body, dict) else {}
         try:
-            if body.get("close"):
+            if body.get("hide"):
+                return web.json_response(await browser.hide())
+            if body.get("stop") or body.get("close"):
                 await browser.close()
+                return web.json_response(browser.status())
+            if body.get("forget"):
+                # "Quên đăng nhập": stop Chromium and delete the saved Kaggle session
+                # (the password itself was typed into the Kaggle page and never stored).
+                await browser.close()
+                browser.vault.forget()
                 return web.json_response(browser.status())
             report = (await browser.open_worker(str(body["worker"])) if body.get("worker")
                       else await browser.open(str(body.get("url") or "https://www.kaggle.com/")))
@@ -589,6 +625,7 @@ def add_routes(app, browser: KiteBrowser, local_only: Callable[[Any], None]) -> 
 
     app.router.add_get("/kite/browser", page)
     app.router.add_get("/kite/browser/ws", socket)
+    app.router.add_get("/kite/browser/status", status_page)
     app.router.add_post("/kite/browser/open", open_page)
 
 

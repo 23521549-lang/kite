@@ -1,0 +1,46 @@
+/* Trang Connect: thẻ đều nhau, không thanh cuộn hiện trong trang. */
+.connect-page ::-webkit-scrollbar {
+  display: none;
+}
+.connect-page {
+  scrollbar-width: none;
+}
+
+.connect-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #17171d;
+  border-color: rgba(108, 108, 229, 0.22);
+}
+
+.connect-card-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.connect-card-foot {
+  margin-top: auto;
+  padding-top: 12px;
+}
+
+.connect-dropzone {
+  border: 1px dashed rgba(108, 108, 229, 0.55);
+  border-radius: 8px;
+  background: #070709;
+  padding: 20px 12px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.connect-dropzone.dragging {
+  border-color: #6c6ce5;
+  background: rgba(108, 108, 229, 0.12);
+}
+
+.connect-scan-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

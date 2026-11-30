@@ -1,0 +1,224 @@
+/* Trình duyệt Kite (KaggleScreen): khung kiểu trình duyệt, giữ màu Kite.
+   Khung giữ nguyên màu tối ở cả hai chế độ sáng/tối — như mặt màn hình .screen
+   trong app.css: nội dung là ảnh JPEG từ trình duyệt xa, không phải chữ UI. */
+
+.kite-browser {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: #070709;
+  color: #e6e6e6;
+  border: 1px solid #26262e;
+  border-radius: 8px;
+}
+
+/* Trang Trình duyệt: lấp đầy khung chính dưới header AppShell (52px) và
+   padding của AppShell.Main (16px trên + 16px dưới). Bản demo đo 38px cho
+   chrome của nó; trong app thật con số tương đương là 52 + 32 = 84px. */
+.kite-browser--page {
+  height: calc(100dvh - 84px);
+}
+
+@media (max-width: 768px) {
+  .kite-browser--page {
+    height: calc(100dvh - 200px);
+    min-height: 360px;
+  }
+}
+
+/* Trong modal ở trang Worker: khung ngắn hơn, vẫn giữ tab + địa chỉ. */
+.kite-browser--modal {
+  height: min(72dvh, 780px);
+  min-height: 420px;
+}
+
+/* Thanh tab: đứng yên, chỉ nội dung web bên trong cuộn. */
+.kite-browser__tabbar {
+  display: flex;
+  flex: none;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 6px 8px 0;
+  background: #070709;
+}
+
+.kite-browser__tab {
+  display: flex;
+  min-width: 0;
+  max-width: 180px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 0 10px;
+  height: 34px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: #9aa0aa;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.kite-browser__tab:hover {
+  background: #17171d;
+  color: #e6e6e6;
+}
+
+.kite-browser__tab--active {
+  background: #17171d;
+  color: #e6e6e6;
+  border-color: #26262e;
+}
+
+.kite-browser__tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kite-browser__tab-close {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.kite-browser__tab-close:hover {
+  background: #26262e;
+}
+
+/* Nút "+" mở tab mới: nhỏ, không viền, 28×34px, ngay sau tab cuối. */
+.kite-browser__newtab {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9aa0aa;
+  cursor: pointer;
+}
+
+.kite-browser__newtab:hover {
+  background: #17171d;
+  color: #e6e6e6;
+}
+
+.kite-browser__stop {
+  margin-left: auto;
+  margin-bottom: 4px;
+  flex: none;
+}
+
+/* Thanh địa chỉ: đứng yên dưới thanh tab. */
+.kite-browser__toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 8px;
+  background: #17171d;
+  border-top: 1px solid #26262e;
+  border-bottom: 1px solid #26262e;
+}
+
+.kite-browser__address {
+  flex: 1;
+  min-width: 0;
+}
+
+.kite-browser__address input {
+  background: #070709;
+  border-color: #26262e;
+  color: #e6e6e6;
+}
+
+/* Dải ghi chú thoáng qua (trang ngoài bị chặn, lỗi, mất kết nối): chỉ hiện
+   khi có chuyện cần báo, không phải đoạn giải thích thường trực. */
+.kite-browser__note {
+  flex: none;
+  padding: 6px 12px;
+  background: #2a230f;
+  color: #f0b85a;
+  font-size: 12.5px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Khung web: overflow hidden, không thanh cuộn hiện; trang web cuộn bên
+   trong Chromium xa (sự kiện wheel gửi lên BE), canvas chỉ hiển thị. */
+.kite-browser__viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.kite-browser__canvas-wrap {
+  flex: none;
+  transform-origin: top left;
+  line-height: 0;
+}
+
+.kite-browser__canvas-wrap .screen {
+  width: 100%;
+  height: auto;
+  border-radius: 0;
+}
+
+/* Tab trống kiểu Claude + trạng thái chưa kết nối: phủ kín khung web. */
+.kite-browser__overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  background: #070709;
+  color: #e6e6e6;
+  text-align: center;
+  z-index: 1;
+}
+
+.kite-browser__overlay-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.kite-browser__overlay-input {
+  width: min(480px, 100%);
+}
+
+.kite-browser__overlay-input input {
+  background: #17171d;
+  border-color: #26262e;
+  color: #e6e6e6;
+  text-align: center;
+}
+
+.kite-browser__overlay-hint {
+  font-size: 13px;
+  color: #9aa0aa;
+  max-width: 480px;
+}

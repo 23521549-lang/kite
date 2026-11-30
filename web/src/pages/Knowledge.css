@@ -1,0 +1,249 @@
+/* Knowledge page only. Dark indigo Kite theme: bg #070709, panel #17171d, accent #6c6ce5. */
+.knowledge-page {
+  height: calc(100dvh - 52px - 32px);
+  min-height: 480px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  color: var(--mantine-color-text);
+  overflow: hidden;
+}
+
+.knowledge-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.knowledge-head h1 {
+  font-size: 20px;
+  line-height: 1.2;
+  margin: 0;
+  font-weight: 700;
+}
+
+.knowledge-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+}
+
+.knowledge-panel {
+  background: #17171d;
+  border: 1px solid #26262e;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.knowledge-tree {
+  width: 340px;
+  flex: none;
+}
+
+.knowledge-reader {
+  flex: 1;
+}
+
+/* Scrollable areas: scrollable by wheel/touch, no visible scrollbar. */
+.knowledge-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.knowledge-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.knowledge-tree-tabs {
+  padding: 12px 12px 0;
+  flex: none;
+}
+
+/* Real pending count on the "Chờ duyệt" pill tab (from the back end's list). */
+.kn-tab-count {
+  display: inline-block;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1;
+  background: rgba(108, 108, 229, 0.28);
+  border-radius: 999px;
+  padding: 2px 7px;
+  margin-left: 2px;
+  vertical-align: 1px;
+}
+
+.knowledge-tree-search {
+  padding: 12px 12px 8px;
+  flex: none;
+}
+
+.knowledge-tree-body {
+  padding: 0 8px 12px;
+}
+
+.kn-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.kn-row:hover {
+  background: rgba(108, 108, 229, 0.12);
+}
+.kn-row--selected {
+  background: rgba(108, 108, 229, 0.22);
+  box-shadow: inset 2px 0 0 #6c6ce5;
+}
+.kn-row--folder {
+  font-weight: 600;
+}
+.kn-row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kn-row .kn-chev {
+  flex: none;
+  display: flex;
+  color: var(--mantine-color-dimmed);
+}
+.kn-count {
+  flex: none;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--mantine-color-dimmed);
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.kn-empty {
+  padding: 4px 8px 4px 30px;
+  font-size: 13px;
+  color: var(--mantine-color-dimmed);
+}
+
+.knowledge-reader-head {
+  flex: none;
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid #26262e;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.knowledge-reader-title {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.knowledge-reader-title h2 {
+  font-size: 16px;
+  line-height: 1.3;
+  margin: 0;
+  font-weight: 700;
+  word-break: break-word;
+}
+.kn-crumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--mantine-color-dimmed);
+}
+.kn-crumbs b {
+  color: var(--mantine-color-text);
+  font-weight: 600;
+}
+.kn-meta {
+  font-size: 12.5px;
+  color: var(--mantine-color-dimmed);
+  word-break: break-word;
+}
+.kn-meta code {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.knowledge-reader-body {
+  padding: 16px 20px 20px;
+}
+.knowledge-reader-body .md {
+  max-width: 860px;
+}
+
+.kn-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 18px;
+  gap: 10px;
+}
+.kn-editor textarea {
+  flex: 1;
+  min-height: 0;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.knowledge-empty-reader {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  color: var(--mantine-color-dimmed);
+  font-size: 14px;
+}
+
+@media (max-width: 768px) {
+  .knowledge-page {
+    height: auto;
+    min-height: calc(100dvh - 52px - 32px);
+    overflow: visible;
+  }
+  .knowledge-body {
+    flex-direction: column;
+    flex: none;
+  }
+  .knowledge-tree {
+    width: 100%;
+    max-height: 46dvh;
+  }
+  .knowledge-reader {
+    min-height: 52dvh;
+  }
+  .knowledge-reader-body {
+    padding: 14px 14px 18px;
+  }
+}

@@ -1,0 +1,227 @@
+# Cổng import của Kite (quyết định 6 của Thuận, 30/11/2026): `lint-imports .importlinter`.
+# KHÔNG dùng `python -m importlinter.cli` — đó là NO-OP (thoát 0, không kiểm gì).
+# Chạy ở gốc repo, bằng binary trong venv kite (`~/workspace/kite/.venv/bin/lint-imports`).
+# LƯU Ý VỀ TÍNH ỔN ĐỊNH (đo thật 30/11/2026, import-linter 2.17 + grimp 3.20):
+# verdict ổn định — "4 kept, 0 broken", đã kiểm ở chế độ mặc định 3 lần (xóa
+# cache rồi chạy, chạy lại có cache, chạy lại lần nữa) + 1 lần `--no-cache`,
+# đều xanh. Dòng "Analyzed N files" thì NHẢY giữa các lần chạy với cùng code +
+# config (166 file / 1133 dependency lúc, 167 file / 1209 dependency lúc) —
+# đó là nhiễu, không phải tín hiệu; đừng dùng nó làm kiểm tra sức khỏe. Một
+# lần chạy `--no-cache` từng báo "4 kept" giả trên hợp đồng bắc cầu cũ trong
+# khi chế độ mặc định báo 94 vi phạm trên cùng code; kết quả đó KHÔNG tái hiện
+# được (chạy đối chứng: cả hai chế độ đều 94 vi phạm) nên không dựa vào nó.
+# Cổng này chạy ở chế độ MẶC ĐỊNH (có cache). `.import_linter_cache/` tự có
+# `.gitignore` riêng nên không bẩn git status.
+#
+# Các hợp đồng dưới đây kiểm IMPORT TRỰC TIẾP (`allow_indirect_imports = True`)
+# — đó là luật tách router/store mà wave UI rebuild đã đặt ra, và đã kiểm bằng
+# grep ngày 30/11/2026 là ĐÚNG với mọi module:
+# - Wave tách mỗi trang thành router riêng `<trang>_api.py` (HTTP) + store riêng
+#   `<trang>_store.py` (trạng thái/DB); xem COORDINATION.md (wave 1).
+# - `bench_api.py` ghi rõ router "must not import app.py" (được mount bởi app.py).
+# - Không store nào import TRỰC TIẾP FastAPI, router, hay app.
+# - Mỗi router chỉ import TRỰC TIẾP store của chính trang mình.
+# - Không router nào import TRỰC TIẾP router khác (các `from .<trang>_api
+#   import ...` trong file chỉ nằm trong docstring ví dụ mount, không phải
+#   import thật).
+#
+# KHÔNG kiểm bắc cầu — vì kiến trúc thật CHƯA tách tầng ở mức bắc cầu (đo bằng
+# đồ thị đầy đủ của lint-imports, 94 vi phạm bắc cầu nếu bật kiểm bắc cầu).
+# Ba nút rối, ghi rõ để lane tách tầng sau làm (không phải việc của lane này,
+# không tự sửa ở đây):
+# - R1 `workers.py` là hub dùng chung: mọi router đều import `workers.py`
+#   (worker_rows, read/write_secret, brand_for...), mà `workers.py` import
+#   `workers_store`. Nên mọi router đều CHẠM TỚI `workers_store` qua bắc cầu.
+# - R2 `app.py` vừa là composition root (import mọi router) vừa giữ helper dùng
+#   chung (GatewayDown, OPENCODE_ROUTES, env_cost_usd, task_activity, client_ip,
+#   same_origin) mà router import lazy: `chat_api`, `secretary_api`,
+#   `environments_api`, `overview_api`, `monitor_alerts`. Nên router chạm tới
+#   router khác qua `app.py`.
+# - R3 core rối: `chat_store` dùng báo cáo thư ký (`secretary.list_reports` /
+#   `load_report`, đúng thiết kế — báo cáo thư ký là một phần trạng thái trang
+#   Chat) nên import `secretary`; `secretary` import `mcp_server`
+#   (`chat_files` cho `ensure_secretary_dir`); `mcp_server` import `improve`;
+#   `improve` import `cli`; `cli` (entry point) import `web.app`. Nên
+#   `chat_store` chạm tới toàn bộ tầng web qua bắc cầu. Chỉ `chat_store` bị;
+#   9 store còn lại sạch cả bắc cầu.
+# Khi nào R1+R2+R3 được gỡ thì đổi `allow_indirect_imports` thành False (mặc
+# định) — lúc đó cổng mới thực sự khóa tách tầng bắc cầu. Đừng đổi trước khi
+# gỡ, và đừng thêm `ignore_imports` để bịt các nút rối trên: đó là che vi phạm.
+#
+# Sửa code đã làm ở lane này (30/11/2026, để gỡ vi phạm bắc cầu đầu tiên cổng
+# tìm được — `chat_store -> secretary -> cli -> web.app`):
+# - `_kite_executable()` (chỉ dùng sys/shutil/Path) chuyển từ `cli.py` sang
+#   module mới `poc/kaggle_worker/kite_executable.py`; `cli.py` import lại
+#   (alias `_kite_executable`, 4 chỗ gọi không đổi), `secretary.py:330` import
+#   từ module mới thay vì `from .cli import _kite_executable`. Core không còn
+#   import entry point `cli` ở chỗ này nữa.
+[importlinter]
+root_packages =
+    poc.kaggle_worker
+include_external_packages = True
+
+# C1: store (tầng trạng thái/DB) không import TRỰC TIẾP tầng HTTP (router/app).
+# Căn cứ: grep `*_store.py` — store chỉ import stdlib, sqlalchemy, module core
+# (`..config`, `..relay`, `..store`, `..journal`, ...) và helper cùng tầng
+# (`.workers`, `.security`, `.env_context`); không import `*_api`, `app`, FastAPI.
+# Chỉ kiểm trực tiếp (xem đầu file): bắc cầu thì `chat_store` chạm tới `app`
+# qua R3, nên chưa khóa bắc cầu ở đây.
+[importlinter:contract:store-khong-import-router]
+name = store không import router hay app
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    poc.kaggle_worker.web.bench_store
+    poc.kaggle_worker.web.browser_store
+    poc.kaggle_worker.web.chat_store
+    poc.kaggle_worker.web.connect_store
+    poc.kaggle_worker.web.environments_store
+    poc.kaggle_worker.web.knowledge_store
+    poc.kaggle_worker.web.monitor_store
+    poc.kaggle_worker.web.overview_store
+    poc.kaggle_worker.web.settings_store
+    poc.kaggle_worker.web.workers_store
+forbidden_modules =
+    poc.kaggle_worker.web.app
+    poc.kaggle_worker.web.bench_api
+    poc.kaggle_worker.web.browser_api
+    poc.kaggle_worker.web.chat_api
+    poc.kaggle_worker.web.connect_api
+    poc.kaggle_worker.web.environments_api
+    poc.kaggle_worker.web.knowledge_api
+    poc.kaggle_worker.web.monitor_api
+    poc.kaggle_worker.web.overview_api
+    poc.kaggle_worker.web.schedules_api
+    poc.kaggle_worker.web.secretary_api
+    poc.kaggle_worker.web.settings_api
+    poc.kaggle_worker.web.workers_api
+    poc.kaggle_worker.web.workspace_api
+broken_contract_guidance =
+    Store giữ trạng thái/DB, không biết gì về HTTP: router gọi store, không bao
+    giờ ngược lại. Cần một thứ từ router thì thứ đó thuộc về store hoặc helper
+    dùng chung — chuyển nó xuống, đừng mở chiều ngược lại.
+
+# C2: router không import TRỰC TIẾP router khác. Mỗi trang tự đứng một mình;
+# `app.py` (composition root) là chỗ duy nhất nối các router lại với nhau.
+# Căn cứ: grep `*_api.py` — không có import thật nào giữa các router.
+# Chỉ kiểm trực tiếp (xem đầu file): bắc cầu thì 6 router chạm tới router khác
+# qua R2 (`app.py`) và R3 (core), nên chưa khóa bắc cầu ở đây.
+[importlinter:contract:router-khong-import-router]
+name = router không import router khác
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    poc.kaggle_worker.web.bench_api
+    poc.kaggle_worker.web.browser_api
+    poc.kaggle_worker.web.chat_api
+    poc.kaggle_worker.web.connect_api
+    poc.kaggle_worker.web.environments_api
+    poc.kaggle_worker.web.knowledge_api
+    poc.kaggle_worker.web.monitor_api
+    poc.kaggle_worker.web.overview_api
+    poc.kaggle_worker.web.schedules_api
+    poc.kaggle_worker.web.secretary_api
+    poc.kaggle_worker.web.settings_api
+    poc.kaggle_worker.web.workers_api
+    poc.kaggle_worker.web.workspace_api
+forbidden_modules =
+    poc.kaggle_worker.web.bench_api
+    poc.kaggle_worker.web.browser_api
+    poc.kaggle_worker.web.chat_api
+    poc.kaggle_worker.web.connect_api
+    poc.kaggle_worker.web.environments_api
+    poc.kaggle_worker.web.knowledge_api
+    poc.kaggle_worker.web.monitor_api
+    poc.kaggle_worker.web.overview_api
+    poc.kaggle_worker.web.schedules_api
+    poc.kaggle_worker.web.secretary_api
+    poc.kaggle_worker.web.settings_api
+    poc.kaggle_worker.web.workers_api
+    poc.kaggle_worker.web.workspace_api
+broken_contract_guidance =
+    Router của trang này không dùng router của trang khác: cần logic dùng chung
+    thì đặt ở store/helper của trang đó hoặc module dùng chung, rồi cả hai
+    router cùng import nó. Nối trang với trang là việc của app.py.
+
+# C3: router chỉ import TRỰC TIẾP store của chính trang mình (mỗi trang một cặp
+# router/store). `ignore_imports` là allowlist cho đúng cặp đó — import store
+# của trang khác vẫn bị cấm. `unmatched_ignore_imports_alerting = warn`: một
+# cặp trong allowlist mà không còn khớp (router bỏ store của mình) thì báo
+# warn, hợp đồng không tự lỏng ra.
+# Căn cứ: grep `*_api.py` — bench/browser/chat/connect/environments/knowledge/
+# monitor/overview/settings_api đều chỉ import đúng store cùng tên; 4 router
+# còn lại (schedules/secretary/workers_api/workspace) không import store nào.
+# Trang Connect có HAI module router (legacy `web/connect.py` — route Gói 5,
+# mount ở `app.py` — và mới `web/connect_api.py`) cùng dùng một store
+# `connect_store`; `connect.py` dùng store ở `connect.py:249` (lazy, trong hàm
+# xóa). Chỉ kiểm trực tiếp (xem đầu file): bắc cầu thì 7 router chạm tới
+# `workers_store` qua R1 (`workers.py`), nên chưa khóa bắc cầu ở đây.
+[importlinter:contract:router-chi-import-store-cua-minh]
+name = router chỉ import store của chính trang mình
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    poc.kaggle_worker.web.bench_api
+    poc.kaggle_worker.web.browser_api
+    poc.kaggle_worker.web.chat_api
+    poc.kaggle_worker.web.connect_api
+    poc.kaggle_worker.web.environments_api
+    poc.kaggle_worker.web.knowledge_api
+    poc.kaggle_worker.web.monitor_api
+    poc.kaggle_worker.web.overview_api
+    poc.kaggle_worker.web.settings_api
+forbidden_modules =
+    poc.kaggle_worker.web.bench_store
+    poc.kaggle_worker.web.browser_store
+    poc.kaggle_worker.web.chat_store
+    poc.kaggle_worker.web.connect_store
+    poc.kaggle_worker.web.environments_store
+    poc.kaggle_worker.web.knowledge_store
+    poc.kaggle_worker.web.monitor_store
+    poc.kaggle_worker.web.overview_store
+    poc.kaggle_worker.web.settings_store
+    poc.kaggle_worker.web.workers_store
+unmatched_ignore_imports_alerting = warn
+ignore_imports =
+    poc.kaggle_worker.web.bench_api -> poc.kaggle_worker.web.bench_store
+    poc.kaggle_worker.web.browser_api -> poc.kaggle_worker.web.browser_store
+    poc.kaggle_worker.web.chat_api -> poc.kaggle_worker.web.chat_store
+    poc.kaggle_worker.web.connect_api -> poc.kaggle_worker.web.connect_store
+    poc.kaggle_worker.web.environments_api -> poc.kaggle_worker.web.environments_store
+    poc.kaggle_worker.web.knowledge_api -> poc.kaggle_worker.web.knowledge_store
+    poc.kaggle_worker.web.monitor_api -> poc.kaggle_worker.web.monitor_store
+    poc.kaggle_worker.web.overview_api -> poc.kaggle_worker.web.overview_store
+    poc.kaggle_worker.web.settings_api -> poc.kaggle_worker.web.settings_store
+broken_contract_guidance =
+    Mỗi trang có đúng một cặp router/store của mình. Router cần trạng thái của
+    trang khác thì đọc qua store của mình hoặc qua helper dùng chung — không
+    import thẳng store của trang khác.
+
+# C4: store không import TRỰC TIẾP FastAPI — tầng trạng thái/DB không phụ thuộc
+# framework HTTP, gọi được từ CLI/job/test mà không cần app.
+# Căn cứ: grep `from fastapi|import fastapi` trong `web/` — chỉ `app.py`, các
+# `*_api.py` và 3 module legacy (`connect.py`, `monitor.py`,
+# `monitor_alerts.py`) import FastAPI; không `*_store.py` nào import nó.
+# Chỉ kiểm trực tiếp (xem đầu file): bắc cầu thì `chat_store` chạm tới FastAPI
+# qua R3, nên chưa khóa bắc cầu ở đây.
+[importlinter:contract:store-khong-import-fastapi]
+name = store không import FastAPI
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    poc.kaggle_worker.web.bench_store
+    poc.kaggle_worker.web.browser_store
+    poc.kaggle_worker.web.chat_store
+    poc.kaggle_worker.web.connect_store
+    poc.kaggle_worker.web.environments_store
+    poc.kaggle_worker.web.knowledge_store
+    poc.kaggle_worker.web.monitor_store
+    poc.kaggle_worker.web.overview_store
+    poc.kaggle_worker.web.settings_store
+    poc.kaggle_worker.web.workers_store
+forbidden_modules =
+    fastapi
+broken_contract_guidance =
+    Store là code thuần (DB/file/tính toán), không dùng FastAPI: cần Request,
+    Response hay HTTPException thì xử lý ở router rồi truyền giá trị thuần
+    xuống store.

@@ -4,7 +4,17 @@ import * as THREE from 'three'
 
 export type Line = { text: string; color?: string; bold?: boolean; size?: number }
 /** `dark`: chế độ của nền nhãn — quyết định màu chữ mặc định của dòng không ghi `color` (sáng: chữ đậm, tối: chữ sáng). */
-export type LabelStyle = { bg?: string; border?: string; pad?: number; maxWidth?: number; radius?: number; dark?: boolean }
+export type LabelStyle = {
+  bg?: string
+  border?: string
+  pad?: number
+  maxWidth?: number
+  radius?: number
+  dark?: boolean
+  /** Progress bar at the bottom of the label (quota used/max). `fraction` is
+   *  clamped to 0..1; `text` (e.g. "12,5 / 30 GPU-giờ") sits under the bar. */
+  bar?: { fraction: number; color?: string; text?: string }
+}
 
 const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
 
@@ -47,8 +57,23 @@ export function makeLabel(lines: Line[], style: LabelStyle = {}): THREE.Sprite {
     return ctx.measureText(t).width
   })
   const heights = lines.map((l) => (l.size ?? 15) * scale * 1.35)
-  canvas.width = Math.ceil(Math.max(...widths, 10) + pad * 2)
-  canvas.height = Math.ceil(heights.reduce((a, b) => a + b, 0) + pad * 1.6)
+  const bar = style.bar
+  const barText = bar?.text ?? ''
+  // The bar's text sits under the bar: its width must size the canvas too.
+  // Without it a quota line longer than the label lines ("0 / 30
+  // GPU-giờ/tuần" vs "kaggle-han") is drawn past the canvas edge and clipped
+  // on both sides — the bar itself fits, only its text overflows.
+  const barTextW = barText
+    ? (() => {
+        ctx.font = `400 ${12 * scale}px ${FONT}`
+        return ctx.measureText(barText).width
+      })()
+    : 0
+  const barH = bar ? 6 * scale : 0
+  const barTextH = barText ? 12 * scale * 1.35 : 0
+  const barGap = bar ? 6 * scale + (barText ? 2 * scale : 0) : 0
+  canvas.width = Math.ceil(Math.max(...widths, barTextW, 10) + pad * 2)
+  canvas.height = Math.ceil(heights.reduce((a, b) => a + b, 0) + pad * 1.6 + barH + barTextH + barGap)
   if (style.bg) {
     roundRect(ctx, 1, 1, canvas.width - 2, canvas.height - 2, (style.radius ?? 10) * scale)
     ctx.fillStyle = style.bg
@@ -68,6 +93,27 @@ export function makeLabel(lines: Line[], style: LabelStyle = {}): THREE.Sprite {
     ctx.fillText(texts[i], (canvas.width - widths[i]) / 2, y + (heights[i] - (l.size ?? 15) * scale) / 2.4)
     y += heights[i]
   })
+  if (bar) {
+    const frac = Math.min(1, Math.max(0, bar.fraction))
+    const bx = pad
+    const bw = canvas.width - pad * 2
+    const by = y + 3 * scale
+    roundRect(ctx, bx, by, bw, barH, barH / 2)
+    ctx.fillStyle = style.dark === false ? 'rgba(0,0,0,0.12)' : 'rgba(255,255,255,0.15)'
+    ctx.fill()
+    if (frac > 0) {
+      roundRect(ctx, bx, by, Math.max(barH, bw * frac), barH, barH / 2)
+      ctx.fillStyle = bar.color ?? '#6c6ce5'
+      ctx.fill()
+    }
+    if (barText) {
+      ctx.font = `400 ${12 * scale}px ${FONT}`
+      ctx.fillStyle = style.dark === false ? '#495057' : '#adb5bd'
+      ctx.textBaseline = 'top'
+      const tw = ctx.measureText(barText).width
+      ctx.fillText(barText, (canvas.width - tw) / 2, by + barH + 2 * scale)
+    }
+  }
   const texture = new THREE.CanvasTexture(canvas)
   texture.colorSpace = THREE.SRGBColorSpace
   texture.anisotropy = 4
