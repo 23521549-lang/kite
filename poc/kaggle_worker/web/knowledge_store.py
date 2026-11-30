@@ -339,13 +339,37 @@ class KnowledgeStore:
             rows = [r for r in rows if self.is_embeddable(r)]
         return rows
 
+    @staticmethod
+    def _chunk(row) -> dict:
+        return {"id": row.id, "file_id": row.file_id, "idx": row.idx, "heading": row.heading,
+                "heading_level": row.heading_level, "text": row.text,
+                "embedding_status": row.embedding_status, "updated_at": row.updated_at}
+
     def list_chunks(self, file_id: int) -> list[dict]:
         with self.engine.connect() as conn:
             rows = conn.execute(select(knowledge_chunks).where(knowledge_chunks.c.file_id == file_id)
                                 .order_by(knowledge_chunks.c.idx)).all()
-        return [{"id": r.id, "file_id": r.file_id, "idx": r.idx, "heading": r.heading,
-                 "heading_level": r.heading_level, "text": r.text,
-                 "embedding_status": r.embedding_status, "updated_at": r.updated_at} for r in rows]
+        return [self._chunk(r) for r in rows]
+
+    def list_chunks_for_files(self, file_ids: list[int]) -> dict[int, list[dict]]:
+        """Chunk của nhiều file trong MỘT câu SQL (chống N+1 ở search).
+
+        ``list_chunks`` gọi riêng từng file: một lần search trên N file chạy
+        N+1 câu SQL. Hàm này lấy hết chunk của các file cho trước bằng một
+        ``WHERE file_id IN (...)``, giữ đúng thứ tự (file_id, idx) để caller
+        nhóm lại theo thứ tự file đã có mà không đổi kết quả.
+        """
+        if not file_ids:
+            return {}
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(knowledge_chunks)
+                                .where(knowledge_chunks.c.file_id.in_(file_ids))
+                                .order_by(knowledge_chunks.c.file_id,
+                                          knowledge_chunks.c.idx)).all()
+        grouped: dict[int, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(row.file_id, []).append(self._chunk(row))
+        return grouped
 
     @staticmethod
     def is_expired(file_row: dict, now: float | None = None) -> bool:

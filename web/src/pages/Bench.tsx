@@ -9,13 +9,11 @@ import {
   SET_KITE,
   SET_NAME_VI,
   createBenchSet,
-  dreyfusLevel,
   firstIdleKaggleWorker,
   formatPct,
   inferSuiteFromFile,
   listWorkers,
   loadBenchPage,
-  overallFromAxes,
   runBenchSet,
   type BenchHistoryEntry,
   type BenchSet,
@@ -163,8 +161,12 @@ export default function Bench() {
   const latestKite = entries.find((e) => e.result.kind === 'kite')
   const latest = entries[0] ?? null
   const latestAxes = latestKite?.result.kind === 'kite' ? latestKite.result.axes : null
-  const latestOverall = latestAxes ? overallFromAxes(latestAxes) : null
-  const latestLevel = dreyfusLevel(latestOverall)
+  // Điểm tổng + cấp độ lấy thẳng từ tem criteria của BE (cùng giá trị dòng
+  // lịch sử của lần chạy đó hiện) — không tính lại từ 8 trục ở FE: tính lại
+  // bằng float đã lệch 0,1 và lật cấp độ ở biên (vd trung bình đúng 19,95
+  // thành 19,9 L1 thay vì 20,0 L2).
+  const latestOverall = latestKite?.result.kind === 'kite' ? latestKite.result.overall : null
+  const latestLevel = latestKite?.result.kind === 'kite' ? latestKite.result.level : null
   const kaggleWorker = workers.data ? firstIdleKaggleWorker(workers.data.workers) : null
 
   function kindLabel(set: BenchSet): string {
@@ -509,6 +511,7 @@ export default function Bench() {
                       placeholder="https://github.com/… / https://huggingface.co/…"
                       value={addUrl}
                       onChange={(e) => setAddUrl(e.currentTarget.value)}
+                      required
                     />
                     {addBusy ? <Progress size="sm" striped animated value={100} /> : null}
                     {addBusy ? (

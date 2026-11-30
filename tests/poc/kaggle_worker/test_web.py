@@ -443,6 +443,18 @@ def test_adding_an_api_worker_keeps_its_key_in_a_private_file_and_out_of_answers
                                                                     "worker_add", "worker_add"]
 
 
+def test_unknown_worker_patch_and_delete_are_404_not_400(site):
+    """Lane E9: PATCH/DELETE /api/workers/{id la} -> 404, nhu start/stop (worker_kind)
+    va nhu DELETE /api/repos/{id la}; khong phai 400 cua ConfigError."""
+    headers = signed_in(site)
+    assert site["client"].patch("/api/workers/worker-khong-ton-tai", headers=headers,
+                                json={"daily_cap": 1}).status_code == 404
+    assert site["client"].delete("/api/workers/worker-khong-ton-tai", headers=headers).status_code == 404
+    # Truong khong sua duoc tren worker CO that van 400 (khong bi doi thanh 404).
+    assert site["client"].patch("/api/workers/kaggle-han", headers=headers,
+                                json={"owner": "x"}).status_code == 400
+
+
 def test_a_new_kaggle_worker_gets_a_token_to_paste_into_kaggle_secrets(site):
     headers = signed_in(site)
     added = site["client"].post("/api/workers", headers=headers, json={

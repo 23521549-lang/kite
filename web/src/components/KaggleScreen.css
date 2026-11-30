@@ -173,9 +173,14 @@
   justify-content: center;
 }
 
+/* Gốc scale ở giữa-trên (không phải trái-trên): hộp layout rộng bằng khung
+   gốc (1280px) được flex căn giữa trong viewport, nên scale quanh góc trái
+   đẩy ảnh đã thu nhỏ lệch trái đúng nửa phần thừa — ở 768px canvas bắt đầu
+   ở x=-224 thay vì mép trái khung, 24% màn hình từ xa bị cắt. Gốc giữa-trên
+   giữ tâm ảnh trùng tâm khung (dọc vẫn bám mép trên nhờ flex-start). */
 .kite-browser__canvas-wrap {
   flex: none;
-  transform-origin: top left;
+  transform-origin: top center;
   line-height: 0;
 }
 

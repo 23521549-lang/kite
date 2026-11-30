@@ -274,6 +274,10 @@ def _redact_confirmation_code(value: Any) -> Any:
     return value
 
 
+UPDATE_PLAN_TTL_SECONDS = 600  # ke hoach cap nhat chi de hien thi: `update.plan` chay `git fetch`
+# (~2,4s) nen GET /api/system/update cache lai trong TTL, khong fetch moi lan mo trang Cai dat.
+
+
 class KiteOps:
     """What the MCP tools do. Temporal connection and gateway status are injectable for tests."""
 
@@ -310,6 +314,7 @@ class KiteOps:
         self.kite_command = list(kite_command or [sys.executable, "-m", "poc.kaggle_worker.cli",
                                                   "--config", str(self.config_path)])
         self._sleep = sleep
+        self._update_plan_cache: tuple[dict, float] | None = None  # (report, clock) cua update_kite(False)
 
     async def logged(self, tool: str, method: Callable[..., Awaitable[Any]], *args, **kwargs):
         """Call a tool and record it in journal/actions.jsonl: arguments, result or error, seconds."""
@@ -1917,9 +1922,13 @@ class KiteOps:
         from . import stack, update
 
         if not confirm:
+            cached = self._update_plan_cache
+            if cached is not None and self.clock() - cached[1] < UPDATE_PLAN_TTL_SECONDS:
+                return {**cached[0], "confirm_needed": bool(cached[0].get("behind"))}
             report = await asyncio.to_thread(stack.update_plan if stack.in_compose() else update.plan)
             if not report.get("error"):
                 report["confirm_needed"] = bool(report["behind"])
+                self._update_plan_cache = (dict(report), self.clock())
             return report
         running = [t["task_id"] for t in self._recent_tasks() if t["state"] == "LEASED"]
         if running:

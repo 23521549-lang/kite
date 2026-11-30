@@ -250,6 +250,7 @@ function NewTask({ opened, onClose, onCreated }: { opened: boolean; onClose: () 
           searchable
           clearable
           nothingFoundMessage={t('tasks.new.repo-nothing-found')}
+          required
           onSearchChange={(q) => {
             if (q.startsWith('/') && !options.some((o) => o.value === q)) setRepo(q)
           }}
@@ -261,6 +262,7 @@ function NewTask({ opened, onClose, onCreated }: { opened: boolean; onClose: () 
           minRows={4}
           value={goal}
           onChange={(e) => setGoal(e.currentTarget.value)}
+          required
         />
         <Group grow>
           <Select label={t('tasks.new.type')} data={TASK_TYPE_OPTIONS} value={taskType} onChange={(v) => setTaskType(v ?? 'coding')} allowDeselect={false} />

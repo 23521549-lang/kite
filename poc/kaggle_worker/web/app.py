@@ -790,7 +790,15 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
     async def edit_worker(worker_id: str, request: Request):
         session = auth(request)
         body = await _json(request)
-        report = wk.update_worker(ctx.config_path, worker_id, body, sealer=ctx.sealer)
+        try:
+            report = wk.update_worker(ctx.config_path, worker_id, body, sealer=ctx.sealer)
+        except ConfigError as exc:
+            # Worker khong ton tai la 404, nhu start/stop (worker_kind) va nhu
+            # DELETE /api/repos/{id la}; cac ConfigError khac (truong khong sua
+            # duoc, ...) van 400.
+            if str(exc).startswith("không có worker "):
+                raise HTTPException(404, str(exc)) from exc
+            raise
         audit(session, "worker_update", worker_id, True,
               {"fields": [k for k in body if k not in wk.SECRET_FIELDS],
                "keys_changed": [k for k in body if k in wk.SECRET_FIELDS]})
@@ -799,7 +807,12 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
     @app.delete("/api/workers/{worker_id}")
     async def delete_worker(worker_id: str, request: Request):
         session = auth(request)
-        report = wk.remove_worker(ctx.config_path, worker_id)
+        try:
+            report = wk.remove_worker(ctx.config_path, worker_id)
+        except ConfigError as exc:
+            if str(exc).startswith("không có worker "):
+                raise HTTPException(404, str(exc)) from exc
+            raise
         audit(session, "worker_remove", worker_id)
         return report
 
@@ -1752,7 +1765,12 @@ def create_app(ctx: WebContext, *, start_scheduler: bool = False) -> FastAPI:
 
         try:
             token = (await ctx.gateway("GET", "/kite/browser/token", None))["token"]
-        except (GatewayDown, KeyError):
+        except (GatewayDown, KeyError, ValueError):
+            # ValueError: the gateway answered with an error (its browser was never opened, so
+            # /kite/browser/token 404s) — same "no screen to show" as a down gateway, not a crash.
+            # Accept first, then close with 4502: closing before accept makes uvicorn answer the
+            # handshake with HTTP 403, which the browser logs as a console error on the tab.
+            await websocket.accept()
             await websocket.close(code=4502)
             return
         await websocket.accept()

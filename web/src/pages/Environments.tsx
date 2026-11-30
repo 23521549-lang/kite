@@ -849,6 +849,7 @@ function PatModal({
           description="Mỗi môi trường một PAT riêng, chỉ quyền đọc nội dung repo đó. PAT đã lưu không bao giờ hiển thị lại."
           value={pat}
           onChange={(e) => setPat(e.currentTarget.value)}
+          required
         />
         <Group gap="xs">
           <Button

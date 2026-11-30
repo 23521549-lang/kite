@@ -290,6 +290,7 @@ function KaggleFields({
         value={values.kaggle_api_token ?? ''}
         onChange={(e) => set('kaggle_api_token')(e.currentTarget.value)}
         autoComplete="off"
+        required={!editing}
       />
       <NumberInput
         label="Tự tắt sau (phút)"
@@ -678,6 +679,12 @@ export default function WorkerForm({ mode, workerId }: { mode: 'new' | 'edit'; w
         return null
       }
     }
+    if (kind === 'api' && preset?.type === 'anthropic') {
+      if (!String(values.api_key ?? '').trim()) {
+        setFormError('Anthropic cần API key.')
+        return null
+      }
+    }
     if (kind === 'api' || kind === 'runpod' || kind === 'muse') {
       if (!String(values.model ?? '').trim()) {
         setFormError('Cần một model.')
@@ -695,6 +702,10 @@ export default function WorkerForm({ mode, workerId }: { mode: 'new' | 'edit'; w
       }
       if (!String(values.pod_id ?? '').trim()) {
         setFormError('Cần Pod ID.')
+        return null
+      }
+      if (!String(values.api_key ?? '').trim()) {
+        setFormError('Model server trên pod cần API key.')
         return null
       }
     }
@@ -1009,6 +1020,7 @@ export default function WorkerForm({ mode, workerId }: { mode: 'new' | 'edit'; w
                   <PasswordInput
                     label="API key"
                     placeholder={mode === 'edit' ? 'Để trống để giữ key cũ' : undefined}
+                    required={mode === 'new' && preset?.type === 'anthropic'}
                     value={values.api_key ?? ''}
                     onChange={(e) => set('api_key')(e.currentTarget.value)}
                     autoComplete="off"
@@ -1047,8 +1059,9 @@ export default function WorkerForm({ mode, workerId }: { mode: 'new' | 'edit'; w
                   )}
                   <PasswordInput
                     label="API key của model server trên pod"
-                    description="Khóa để gọi model server đang chạy trên pod (nếu pod yêu cầu)."
+                    description="Khóa để gọi model server đang chạy trên pod."
                     placeholder={mode === 'edit' ? 'Để trống để giữ key cũ' : undefined}
+                    required={mode === 'new'}
                     value={values.api_key ?? ''}
                     onChange={(e) => set('api_key')(e.currentTarget.value)}
                     autoComplete="off"

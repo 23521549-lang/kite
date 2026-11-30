@@ -110,16 +110,17 @@ function Account() {
   return (
     <Section title={`Tài khoản${me?.username ? ` — ${me.username}` : ''}`}>
       <Stack gap="xs">
-        <PasswordInput label={t('settings.account.current')} value={current} onChange={(e) => setCurrent(e.currentTarget.value)} autoComplete="current-password" />
-        <PasswordInput label={t('settings.account.new')} value={next} onChange={(e) => setNext(e.currentTarget.value)} autoComplete="new-password" />
+        <PasswordInput label={t('settings.account.current')} value={current} onChange={(e) => setCurrent(e.currentTarget.value)} autoComplete="current-password" required />
+        <PasswordInput label={t('settings.account.new')} value={next} onChange={(e) => setNext(e.currentTarget.value)} autoComplete="new-password" required />
         <PasswordInput
           label={t('settings.account.again')}
           value={again}
           onChange={(e) => setAgain(e.currentTarget.value)}
           error={again && again !== next ? t('settings.account.mismatch') : undefined}
           autoComplete="new-password"
+          required
         />
-        <TextInput label={t('settings.account.code')} value={code} onChange={(e) => setCode(e.currentTarget.value)} inputMode="numeric" maxLength={6} />
+        <TextInput label={t('settings.account.code')} value={code} onChange={(e) => setCode(e.currentTarget.value)} inputMode="numeric" maxLength={6} required />
         <Group>
           <Button
             disabled={!current || next.length < 12 || next !== again || code.length !== 6}
@@ -240,8 +241,8 @@ function TwoFactor() {
       ) : null}
       {!pending ? (
         <Stack gap="xs">
-          <PasswordInput label={t('settings.totp.password')} value={password} onChange={(e) => setPassword(e.currentTarget.value)} />
-          <TextInput label={t('settings.totp.current-code')} value={code} onChange={(e) => setCode(e.currentTarget.value)} maxLength={6} inputMode="numeric" />
+          <PasswordInput label={t('settings.totp.password')} value={password} onChange={(e) => setPassword(e.currentTarget.value)} required />
+          <TextInput label={t('settings.totp.current-code')} value={code} onChange={(e) => setCode(e.currentTarget.value)} maxLength={6} inputMode="numeric" required />
           <Group>
             <Button
               variant="light"
@@ -290,7 +291,7 @@ function TwoFactor() {
               )}
             </CopyButton>
           </Group>
-          <TextInput label={t('settings.totp.new-code')} value={confirmCode} onChange={(e) => setConfirmCode(e.currentTarget.value)} maxLength={6} inputMode="numeric" />
+          <TextInput label={t('settings.totp.new-code')} value={confirmCode} onChange={(e) => setConfirmCode(e.currentTarget.value)} maxLength={6} inputMode="numeric" required />
           <Group>
             <Button
               disabled={confirmCode.length !== 6}
@@ -391,6 +392,7 @@ function Notifications() {
             placeholder="https://ntfy.sh/kite-..."
             value={ntfyUrl}
             onChange={(e) => setNtfyUrl(e.currentTarget.value)}
+            required
           />
           <Group>
             <Button

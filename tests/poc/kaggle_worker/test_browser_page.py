@@ -533,6 +533,54 @@ def test_web_browser_websocket_reports_a_down_gateway(site):
             ws.receive_text()                                    # the server closes with 4502
 
 
+class UnconfiguredBrowserGateway:
+    """A gateway whose browser was never opened: ``GET /kite/browser/token`` answers 404, so the
+    real ``ctx.gateway()`` raises ``ValueError`` — exactly what the live gateway does
+    (``gateway.py:1007-1008``). Y1 found it on the real stack: the web proxy did not catch that
+    error, died mid-handshake, and the Browser tab logged a console error."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, method, path, body):
+        if path == "/kite/browser/token":
+            raise ValueError("Kite's browser is not configured")
+        return await self.inner(method, path, body)
+
+
+def test_web_browser_websocket_reports_an_unconfigured_browser(site):
+    """The live gateway 404s /kite/browser/token when no browser session exists; the proxy must
+    still close with 4502 (like the down-gateway case), not die mid-handshake — the browser
+    reports a mid-handshake death as a failed WebSocket handshake (console error on the tab)."""
+    from starlette.testclient import WebSocketDenialResponse
+    from starlette.websockets import WebSocketDisconnect
+
+    from poc.kaggle_worker.web import security as sec
+    from poc.kaggle_worker.web.app import WebContext, create_app
+
+    ctx = WebContext(site["path"] / "config.json", site["store"],
+                     sec.Sealer(site["path"] / "secrets" / "web_key"),
+                     ops_factory=lambda _config: site["ops"],
+                     gateway=UnconfiguredBrowserGateway(site["gateway"]),
+                     clock=lambda: site["clock"]["now"], events_every=0.05)
+    client = FastAPIClient(create_app(ctx), base_url="https://testserver")
+    response = login({"client": client, "clock": site["clock"]})
+    assert response.status_code == 200, response.text
+    cookie = response.headers["set-cookie"].split(";")[0]
+    try:
+        with client.websocket_connect("/api/browser/ws", headers={"origin": "https://testserver",
+                                                                  "cookie": cookie}) as ws:
+            ws.receive_text()                                    # the server closes with 4502
+    except WebSocketDisconnect as exc:
+        # A denial is an HTTP error mid-handshake (the bug): the browser logs it as a failed
+        # WebSocket handshake. A clean close carries code 4502.
+        assert not isinstance(exc, WebSocketDenialResponse), \
+            f"handshake denied with HTTP {exc.status_code}: {exc.text}"
+        assert exc.code == 4502
+    else:
+        pytest.fail("expected the server to close the socket with 4502")
+
+
 class FakeUpstream:
     """The gateway's screen socket, as the web proxy sees it: one status frame, then silence."""
 

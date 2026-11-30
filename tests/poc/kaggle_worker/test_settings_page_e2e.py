@@ -120,10 +120,15 @@ def _settle(page):
     page.wait_for_function("() => window.__kiteSettled()", polling="raf", timeout=15_000)
 
 
-def _confirm_dialog(page, confirm_name: str):
-    """Bấm nút xác nhận trong modal đang mở (phân biệt với nút mở modal ngoài trang)."""
-    dialog = page.get_by_role("dialog")
+def _confirm_dialog(page, confirm_name: str, dialog_name: str):
+    """Bấm nút xác nhận trong modal có tên dialog_name, rồi chờ modal đó
+    unmount hẳn. Mantine Modal giữ node trong DOM ~100–200 ms lúc chạy exit
+    transition sau khi đóng — không chờ detach thì dialog bước sau mở ra trong
+    lúc dialog cũ còn đó, `get_by_role("dialog")` không scope sẽ gặp strict
+    mode violation (2 dialog). Sửa ở test, không đụng code sản phẩm."""
+    dialog = page.get_by_role("dialog", name=dialog_name)
     dialog.get_by_role("button", name=confirm_name, exact=True).click()
+    expect(dialog).to_have_count(0, timeout=5_000)
 
 
 def test_settings_restored_items(server):
@@ -164,23 +169,23 @@ def test_settings_restored_items(server):
 
             # (1) Đăng xuất nơi khác: xác nhận -> toast, phiên hiện tại vẫn còn.
             page.get_by_role("button", name="Đăng xuất nơi khác").click()
-            expect(page.get_by_role("dialog")).to_contain_text("Đăng xuất mọi trình duyệt khác?")
-            _confirm_dialog(page, "Đăng xuất")
+            expect(page.get_by_role("dialog", name="Đăng xuất mọi trình duyệt khác?")).to_contain_text("Đăng xuất mọi trình duyệt khác?")
+            _confirm_dialog(page, "Đăng xuất", "Đăng xuất mọi trình duyệt khác?")
             expect(page.get_by_text("Đã đăng xuất các nơi khác")).to_be_visible(timeout=5_000)
             _settle(page)
 
             # (2) Cập nhật Kite: xác nhận -> kết quả chạy cập nhật hiện ra.
             page.get_by_role("button", name="Cập nhật", exact=True).click()
-            expect(page.get_by_role("dialog")).to_contain_text("Cập nhật Kite?")
-            _confirm_dialog(page, "Cập nhật")
+            expect(page.get_by_role("dialog", name="Cập nhật Kite?")).to_contain_text("Cập nhật Kite?")
+            _confirm_dialog(page, "Cập nhật", "Cập nhật Kite?")
             expect(page.get_by_text("Kite đang kéo code, chạy test rồi khởi động lại", exact=True)).to_be_visible(timeout=5_000)
             expect(page.get_by_text("/tmp/update.log")).to_be_visible()
             _settle(page)
 
             # (3) Dọn ổ đĩa: xác nhận -> toast "Đã dọn".
             page.get_by_role("button", name="Dọn", exact=True).click()
-            expect(page.get_by_role("dialog")).to_contain_text("Xóa các bản sao repo")
-            _confirm_dialog(page, "Dọn")
+            expect(page.get_by_role("dialog", name="Xóa các bản sao repo")).to_contain_text("Xóa các bản sao repo")
+            _confirm_dialog(page, "Dọn", "Xóa các bản sao repo")
             expect(page.get_by_text("Đã dọn")).to_be_visible(timeout=5_000)
             _settle(page)
 
@@ -188,12 +193,12 @@ def test_settings_restored_items(server):
             # đầu BE trả 409 -> UI hiện nút "bất chấp"; bấm bất chấp -> restart
             # thật qua ctx.restart, toast thành công.
             page.get_by_role("button", name="Khởi động lại kite-workflow-worker").click()
-            expect(page.get_by_role("dialog")).to_contain_text("Khởi động lại kite-workflow-worker?")
-            _confirm_dialog(page, "Khởi động lại")
+            expect(page.get_by_role("dialog", name="Khởi động lại kite-workflow-worker?")).to_contain_text("Khởi động lại kite-workflow-worker?")
+            _confirm_dialog(page, "Khởi động lại", "Khởi động lại kite-workflow-worker?")
             expect(page.get_by_text("Đang có task chạy", exact=True)).to_be_visible(timeout=5_000)
             page.get_by_role("button", name="Khởi động lại kite-workflow-worker bất chấp").click()
-            expect(page.get_by_role("dialog")).to_contain_text("bất chấp?")
-            _confirm_dialog(page, "Khởi động lại bất chấp")
+            expect(page.get_by_role("dialog", name="bất chấp?")).to_contain_text("bất chấp?")
+            _confirm_dialog(page, "Khởi động lại bất chấp", "bất chấp?")
             expect(page.get_by_text("Đã khởi động lại")).to_be_visible(timeout=5_000)
         finally:
             browser.close()

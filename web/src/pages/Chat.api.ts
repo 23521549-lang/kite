@@ -280,7 +280,13 @@ export const LAYOUT_KEYS = {
 } as const
 
 export function loadNumber(key: string, fallback: number, min: number, max: number): number {
-  const raw = Number(localStorage.getItem(key))
+  // Key chưa có thì localStorage.getItem trả null — Number(null) là 0
+  // (finite) nên phải kiểm null trước, nếu không giá trị luôn bị kẹp về
+  // min và fallback không bao giờ được dùng (khung phải 260 thay vì 326,
+  // cột lịch sử 200 thay vì 270).
+  const stored = localStorage.getItem(key)
+  if (stored === null) return fallback
+  const raw = Number(stored)
   if (!Number.isFinite(raw)) return fallback
   return Math.min(max, Math.max(min, raw))
 }

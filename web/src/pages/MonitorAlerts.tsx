@@ -116,6 +116,7 @@ export default function MonitorAlerts() {
             value={workerId}
             onChange={setWorkerId}
             w={220}
+            required
           />
           <Select
             label={t('monitor.alerts.metric')}
@@ -133,6 +134,7 @@ export default function MonitorAlerts() {
             decimalScale={2}
             allowNegative={false}
             w={180}
+            required
           />
           <Button onClick={save} disabled={!workerId || threshold === ''}>
             {t('monitor.alerts.save')}

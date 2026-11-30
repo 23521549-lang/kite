@@ -3,6 +3,9 @@
 // trạng thái, bấm node xem chi tiết.
 import { STATUS_COLOR, type ServiceEdge, type ServiceIcon, type ServiceNode } from './Monitor.api'
 
+// Cao 640 (khong phai 600): nhan cua node thap nhat ("Trinh duyet Kaggle",
+// z=5.8 -> tam y=566.8, nhan o y=610.8 + chu ~13) phai nam tron trong
+// viewBox — voi 600 nhan nay bi cat mat (C9-1, 30/11/2026).
 const LINK = '#6c6ce5'
 // Tọa độ bản đồ (x, z) → SVG: x * 46 + 330, z * 46 + 300.
 const SX = 46
@@ -106,7 +109,7 @@ export default function MonitorMap2D({
 }) {
   const byId = new Map(services.map((s) => [s.id, s]))
   return (
-    <svg viewBox="0 0 660 600" className="monitor-map-2d" role="group" aria-label="Bản đồ sức khỏe hệ thống 2D">
+    <svg viewBox="0 0 660 640" className="monitor-map-2d" role="group" aria-label="Bản đồ sức khỏe hệ thống 2D">
       {edges.map((edge, i) => {
         const a = byId.get(edge.from)
         const b = byId.get(edge.to)

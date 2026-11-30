@@ -163,7 +163,9 @@ export default function Monitor() {
                       <Table.Td>
                         <Text size="sm">{r.threshold}</Text>
                       </Table.Td>
-                      <Table.Td>
+                      {/* Cột trạng thái cần đủ chỗ cho nhãn dài nhất ("Chưa đặt ngưỡng",
+                          118px): hẹp hơn là badge bị cắt bằng dấu … ở 768px. */}
+                      <Table.Td style={{ minWidth: 150 }}>
                         <Badge color={THRESHOLD_STATE_COLOR[r.thresholdState]} variant="light">
                           {THRESHOLD_STATE_LABEL[r.thresholdState]}
                         </Badge>

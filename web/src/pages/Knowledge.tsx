@@ -676,6 +676,7 @@ function UploadDialog({
           clearable
           value={files}
           onChange={setFiles}
+          required
         />
         <Text size="xs" c="dimmed">
           Nạp nhiều file một lần. Máy chủ chuyển mỗi file sang Markdown rồi tách thành nhiều file .md,

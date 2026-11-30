@@ -155,10 +155,12 @@ export function ConfirmButton({
   askText,
   textLabel,
   textDefault = '',
+  textRequired = true,
   askCode,
   codeLabel,
   codePlaceholder,
   codeDefault = '',
+  codeRequired = true,
   color,
   ...props
 }: {
@@ -170,10 +172,12 @@ export function ConfirmButton({
   askText?: boolean
   textLabel?: string
   textDefault?: string
+  textRequired?: boolean
   askCode?: boolean
   codeLabel?: string
   codePlaceholder?: string
   codeDefault?: string
+  codeRequired?: boolean
 } & ButtonProps) {
   const t = useT()
   const [open, setOpen] = useState(false)
@@ -197,7 +201,7 @@ export function ConfirmButton({
         <Stack>
           {message ? <Box>{message}</Box> : null}
           {askText ? (
-            <Textarea label={textLabel} value={text} onChange={(e) => setText(e.currentTarget.value)} autosize minRows={2} />
+            <Textarea label={textLabel} value={text} onChange={(e) => setText(e.currentTarget.value)} autosize minRows={2} required={textRequired} />
           ) : null}
           {askCode ? (
             <TextInput
@@ -206,6 +210,7 @@ export function ConfirmButton({
               value={code}
               onChange={(e) => setCode(e.currentTarget.value)}
               autoComplete="off"
+              required={codeRequired}
               styles={{ input: { fontFamily: 'monospace' } }}
             />
           ) : null}

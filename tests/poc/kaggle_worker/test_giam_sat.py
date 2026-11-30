@@ -41,6 +41,7 @@ phụ thuộc state bẩn (fixture `site` xây app mới mỗi test, theo mẫu 
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 
 import pytest
@@ -320,6 +321,20 @@ def page_site(tmp_path):
     return _make_page_site(tmp_path)
 
 
+def _raw_temporal_down(tmp_path):
+    """Raw config như `_raw` mặc định, nhưng Temporal trỏ tới một cổng loopback
+    vừa bind rồi đóng — chắc chắn không gì nghe ở đó. Test khẳng định
+    temporal == "down" nên phải tự kiểm soát đầu đo, không được dựa vào việc
+    cổng 7233 tình cờ trống trên máy chạy test: server Temporal dùng chung của
+    các lane khác nghe ở 7233 làm test đỏ giả (P5, 30/11/2026)."""
+    raw = _raw(tmp_path, relay_caps={"daily_usd": 1, "monthly_usd": 10})
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    raw["temporal"] = {"endpoint": f"127.0.0.1:{port}", "task_queue": "q"}
+    return raw
+
+
 def _page(site, headers):
     response = site["client"].get("/api/monitor-page", headers=headers)
     assert response.status_code == 200, response.text
@@ -360,17 +375,18 @@ def test_monitor_page_shape_11_services_18_edges(page_site):
     assert payload["notes"] and any("14 ngày" in note for note in payload["notes"])
 
 
-def test_monitor_page_latency_ms_only_where_a_probe_answers(page_site):
+def test_monitor_page_latency_ms_only_where_a_probe_answers(tmp_path):
     """ms chỉ có ở dịch vụ có đầu đo trả thời gian: gateway (gọi /status có bấm giờ),
     web (đọc store có bấm giờ), postgres (chạy pg_isready có bấm giờ — kể cả khi
     unknown). Nhóm worker / trình duyệt / kho / ntfy không có đầu đo ms → null."""
+    page_site = _make_page_site(tmp_path, raw=_raw_temporal_down(tmp_path))
     headers = signed_in(page_site)
     payload = _page(page_site, headers)
     assert _service(payload, "gateway")["status"] == "ok"
     assert isinstance(_service(payload, "gateway")["latency_ms"], (int, float))
     assert _service(payload, "web")["status"] == "ok"
     assert isinstance(_service(payload, "web")["latency_ms"], (int, float))
-    assert _service(payload, "temporal")["status"] == "down"   # không gì nghe ở 7233 đây
+    assert _service(payload, "temporal")["status"] == "down"   # endpoint trỏ tới cổng loopback đóng
     assert _service(payload, "temporal")["latency_ms"] is None
     assert _service(payload, "postgres")["status"] == "unknown"
     assert isinstance(_service(payload, "postgres")["latency_ms"], (int, float))

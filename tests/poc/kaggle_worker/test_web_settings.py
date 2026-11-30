@@ -565,10 +565,12 @@ def test_e2e_settings_page_shows_four_sections_in_browser(tmp_path):
                 # Mở mục Tài khoản: form đổi mật khẩu hiện đủ 4 ô (mật khẩu hiện tại/mới/nhập lại/mã 2FA).
                 # exact=True: "Mật khẩu mới" là chuỗi con của "Nhập lại mật khẩu mới", "Mã 2FA" là
                 # chuỗi con của "Mã 2FA hiện tại" ở mục 2FA — không exact sẽ dính 2 ô.
-                assert page.get_by_label("Mật khẩu hiện tại", exact=True).is_visible()
-                assert page.get_by_label("Mật khẩu mới", exact=True).is_visible()
-                assert page.get_by_label("Nhập lại mật khẩu mới", exact=True).is_visible()
-                assert page.get_by_label("Mã 2FA", exact=True).is_visible()
+                # Nhãn có hậu tố " *" vì 4 ô này là required (Ua4, Settings.tsx): Mantine render
+                # dấu * bắt buộc vào trong <label> nên accessible name là "Mật khẩu hiện tại *".
+                assert page.get_by_label("Mật khẩu hiện tại *", exact=True).is_visible()
+                assert page.get_by_label("Mật khẩu mới *", exact=True).is_visible()
+                assert page.get_by_label("Nhập lại mật khẩu mới *", exact=True).is_visible()
+                assert page.get_by_label("Mã 2FA *", exact=True).is_visible()
                 assert page.get_by_role("button", name="Đổi mật khẩu", exact=True).is_disabled()
             finally:
                 browser.close()

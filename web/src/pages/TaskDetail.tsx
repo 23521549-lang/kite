@@ -249,6 +249,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
                 askText
                 textLabel={t('tasks.detail.good-reason')}
                 textDefault="ok"
+                textRequired={false}
                 confirmLabel={t('tasks.detail.record')}
                 onConfirm={(reason) => act('note', { verdict: 'good', reason }, t('tasks.detail.recorded'))}
               />

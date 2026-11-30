@@ -375,6 +375,7 @@ function Schedules() {
           placeholder={t('workspace.schedules.plan-path-ph')}
           value={planPath}
           onChange={(e) => setPlanPath(e.currentTarget.value)}
+          required
         />
         <Group gap="xs" align="flex-end">
           <SegmentedControl

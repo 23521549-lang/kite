@@ -12,6 +12,7 @@ router instance is the one answering.
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 
 import pytest
@@ -92,6 +93,20 @@ def site(tmp_path):
     return _make_site(tmp_path)
 
 
+def _raw_temporal_down(tmp_path):
+    """Raw config như `_raw` mặc định, nhưng Temporal trỏ tới một cổng loopback
+    vừa bind rồi đóng — chắc chắn không gì nghe ở đó. Test khẳng định
+    temporal == "down" nên phải tự kiểm soát đầu đo, không được dựa vào việc
+    cổng 7233 tình cờ trống trên máy chạy test: server Temporal dùng chung của
+    các lane khác nghe ở 7233 làm test đỏ giả (P5, 30/11/2026)."""
+    raw = _raw(tmp_path, relay_caps={"daily_usd": 1, "monthly_usd": 10})
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    raw["temporal"] = {"endpoint": f"127.0.0.1:{port}", "task_queue": "q"}
+    return raw
+
+
 def signed_in(site):
     response = site["client"].post("/api/auth/login", json={
         "username": "han", "password": PASSWORD, "code": _code(site["clock"])})
@@ -122,10 +137,11 @@ def test_payload_shape(site):
     assert payload["notes"]
 
 
-def test_health_from_real_probes(site):
-    """Gateway + web + knowledge answer; Temporal is down (nothing listens on
-    7233 here); Postgres is unknown (no direct probe from the web process);
+def test_health_from_real_probes(tmp_path):
+    """Gateway + web + knowledge answer; Temporal is down (endpoint trỏ tới
+    cổng loopback đóng — xem `_raw_temporal_down`); Postgres is unknown (no direct probe from the web process);
     sandbox is not configured (raw_config has no sandbox)."""
+    site = _make_site(tmp_path, raw=_raw_temporal_down(tmp_path))
     signed_in(site)
     payload = site["client"].get("/api/monitor-page").json()
     assert _service(payload, "gateway")["status"] == "ok"

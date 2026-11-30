@@ -1,6 +1,13 @@
 /* Wave 2 — scrollbar ẩn toàn cục: cuộn vẫn hoạt động, chỉ không hiện thanh cuộn. */
 * { scrollbar-width: none; }
 *::-webkit-scrollbar { display: none; width: 0; height: 0; }
+/* Mantine ScrollArea vẽ thumb riêng bằng div (.mantine-ScrollArea-scrollbar),
+   không phải scrollbar native nên `scrollbar-width: none` không ẩn được:
+   thumb hiện khi hover/scroll ở cột lịch sử Chat (C6, 30/11/2026). Ẩn luôn
+   khung thumb — viewport vẫn cuộn được bằng wheel/touch/phím. app.css nạp
+   sau @mantine/core/styles.css (main.tsx:8-10) nên quy tắc này thắng
+   `.m_c44ba933 { display: flex }` của Mantine mà không cần !important. */
+.mantine-ScrollArea-scrollbar { display: none; }
 .pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
 .md { font-size: 14.5px; line-height: 1.6; word-break: break-word; }

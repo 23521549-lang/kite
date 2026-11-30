@@ -843,7 +843,7 @@ function EmptyChat({
           }}
           onEnvsChanged={onEnvsChanged}
           trigger={
-            <Button variant="default" leftSection={<IconFolders size={16} />}>
+            <Button variant="default" leftSection={<IconFolders size={16} />} onClick={() => setPickerOpen((o) => !o)}>
               {pendingEnv === 'default' ? t('chat.environment-default') : (picked ? envDisplayName(picked) : pendingEnv)}
             </Button>
           }
@@ -1401,7 +1401,7 @@ function Composer({
             }}
             onEnvsChanged={onEnvsChanged}
             trigger={
-              <button type="button" className="chat-chip" disabled={envLocked} title={envLocked ? 'Môi trường đã khóa cho phiên này' : 'Chọn môi trường'}>
+              <button type="button" className="chat-chip" disabled={envLocked} onClick={() => setPickerOpen((o) => !o)} title={envLocked ? 'Môi trường đã khóa cho phiên này' : 'Chọn môi trường'}>
                 {envLocked ? <IconLock size={13} /> : <IconFolders size={13} />}
                 <span>{picked ? envDisplayName(picked) : isDefault ? t('chat.environment-default') : envId}</span>
                 {envLocked ? null : <IconChevronDown size={13} />}
@@ -1580,7 +1580,7 @@ function AddEnvironmentForm({ onAdded, onCancel }: { onAdded: (e: EnvironmentRow
       <Text fw={600} size="sm">
         {t('env.add-title')}
       </Text>
-      <TextInput label={t('env.form-name')} placeholder={t('env.form-name-ph')} value={name} onChange={(e) => setName(e.currentTarget.value)} />
+      <TextInput label={t('env.form-name')} placeholder={t('env.form-name-ph')} value={name} onChange={(e) => setName(e.currentTarget.value)} required />
       <Select
         label={t('env.form-kind')}
         data={[
@@ -1598,6 +1598,7 @@ function AddEnvironmentForm({ onAdded, onCancel }: { onAdded: (e: EnvironmentRow
         value={path}
         onChange={(e) => setPath(e.currentTarget.value)}
         leftSection={<IconFolder size={16} />}
+        required
       />
       {kind === 'github' ? (
         <TextInput
@@ -1861,7 +1862,7 @@ function AddPlanForm({ onDone, onCancel }: { onDone: () => void; onCancel: () =>
         <Text fw={600} size="sm">
           Thêm kế hoạch
         </Text>
-        <TextInput label="Tên kế hoạch" placeholder="vd: dọn inbox cuối tuần" value={name} onChange={(e) => setName(e.currentTarget.value)} />
+        <TextInput label="Tên kế hoạch" placeholder="vd: dọn inbox cuối tuần" value={name} onChange={(e) => setName(e.currentTarget.value)} required />
         <Textarea label="Nội dung (.md)" placeholder="Mục tiêu, các bước, tiêu chí xong…" autosize minRows={3} maxRows={8} value={content} onChange={(e) => setContent(e.currentTarget.value)} />
         <Text size="xs" fw={500}>
           Lịch chạy lặp

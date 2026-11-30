@@ -336,7 +336,7 @@ def test_a_rejected_patch_changes_nothing(site):
     before = snapshot(site)
     assert client.patch("/api/workers/groq", headers=headers, json={"owner": "x"}).status_code == 400
     assert client.patch("/api/workers/groq", headers=headers, json={"models": []}).status_code == 400
-    assert client.patch("/api/workers/nobody", headers=headers, json={"daily_cap": 1}).status_code == 400
+    assert client.patch("/api/workers/nobody", headers=headers, json={"daily_cap": 1}).status_code == 404  # lane E9: worker khong ton tai la 404, nhu start/stop/browser (worker_kind)
     assert_unchanged(site, before)
 
 
@@ -364,7 +364,7 @@ def test_delete_removes_the_worker_and_only_its_own_key_files(site):
     assert not (site["path"] / "secrets" / "api_key_rp-1").exists()
     assert not (site["path"] / "secrets" / "runpod_api_key_rp-1").exists()
     assert client.get("/api/workers").json()["workers"][0]["id"] == "kaggle-han"
-    assert client.delete("/api/workers/rp-1", headers=headers).status_code == 400   # xóa lần nữa: không có
+    assert client.delete("/api/workers/rp-1", headers=headers).status_code == 404   # lane E9: xoa lan nua: khong co -> 404
 
 
 def test_delete_keeps_a_key_file_shared_with_another_worker(tmp_path):

@@ -259,12 +259,20 @@ def _chunk_view(store_row: dict, chunk: dict) -> dict:
 
 def list_chunks(state_dir: str | Path, store: ks.KnowledgeStore,
                 file: str | None = None) -> list[dict]:
-    """Chunks of approved, still-valid files (pending content is never chunked)."""
+    """Chunks of approved, still-valid files (pending content is never chunked).
+
+    Chunk lấy trong một câu SQL cho hết các file (``list_chunks_for_files``):
+    bản cũ gọi ``store.list_chunks`` riêng từng file nên một lần search trên
+    N file chạy N+1 câu SQL. Thứ tự trả về không đổi: file theo rel_path,
+    chunk theo idx trong file.
+    """
+    rows = store.list_files(embeddable_only=True)
+    if file is not None:
+        rows = [row for row in rows if row["rel_path"] == file]
+    by_file = store.list_chunks_for_files([row["id"] for row in rows])
     entries: list[dict] = []
-    for row in store.list_files(embeddable_only=True):
-        if file is not None and row["rel_path"] != file:
-            continue
-        entries.extend(_chunk_view(row, chunk) for chunk in store.list_chunks(row["id"]))
+    for row in rows:
+        entries.extend(_chunk_view(row, chunk) for chunk in by_file.get(row["id"], []))
     return entries
 
 
