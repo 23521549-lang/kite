@@ -1,9 +1,17 @@
-"""Bench standard v1: load and validate a bench task (``task.yaml``).
+"""Bench standard v2: load and validate a bench task (``task.yaml``).
 
-The frozen task format is specified in ``docs/bench-standard-v1.md``. This
-module is the machine-readable side of that spec: the loader (worker (b))
-and the run driver (worker (c)) accept a task only when this validator says
-so, so an invalid task can never reach a run and skew a score.
+The v1 task format is specified in ``docs/bench-standard-v1.md``; v2 changes
+the axis declaration (one primary ``axis`` per task, declared before the
+task runs) and the per-axis required fields (Chi phí declares a budget --
+GPU minutes for a GPU worker and/or USD for a paid relay worker). This
+module is the machine-readable side: the loader and the run driver accept
+a task only when this validator says so, so an invalid task can never
+reach a run and skew a score.
+
+Legacy v1 tasks declare ``axes: [...]`` (one or more axes). They migrate
+deterministically: the primary axis is the FIRST element, and the migration
+is recorded on the task (``migrated_from_axes``) so a stamp can show the
+task was written under the old declaration. New tasks declare ``axis:``.
 
 Design notes:
 
@@ -25,6 +33,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import ipaddress
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -36,6 +45,72 @@ from .bench_criteria import AXES
 # Maximum hosts in one task's network allowlist (v1 policy).
 MAX_NETWORK_HOSTS = 10
 MAX_TASK_ID_LEN = 128
+# Trần nút khi đọc task.yaml: anchor/alias lồng nhau phình theo cấp số nhân
+# (anchor bomb) — đếm mọi lần construct (kể cả mỗi lần alias được mở) và
+# dừng sớm thay vì phình bộ nhớ/treo khi liệt kê hay nhập bài. task.yaml
+# thật có vài trăm nút; 50.000 là trần rộng rãi.
+MAX_YAML_NODES = 50_000
+
+
+class _CappedSafeLoader(yaml.SafeLoader):
+    """SafeLoader với trần kích thước MỞ RỘNG của cây YAML.
+
+    Đếm lần construct không đủ: PyYAML cache đối tượng theo nút nên alias
+    không dựng lại con của nó — cây chỉ phình khi có người duyệt đệ quy
+    (validation, dump, JSON). Vì vậy trần tính trên đồ thị nút: kích
+    thước mở rộng của một nút = 1 + tổng kích thước mở rộng của mọi con
+    theo từng lần xuất hiện (alias tính lại mỗi lần dùng), memoize theo
+    nút để đồ thị DAG anchor vẫn đếm trong thời gian tuyến tính. Vượt
+    ``MAX_YAML_NODES`` hoặc anchor tự tham chiếu (chu trình) thì dừng
+    bằng ``yaml.YAMLError`` — lỗi đọc có lý do, không treo máy."""
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._expanded_sizes: dict[int, int] = {}
+        self._expanding: set[int] = set()
+
+    def _expanded_size(self, node) -> int:
+        key = id(node)
+        if key in self._expanded_sizes:
+            return self._expanded_sizes[key]
+        if key in self._expanding:
+            raise yaml.YAMLError(
+                "task.yaml phình quá giới hạn đọc: anchor tự tham chiếu "
+                "(cấu trúc đệ quy vô hạn) — viết task.yaml phẳng, "
+                "không dùng anchor lồng nhau")
+        self._expanding.add(key)
+        try:
+            if isinstance(node, yaml.SequenceNode):
+                size = 1 + sum(self._expanded_size(child) for child in node.value)
+            elif isinstance(node, yaml.MappingNode):
+                size = 1 + sum(self._expanded_size(k) + self._expanded_size(v)
+                               for k, v in node.value)
+            else:
+                size = 1
+        finally:
+            self._expanding.discard(key)
+        if size > MAX_YAML_NODES:
+            raise yaml.YAMLError(
+                f"task.yaml phình quá giới hạn đọc ({MAX_YAML_NODES} nút mở rộng): "
+                "anchor/alias lồng nhau mở rộng theo cấp số nhân — "
+                "viết task.yaml phẳng, không dùng anchor lồng nhau")
+        self._expanded_sizes[key] = size
+        return size
+
+    def construct_object(self, node, deep=False):  # noqa: D102 - kiểm trần rồi ủy quyền
+        self._expanded_size(node)
+        return super().construct_object(node, deep=deep)
+
+
+def load_yaml_capped(text: str) -> Any:
+    """``yaml.safe_load`` với trần nút chống anchor-bomb. Ném
+    ``yaml.YAMLError`` khi YAML hỏng hoặc phình quá trần — mọi đường đọc
+    task.yaml (loader, importer, web) dùng chung hàm này."""
+    try:
+        return yaml.load(text, Loader=_CappedSafeLoader)
+    except RecursionError as exc:
+        raise yaml.YAMLError(
+            "task.yaml lồng nhau quá sâu (YAML nesting vượt giới hạn đọc)") from exc
 
 TASK_KINDS: tuple[str, ...] = ("code", "repo", "scenario", "qa", "terminal")
 TASK_LANGUAGES: tuple[str, ...] = ("vi", "en")
@@ -44,17 +119,25 @@ TASK_LANGUAGES: tuple[str, ...] = ("vi", "en")
 # and ``qa`` by its own checker, so neither needs ``tests/`` in v1.
 KINDS_REQUIRING_TESTS_DIR: tuple[str, ...] = ("code", "repo", "terminal")
 
-# Per-axis required fields: an axis named in ``axes:`` without its field
-# makes the whole task invalid (this is what stops a v1 task from claiming
-# to measure an axis it cannot describe). Stability ("Ổn định") has no
-# per-task field: it is measured at run level, plus an optional ``fault:``
-# block (see the spec).
+# Per-axis required fields, keyed by the task's PRIMARY axis (v2): a task
+# whose primary axis lacks its field is invalid (this is what stops a task
+# from claiming to measure an axis it cannot describe). Tốc độ declares its
+# par time -- v2 scores it per task. Stability ("Ổn định") has no per-task
+# field: a task counts as passed when its checker passes and no
+# infrastructure error / rerun hit it, plus an optional ``fault:`` block.
 REQUIRED_FIELDS_PER_AXIS: dict[str, tuple[str, ...]] = {
     "Tốc độ": ("par_seconds",),
     "Trí nhớ": ("lesson_ref",),
     "Phân tích": ("expected_files",),
     "Đúng việc": ("expected_files",),
 }
+
+# Chi phí declares a budget in at least one cost basis (checked separately
+# below, since either one satisfies the axis): GPU minutes for a GPU
+# (Kaggle) worker, USD for a paid relay worker whose spend ledger reports
+# dollars and no GPU time. Declaring both is allowed; grading then holds
+# the task to every budget the worker actually measured.
+COST_BUDGET_FIELDS: tuple[str, ...] = ("cost_budget_gpu_minutes", "cost_budget_usd")
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _BASE_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
@@ -84,17 +167,29 @@ class BenchTaskInvalid(ValueError):
 
 @dataclass(frozen=True)
 class BenchTask:
-    """A validated v1 bench task (parsed ``task.yaml`` + layout checks)."""
+    """A validated bench task (parsed ``task.yaml`` + layout checks).
+
+    ``axis`` is the ONE primary axis the task scores (v2). ``axes`` keeps
+    the declared axis list as written -- ``(axis,)`` for a v2 task, the
+    legacy ``axes: [...]`` list for a migrated v1 task -- so older readers
+    keep working; scoring uses ``axis`` only. ``migrated_from_axes`` is
+    the legacy list when the task was migrated from a multi-axis v1
+    declaration (primary = first element), else ``()``.
+    """
 
     id: str
     goal: str
     kind: str
     language: str
-    axes: tuple[str, ...]
     difficulty: str | int
     timeouts: dict[str, Any]
     environment: dict[str, Any]
+    axes: tuple[str, ...] = ()
+    axis: str = ""
+    migrated_from_axes: tuple[str, ...] = ()
     par_seconds: float | None = None
+    cost_budget_gpu_minutes: float | None = None
+    cost_budget_usd: float | None = None
     lesson_ref: str | None = None
     expected_files: tuple[str, ...] | None = None
     forbid_tools: tuple[str, ...] = ()
@@ -104,15 +199,31 @@ class BenchTask:
     base_commit: str | None = None
     source_path: Path | None = None
 
+    def __post_init__(self) -> None:
+        # Derive the primary axis from a legacy declaration when the task
+        # was built with ``axes=`` only (direct construction, old tests).
+        if not self.axis and self.axes:
+            object.__setattr__(self, "axis", self.axes[0])
+        if self.axis and not self.axes:
+            object.__setattr__(self, "axes", (self.axis,))
+        if not self.migrated_from_axes and len(self.axes) > 1:
+            object.__setattr__(self, "migrated_from_axes", tuple(self.axes))
+
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "id": self.id, "goal": self.goal, "kind": self.kind, "language": self.language,
-            "axes": list(self.axes), "difficulty": self.difficulty,
+            "axis": self.axis, "axes": list(self.axes), "difficulty": self.difficulty,
             "timeouts": dict(self.timeouts), "environment": dict(self.environment),
             "forbid_tools": list(self.forbid_tools),
         }
+        if self.migrated_from_axes:
+            out["migrated_from_axes"] = list(self.migrated_from_axes)
         if self.par_seconds is not None:
             out["par_seconds"] = self.par_seconds
+        if self.cost_budget_gpu_minutes is not None:
+            out["cost_budget_gpu_minutes"] = self.cost_budget_gpu_minutes
+        if self.cost_budget_usd is not None:
+            out["cost_budget_usd"] = self.cost_budget_usd
         if self.lesson_ref is not None:
             out["lesson_ref"] = self.lesson_ref
         if self.expected_files is not None:
@@ -172,7 +283,15 @@ def validate_network_hosts(hosts: Any, *, field_name: str = "environment.network
 
 # --------------------------------------------------------------------------------------- helpers
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A usable declared number: an int/float (never a bool) that is
+    FINITE. ``inf``/``NaN`` slip past every ``value <= 0`` gate (both
+    comparisons are False), so without the finiteness check a task could
+    declare ``par_seconds: .inf`` and pass Tốc độ unconditionally, or an
+    infinite budget/timeout (b5-review R2). Every numeric gate in this
+    validator (difficulty, timeouts, par, budgets, scenario counts)
+    goes through here."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
 
 
 def _non_empty_str(value: Any) -> bool:
@@ -232,22 +351,47 @@ def validate_task_data(data: Any) -> list[ValidationError]:
         errors.append(ValidationError("language", "invalid_enum",
                                       f"language phải là 'vi' hoặc 'en', đang là {language!r}"))
 
-    axes_raw = required("axes")
+    # Primary axis (v2): ``axis:`` declares the ONE axis this task scores,
+    # before it runs. A legacy v1 ``axes: [...]`` declaration migrates:
+    # primary = first element (recorded as migrated_from_axes at parse
+    # time). Both present is accepted only when they agree on the primary.
+    axis_raw = data.get("axis")
+    axis: str | None = None
+    if axis_raw is not None:
+        if axis_raw not in AXES:
+            errors.append(ValidationError(
+                "axis", "invalid_enum",
+                f"trục chính không hợp lệ: {axis_raw!r} (8 trục: {list(AXES)})"))
+        else:
+            axis = axis_raw
+    axes_raw = data.get("axes")
     axes: list[str] = []
     if axes_raw is not None:
         if not isinstance(axes_raw, list) or not axes_raw:
             errors.append(ValidationError("axes", "invalid_value", "axes phải là danh sách không rỗng"))
         else:
-            for i, axis in enumerate(axes_raw):
-                if axis not in AXES:
+            for i, declared in enumerate(axes_raw):
+                if declared not in AXES:
                     errors.append(ValidationError(
                         f"axes[{i}]", "invalid_enum",
-                        f"trục không hợp lệ: {axis!r} (8 trục v1: {list(AXES)})"))
-                elif axis in axes:
+                        f"trục không hợp lệ: {declared!r} (8 trục: {list(AXES)})"))
+                elif declared in axes:
                     errors.append(ValidationError(f"axes[{i}]", "duplicate_axis",
-                                                  f"trục {axis!r} khai trùng"))
+                                                  f"trục {declared!r} khai trùng"))
                 else:
-                    axes.append(axis)
+                    axes.append(declared)
+    if axis is None and axes:
+        axis = axes[0]
+    elif axis is not None and axes and axes[0] != axis:
+        errors.append(ValidationError(
+            "axis", "conflicting_axis",
+            f"axis {axis!r} mâu thuẫn với axes[0] {axes[0]!r}: trục chính phải là "
+            "phần tử đầu của axes (hoặc bỏ axes, chỉ khai axis)"))
+    if axis is None and axis_raw is None and axes_raw is None:
+        errors.append(ValidationError(
+            "axis", "missing_field",
+            "thiếu trường bắt buộc 'axis' (trục chính duy nhất của bài; "
+            "bài v1 cũ khai 'axes: [...]' vẫn được nhận và di trú sang phần tử đầu)"))
 
     difficulty = required("difficulty")
     if difficulty is not None and not (_non_empty_str(difficulty)
@@ -311,6 +455,16 @@ def validate_task_data(data: Any) -> list[ValidationError]:
     if par_seconds is not None and (not _is_number(par_seconds) or par_seconds <= 0):
         errors.append(ValidationError("par_seconds", "invalid_value",
                                       f"par_seconds phải là số dương (giây), đang là {par_seconds!r}"))
+    cost_budget = data.get("cost_budget_gpu_minutes")
+    if cost_budget is not None and (not _is_number(cost_budget) or cost_budget <= 0):
+        errors.append(ValidationError(
+            "cost_budget_gpu_minutes", "invalid_value",
+            f"cost_budget_gpu_minutes phải là số dương (phút GPU), đang là {cost_budget!r}"))
+    cost_budget_usd = data.get("cost_budget_usd")
+    if cost_budget_usd is not None and (not _is_number(cost_budget_usd) or cost_budget_usd <= 0):
+        errors.append(ValidationError(
+            "cost_budget_usd", "invalid_value",
+            f"cost_budget_usd phải là số dương (USD), đang là {cost_budget_usd!r}"))
     lesson_ref = data.get("lesson_ref")
     if lesson_ref is not None and not _non_empty_str(lesson_ref):
         errors.append(ValidationError("lesson_ref", "invalid_value",
@@ -357,21 +511,26 @@ def validate_task_data(data: Any) -> list[ValidationError]:
     if scenario is not None:
         errors.extend(_validate_scenario(scenario))
 
-    # Per-axis required fields: the axis is claimed, so its field must exist.
-    # Axes that share one field (Phân tích + Đúng việc share expected_files)
-    # produce one error per missing field, naming every axis that needs it.
-    needed: dict[str, list[str]] = {}
-    for axis in axes:
+    # Per-axis required fields (v2): only the PRIMARY axis's fields are
+    # required -- a migrated multi-axis task is scored on its first axis
+    # alone, so a secondary v1 axis no longer drags its field in.
+    if axis is not None:
         for name in REQUIRED_FIELDS_PER_AXIS.get(axis, ()):
-            needed.setdefault(name, []).append(axis)
-    for name, axes_needing in needed.items():
-        value = data.get(name)
-        missing = value is None or (isinstance(value, (list, str)) and not value)
-        if missing:
+            value = data.get(name)
+            missing = value is None or (isinstance(value, (list, str)) and not value)
+            if missing:
+                errors.append(ValidationError(
+                    name, "missing_required_for_axis",
+                    f"trục chính {axis!r} bắt buộc có trường {name!r} "
+                    f"(bài khai trục chính {axis!r} mà thiếu)"))
+        # Chi phí: at least one declared budget (GPU minutes and/or USD) --
+        # a cost task with no budget in either basis measures nothing.
+        if axis == "Chi phí" and all(data.get(name) is None for name in COST_BUDGET_FIELDS):
             errors.append(ValidationError(
-                name, "missing_required_for_axis",
-                f"trục {', '.join(repr(a) for a in axes_needing)} bắt buộc có trường {name!r} "
-                f"(axes khai {', '.join(repr(a) for a in axes_needing)} mà thiếu)"))
+                "cost_budget_gpu_minutes", "missing_required_for_axis",
+                "trục chính 'Chi phí' bắt buộc khai ít nhất một ngân sách: "
+                "'cost_budget_gpu_minutes' (phút GPU, worker GPU) hoặc "
+                "'cost_budget_usd' (USD, worker trả tiền)"))
 
     return errors
 
@@ -450,11 +609,20 @@ def parse_task_data(data: Any) -> BenchTask:
     errors = validate_task_data(data)
     if errors:
         raise BenchTaskInvalid(errors)
+    declared_axes = tuple(data.get("axes") or ())
+    axis = data.get("axis") or declared_axes[0]
+    # Migration is recorded only for a multi-axis v1 declaration: the task
+    # was written to score several axes and now scores its first alone.
+    migrated = declared_axes if len(declared_axes) > 1 else ()
     return BenchTask(
         id=data["id"], goal=data["goal"], kind=data["kind"], language=data["language"],
-        axes=tuple(data["axes"]), difficulty=data["difficulty"],
+        axes=declared_axes or (axis,), axis=axis, migrated_from_axes=migrated,
+        difficulty=data["difficulty"],
         timeouts=dict(data["timeouts"]), environment=dict(data["environment"]),
-        par_seconds=data.get("par_seconds"), lesson_ref=data.get("lesson_ref"),
+        par_seconds=data.get("par_seconds"),
+        cost_budget_gpu_minutes=data.get("cost_budget_gpu_minutes"),
+        cost_budget_usd=data.get("cost_budget_usd"),
+        lesson_ref=data.get("lesson_ref"),
         expected_files=(tuple(data["expected_files"]) if data.get("expected_files") is not None else None),
         forbid_tools=tuple(data.get("forbid_tools") or ()),
         scenario=(dict(data["scenario"]) if data.get("scenario") is not None else None),
@@ -465,9 +633,12 @@ def parse_task_data(data: Any) -> BenchTask:
 def load_task_text(text: str) -> tuple[BenchTask | None, list[ValidationError]]:
     """Parse ``task.yaml`` text; returns ``(task, [])`` or ``(None, errors)``."""
     try:
-        data = yaml.safe_load(text)
+        data = load_yaml_capped(text)
     except yaml.YAMLError as exc:
         return None, [ValidationError("$", "yaml_error", f"task.yaml lỗi cú pháp YAML: {exc}")]
+    except RecursionError:
+        return None, [ValidationError("$", "yaml_error",
+                                      "task.yaml lồng nhau quá sâu (YAML nesting vượt giới hạn đọc)")]
     if data is None:
         return None, [ValidationError("$", "missing_field", "task.yaml rỗng")]
     errors = validate_task_data(data)
@@ -484,6 +655,9 @@ def load_task_file(path: Path) -> tuple[BenchTask | None, list[ValidationError]]
     path = Path(path)
     try:
         text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        return None, [ValidationError("task.yaml", "invalid_encoding",
+                                      f"task.yaml không phải văn bản UTF-8: {exc}")]
     except OSError as exc:
         return None, [ValidationError("task.yaml", "missing_file",
                                       f"không đọc được {path}: {exc.strerror or exc}")]

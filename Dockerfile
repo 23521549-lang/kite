@@ -4,7 +4,7 @@
 #
 # Built by CI on every green commit of main (ghcr.io/<owner>/kite:sha-<commit>, then :stable); kite-stack
 # on the machine pulls :stable. Build here with: docker build -t kite .
-ARG BASE=ubuntu:24.04
+ARG BASE=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 # ---------------------------------------------------------------------------- the web page (web/dist)
 FROM ${BASE} AS ui
@@ -13,7 +13,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 # Node.js from the same wheel as the `ui` extra (no system Node, the version the page was built with).
-RUN python3 -m venv /opt/node && /opt/node/bin/pip install --no-cache-dir "nodejs-wheel>=24,<25"
+RUN python3 -m venv /opt/node && /opt/node/bin/pip install --no-cache-dir "pip==26.2.0" "nodejs-wheel>=24,<25"
 ENV PATH=/opt/node/bin:$PATH
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
@@ -85,6 +85,9 @@ PY
 # index so pip sees torch already satisfied when installing docling (docling needs
 # torch>=2.2.2,<3.0.0), avoiding the whole CUDA tree (~2.4 GiB of nvidia/cuda/triton wheels).
 # The +cpu local version matters: a plain torch==2.15.0 pin would make pip fall back to CUDA.
+# pip first: Ubuntu 24.04's ensurepip ships pip 24.0, which carries known CVEs (S10 audit);
+# every install below then runs on the fixed pip.
+RUN .venv/bin/pip install --no-cache-dir "pip==26.2.0"
 RUN .venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch==2.15.0+cpu" "torchvision==0.29.2+cpu"
 RUN .venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
 # Gói 5 (Connect) — scan-gate binaries, so the gate does not fail closed in
@@ -96,10 +99,10 @@ RUN .venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/req
 #    with Kite's mcp<2 pin, so it must never enter .venv (see connect.py).
 # skillshield comes from the `web` extra (zero runtime deps) — no extra step.
 RUN python3 -m venv /opt/node \
- && /opt/node/bin/pip install --no-cache-dir "nodejs-wheel>=24,<25" \
+ && /opt/node/bin/pip install --no-cache-dir "pip==26.2.0" "nodejs-wheel>=24,<25" \
  && /opt/node/bin/npm install -g --prefix /opt/node "@kurtfrancisco/argus@0.2.1" \
  && python3 -m venv /opt/mcpiranha \
- && /opt/mcpiranha/bin/pip install --no-cache-dir "mcpiranha==0.4.1"
+ && /opt/mcpiranha/bin/pip install --no-cache-dir "pip==26.2.0" "mcpiranha==0.4.1"
 # Harness² (evaluations) at the revision the bootstrap pins (HARNESS2_REVISION in bootstrap.py; a test keeps
 # the two equal), installed like on the development machine.
 ARG HARNESS2=1

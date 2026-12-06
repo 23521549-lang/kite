@@ -145,7 +145,7 @@ def codemap_summary_line(codemap: dict) -> str:
     if status == "none":
         return "Bản đồ code: môi trường này không gắn repo."
     if not codemap.get("graphify_available"):
-        return "Bản đồ code: chưa có (chưa cài graphify — cài thêm bằng `pip install -e \".[codemap]\"`)."
+        return "Bản đồ code: chưa có (chưa cài graphify — cài thêm gói còn thiếu trên máy Kite rồi tạo lại bản đồ code)."
     return "Bản đồ code: chưa tạo (bấm Tạo lại để tạo)."
 
 

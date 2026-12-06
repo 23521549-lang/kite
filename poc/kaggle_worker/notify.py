@@ -26,12 +26,23 @@ def new_topic() -> str:
     return "kite-" + secrets.token_urlsafe(18).replace("_", "").replace("-", "")[:24].lower()
 
 
+_TOPIC_OK = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
 def split_url(url: str) -> tuple[str, str]:
-    """``https://ntfy.sh/kite-abc`` -> (``https://ntfy.sh``, ``kite-abc``)."""
+    """``https://ntfy.sh/kite-abc`` -> (``https://ntfy.sh``, ``kite-abc``).
+
+    The topic must be a name an ntfy server accepts (letters, digits, ``-``
+    and ``_``, at most 64 characters): a topic outside that set is accepted
+    by URL parsing but rejected by the server at send time, which would
+    leave notifications silently dead — so it is refused here, at setup.
+    """
     parsed = urllib.parse.urlsplit(url.strip())
     topic = parsed.path.strip("/")
-    if parsed.scheme not in ("https", "http") or not parsed.netloc or not topic or "/" in topic:
-        raise ValueError("ntfy URL must look like https://ntfy.sh/<topic>")
+    if parsed.scheme not in ("https", "http") or not parsed.netloc or not topic or "/" in topic \
+            or len(topic) > 64 or any(ch not in _TOPIC_OK for ch in topic):
+        raise ValueError("ntfy URL must look like https://ntfy.sh/<topic> "
+                         "(topic: letters, digits, '-' and '_', at most 64 characters)")
     return f"{parsed.scheme}://{parsed.netloc}", topic
 
 

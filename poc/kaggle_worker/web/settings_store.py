@@ -18,13 +18,20 @@ How each group is stored
   (``app.register_failure``): 5 wrong tries lock the account for 15 minutes,
   and a lock that has already expired restarts the count from zero (decay),
   so the owner is never one typo away from a fresh lock for the rest of time.
+  Retiring a factor revokes the sessions it opened: regenerating recovery
+  codes or confirming a TOTP rotation drops every session except the one
+  performing the action (all of them when there is no such session), the
+  same rule a password change applies.
 * **Notifications** — ``config.yaml`` ``notify`` only. The ntfy topic URL is a
   capability URL (whoever knows it can publish to the topic), so it is kept
   in its own 0600 secret file (``secrets/ntfy_url``, sealed under the web key
   when a sealer is given) and ``config.yaml`` holds only the ``file:PATH``
   reference. ``enabled`` is exactly ``notify.ntfy is not None``: disabling
-  removes the whole ``notify`` section (like ``kite notify off``) but keeps
-  the secret file, so re-enabling needs no retyped URL. The URL itself is
+  removes only the ``ntfy`` reference — unlike ``kite notify off``, which
+  still removes the whole section (see ``cli.py``) — but keeps the
+  ``near_cap_pct`` threshold and the secret file, so re-enabling needs no
+  retyped URL and no re-chosen threshold. A ``notify`` section with nothing
+  custom left in it goes away entirely. The URL itself is
   never returned by any function here.
 * **Limits & cost** — ``config.yaml`` only: relay ``caps.daily_usd`` /
   ``caps.monthly_usd`` (per worker, or every relay worker at once) and pull
@@ -64,6 +71,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
 
@@ -118,15 +126,23 @@ def begin_totp_rotation(store, user_id: int, sealer, username: str) -> tuple[str
     return secret, sec.otpauth_uri(secret, username)
 
 
-def confirm_totp_rotation(store, user_id: int, sealer, code: str, *, now: float) -> list[str] | None:
+def confirm_totp_rotation(store, user_id: int, sealer, code: str, *, now: float,
+                          keep_session: str | None = None) -> list[str] | None:
     """Finish a 2FA key change: the code must match the *pending* secret.
     On success the pending secret becomes the live one, the pending slot is
     cleared, and a fresh set of recovery codes is issued (the old codes were
     tied to the old key) — returned once, or None when the code is wrong or
     no rotation is pending. A wrong code changes nothing. The fresh set has
-    ``security.RECOVERY_COUNT`` (8) codes — the first-enrolment count, NOT
-    the 10 codes ``settings_api`` re-issues on POST /api/settings/recovery-codes
-    (deliberate difference, see that module's docstring)."""
+    ``security.RECOVERY_COUNT`` (10) codes — the same count on both paths
+    (Thuận's decision 02/12): the first TOTP confirmation and the
+    ``settings_api`` re-issue on POST /api/settings/recovery-codes both draw
+    on the one shared constant (see that module's docstring).
+
+    Sessions opened under the old key are revoked like a password change
+    does: every session except ``keep_session`` (the session confirming
+    the rotation) is dropped; with no ``keep_session`` all are dropped.
+    The fresh codes are generated before anything is stored, so a
+    generation failure leaves the pending rotation untouched."""
     user = store.user(user_id)
     if user is None or not user.totp_pending:
         return None
@@ -137,20 +153,43 @@ def confirm_totp_rotation(store, user_id: int, sealer, code: str, *, now: float)
     counter = sec.verify_totp(pending, code, now=now, last_counter=0)
     if counter is None:
         return None
-    store.update_user(user_id, totp_secret=user.totp_pending, totp_pending=None, totp_last=counter)
-    return regenerate_recovery_codes(store, user_id)
+    codes = sec.new_recovery_codes()
+    # Compare-and-swap on the verified pending value (same rule as the web
+    # confirm route): a cancel or fresh begin landing mid-confirmation wins,
+    # and the cancelled key is never promoted. Nothing else is stored yet.
+    if not store.promote_totp_pending(user_id, user.totp_pending, counter):
+        return None
+    _replace_and_revoke(store, user_id, codes, keep_session)
+    return codes
 
 
-def regenerate_recovery_codes(store, user_id: int) -> list[str]:
+def _replace_and_revoke(store, user_id: int, codes: list[str], keep_session: str | None) -> None:
+    """Store a fresh set's digests and revoke the sessions the retired set
+    may have opened: all of them except ``keep_session`` (None drops
+    every session — the caller has no live session of its own, like the
+    CLI admin reset)."""
+    store.replace_recovery_codes(user_id, [sec.recovery_digest(c) for c in codes])
+    store.drop_sessions(user_id, keep=keep_session)
+
+
+def regenerate_recovery_codes(store, user_id: int, *, keep_session: str | None = None) -> list[str]:
     """Replace the account's recovery codes whole (a new 2FA key retires the
     previous set). Returns the fresh codes once; only their digests are
     stored, so a database copy alone cannot log in. The set has
-    ``security.RECOVERY_COUNT`` (8) codes — the first-enrolment count. The
-    settings router re-issues 10 instead (``settings_api.RECOVERY_CODE_COUNT``);
-    that is a different endpoint with its own count, deliberate (see
-    ``settings_api``'s module docstring), not a second copy of this function."""
+    ``security.RECOVERY_COUNT`` (10) codes — the same count on both paths
+    (Thuận's decision 02/12). The settings router re-issues the same 10
+    through this function (``settings_api.RECOVERY_CODE_COUNT`` is that
+    same constant, not a second number — see ``settings_api``'s module
+    docstring).
+
+    Retiring a set also revokes the sessions it may have opened — a
+    session signed in with a retired code must not outlive the code:
+    every session except ``keep_session`` is dropped (all of them when
+    ``keep_session`` is None), the same rule a password change applies.
+    The codes are generated before anything is stored, so a generation
+    failure changes nothing."""
     codes = sec.new_recovery_codes()
-    store.replace_recovery_codes(user_id, [sec.recovery_digest(c) for c in codes])
+    _replace_and_revoke(store, user_id, codes, keep_session)
     return codes
 
 
@@ -166,14 +205,10 @@ def register_failure(store, user, *, now: float, lock_after: int = LOCK_AFTER,
     both count the same). True when this try locks the account. A lock that
     has already expired restarts the count from zero (decay). Mirrors
     ``app.register_failure`` exactly; the lock itself is audited by the
-    caller, not here."""
-    base = 0 if 0 < user.locked_until <= now else user.failed
-    failed = base + 1
-    locked = failed >= lock_after
-    store.update_user(user.id, failed=failed,
-                      locked_until=now + lock_seconds if locked else (0.0 if base == 0
-                                                                     else user.locked_until))
-    return locked
+    caller, not here. The count is the store's atomic increment, so parallel
+    guesses cannot lose each other's failures."""
+    return store.register_failure(user.id, now=now, lock_after=lock_after,
+                                  lock_seconds=lock_seconds)
 
 
 def clear_failures(store, user_id: int) -> None:
@@ -211,42 +246,71 @@ def set_notify(config_path: Path, secrets_dir: Path, *, enabled: bool,
 
     ``enabled=True`` needs a URL the first time (later enables reuse the
     stored secret file, so ``url`` may be omitted). ``enabled=False`` removes
-    the whole ``notify`` section (like ``kite notify off``) but keeps the
-    secret file; a ``url`` given while disabling is ignored, like the router
-    (``settings_api`` never reads it on disable). ``near_cap_pct`` is the
-    spend level (percent of a worker's daily/monthly cap) at which the
-    "near cap" warning starts; ``None`` leaves it as it is. The range is
-    0..100, like the router — 0 means "warn as soon as any spend happens".
-    (Note: ``config._validate_notify`` still rejects 0 at save time, so an
-    end-to-end 0 needs that validator changed too — flagged for the
-    coordinator, this store no longer rejects 0 on its own.)"""
+    only the ``ntfy`` reference but keeps the stored ``near_cap_pct`` — a
+    custom threshold survives turning notifications off and back on (it used
+    to be lost silently with the whole ``notify`` section, resetting to the
+    80 default); a ``notify`` section with nothing custom left in it goes
+    away entirely. A ``url`` or ``near_cap_pct`` given while disabling is
+    ignored, like the router (``settings_api`` never reads them on disable).
+    ``near_cap_pct`` is the spend level (percent of a worker's daily/monthly
+    cap) at which the "near cap" warning starts; ``None`` leaves it as it
+    is. The range is 0..100 inclusive, like the router and
+    ``config._validate_notify`` — 0 means "warn as soon as any spend
+    happens" (``needs_decision`` still requires an actual spend above zero,
+    so 0 never warns about a worker that spent nothing)."""
     if near_cap_pct is not None and (isinstance(near_cap_pct, bool)
                                      or not isinstance(near_cap_pct, (int, float))
                                      or not 0 <= near_cap_pct <= 100):
         raise SettingsError("near_cap_pct must be between 0 and 100")
     secret_file = Path(secrets_dir) / NTFY_SECRET_NAME
-    if url is not None and enabled:
-        _notify.split_url(url)                       # raises ValueError on a malformed URL
-        write_secret(secret_file, url, sealer=sealer)
-    if enabled and not secret_file.is_file():
-        raise SettingsError("enabling notifications needs an ntfy URL first")
-    raw = _load_raw(Path(config_path))
-    if not enabled:
-        raw.pop("notify", None)                     # like `kite notify off` / the router
+    # The secret file is written before the config save (the config only
+    # references it). If the save then fails, the new URL must not silently
+    # take effect behind an error response: restore the previous secret.
+    old_secret = secret_file.read_bytes() if secret_file.is_file() else None
+    secret_written = False
+    try:
+        if url is not None and enabled:
+            _notify.split_url(url)                       # raises ValueError on a malformed URL
+            write_secret(secret_file, url, sealer=sealer)
+            secret_written = True
+        if enabled and not secret_file.is_file():
+            raise SettingsError("enabling notifications needs an ntfy URL first")
+        raw = _load_raw(Path(config_path))
+        if not enabled:
+            notify = raw.get("notify")
+            kept_pct = float(NotifyConfig().near_cap_pct)
+            if isinstance(notify, dict):
+                stored_pct = notify.get("near_cap_pct", kept_pct)
+                if isinstance(stored_pct, (int, float)) and not isinstance(stored_pct, bool):
+                    kept_pct = float(stored_pct)
+                notify.pop("ntfy", None)               # keep the threshold, drop only the URL ref
+                if not notify:
+                    raw.pop("notify", None)            # nothing custom left: section goes away
+            else:
+                raw.pop("notify", None)                # a non-object section cannot hold a threshold
+            backup = _save_raw(Path(config_path), raw)
+            return {"enabled": False, "near_cap_pct": kept_pct, "backup": str(backup)}
+        notify = raw.get("notify")
+        if notify is None:
+            notify = raw["notify"] = {}
+        if not isinstance(notify, dict):
+            raise SettingsError("config notify must be an object")
+        notify["ntfy"] = f"file:{secret_file}"
+        if near_cap_pct is not None:
+            notify["near_cap_pct"] = float(near_cap_pct)
         backup = _save_raw(Path(config_path), raw)
-        return {"enabled": False,
-                "near_cap_pct": float(NotifyConfig().near_cap_pct), "backup": str(backup)}
-    notify = raw.get("notify")
-    if notify is None:
-        notify = raw["notify"] = {}
-    if not isinstance(notify, dict):
-        raise SettingsError("config notify must be an object")
-    notify["ntfy"] = f"file:{secret_file}"
-    if near_cap_pct is not None:
-        notify["near_cap_pct"] = float(near_cap_pct)
-    backup = _save_raw(Path(config_path), raw)
-    return {"enabled": enabled, "near_cap_pct": float(notify.get("near_cap_pct", 80)),
-            "backup": str(backup)}
+        return {"enabled": enabled, "near_cap_pct": float(notify.get("near_cap_pct", 80)),
+                "backup": str(backup)}
+    except Exception:
+        if secret_written:
+            try:
+                if old_secret is None:
+                    secret_file.unlink(missing_ok=True)
+                else:
+                    secret_file.write_bytes(old_secret)
+            except OSError:
+                pass  # best effort: the original failure is the one reported
+        raise
 
 
 def notify_status(config: KiteConfig) -> dict[str, Any]:
@@ -377,17 +441,25 @@ def snapshot_config(config_path: Path, dest_dir: Path, *, now: float | None = No
     redacted = redact_config(load_config(path))
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now if now is not None else time.time()))
     dest = Path(dest_dir)
+    if dest.is_symlink():
+        raise SettingsError(f"{dest} là symlink; thư mục snapshot phải là thư mục thật")
     dest.mkdir(parents=True, exist_ok=True)
     os.chmod(dest, 0o700)
     payload = {"snapshot": "kite-settings-v1", "source": str(path.resolve()),
                "source_sha256": hashlib.sha256(raw_bytes).hexdigest(), "created_at": stamp,
                "config": redacted}
     target = dest / f"config-snapshot-{stamp}.json"
-    temp = target.with_name(target.name + ".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    os.replace(temp, target)
+    # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted "<name>.tmp"
+    # symlink is never written through and writers never share a temp.
+    fd, temp_name = tempfile.mkstemp(dir=dest, prefix=f".{target.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        os.replace(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     return target
 
 
@@ -409,6 +481,8 @@ def rollback_config(config_path: Path, backup_path: Path) -> Path:
     path, backup = Path(config_path), Path(backup_path)
     if backup.parent.resolve() != path.parent.resolve() or not backup.name.startswith(path.name + ".bak-"):
         raise SettingsError(f"{backup} is not a backup of {path}")
+    if backup.is_symlink():
+        raise SettingsError(f"backup {backup} is a symlink; rollback only reads real backup files")
     if not backup.is_file():
         raise SettingsError(f"backup {backup} does not exist")
     raw = _load_raw(backup)

@@ -62,7 +62,10 @@ class RunPodClient:
                                            timeout=aiohttp.ClientTimeout(total=self.timeout)) as response:
                     text = await response.text()
                     if response.status >= 400:
-                        raise PodError(f"RunPod HTTP {response.status}: {text[:200]}", status=response.status)
+                        # The upstream body is untrusted: never let it echo the
+                        # RunPod key back into an error the web/journal shows.
+                        safe = text.replace(self.api_key, "***") if self.api_key else text
+                        raise PodError(f"RunPod HTTP {response.status}: {safe[:200]}", status=response.status)
                     try:
                         import json
 

@@ -9,6 +9,7 @@ from dataclasses import asdict
 import getpass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ import secrets as token_secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -483,12 +485,37 @@ def _parser() -> argparse.ArgumentParser:
     bench_apply.add_argument("--force", action="store_true", help="write every measured score, even where "
                                                                   "the run shows no significant difference")
     bench_import = bench_commands.add_parser("import", help="import an external bench task into <state>/bench-tasks "
-                                                           "(validated against bench-standard v1)")
+                                                           "(validated against the bench standard)")
     import_commands = bench_import.add_subparsers(dest="import_source", required=True)
     tb_import = import_commands.add_parser("terminal-bench", help="import one Terminal-Bench task folder")
     tb_import.add_argument("src", type=Path, help="Terminal-Bench task folder (task.yaml + Dockerfile + tests/)")
     tb_import.add_argument("--dest-root", type=Path, help="bench task root (default: <state>/bench-tasks)")
     tb_import.add_argument("--task-id", default=None, help="Kite task id (default: the source folder name)")
+    tb_import.add_argument("--axis", default=None,
+                           help="primary axis override, declared at import before the task runs: "
+                                "one of the 8 axes (Coding, Phân tích, Suy luận, Tốc độ, Đúng việc, "
+                                "Chi phí, Ổn định, Trí nhớ), or per-category pairs "
+                                "'debugging=Coding,mathematics=Suy luận' (default: map the TB "
+                                "category/tags; unmapped categories default to Coding and say so)")
+    tb_import.add_argument("--par-seconds", type=float, default=None,
+                           help="par time in seconds for axis Tốc độ (default: the TB task's "
+                                "expert_time_estimate_min × 60; a mapped Tốc độ task without a par "
+                                "is downgraded to Coding, an overridden one is skipped)")
+    tb_import.add_argument("--cost-budget-gpu-minutes", type=float, default=None,
+                           help="GPU-minute budget for axis Chi phí (TB carries no budget, so "
+                                "Chi phí needs a budget: this, --cost-budget-usd, or an explicit "
+                                "TB budget field)")
+    tb_import.add_argument("--cost-budget-usd", type=float, default=None,
+                           help="USD budget for axis Chi phí (paid-relay workers; either budget "
+                                "basis satisfies the axis)")
+    tb_import.add_argument("--expected-files", default=None,
+                           help="comma-separated expected files for axes Phân tích / Đúng việc "
+                                "(Terminal-Bench carries no such field and it is never inferred "
+                                "from tests/solution; an override to those axes without it is "
+                                "skipped)")
+    tb_import.add_argument("--lesson-ref", default=None,
+                           help="lesson reference for axis Trí nhớ (Terminal-Bench carries no "
+                                "lesson; Trí nhớ without one is skipped)")
     swe_import = import_commands.add_parser("swe-bench", help="import one SWE-bench instance")
     swe_import.add_argument("instance_file", type=Path,
                             help="instance JSON file: one object, a JSON array, or JSONL")
@@ -502,6 +529,30 @@ def _parser() -> argparse.ArgumentParser:
     swe_import.add_argument("--test-timeout", type=float, default=60.0,
                             help="test timeout seconds (default: 60)")
     swe_import.add_argument("--dest-root", type=Path, help="bench task root (default: <state>/bench-tasks)")
+    swe_import.add_argument("--axis", default=None,
+                            help="primary axis override, declared at import before the task runs: "
+                                 "one of the 8 axes (Coding, Phân tích, Suy luận, Tốc độ, Đúng việc, "
+                                 "Chi phí, Ổn định, Trí nhớ), per-repo pairs 'django/django=Suy luận', "
+                                 "or per-instance pairs 'django__django-12345=Coding' "
+                                 "(per-instance > per-repo > global; default: Coding — the checker "
+                                 "is the FAIL_TO_PASS tests of a code fix)")
+    swe_import.add_argument("--par-seconds", type=float, default=None,
+                            help="par time in seconds for axis Tốc độ (SWE-bench carries no par "
+                                 "and the timeouts are caps, not a par; an overridden Tốc độ "
+                                 "task without a par is skipped)")
+    swe_import.add_argument("--cost-budget-gpu-minutes", type=float, default=None,
+                            help="GPU-minute budget for axis Chi phí (SWE-bench carries no "
+                                 "budget, so Chi phí needs a budget: this or --cost-budget-usd)")
+    swe_import.add_argument("--cost-budget-usd", type=float, default=None,
+                            help="USD budget for axis Chi phí (paid-relay workers; either "
+                                 "budget basis satisfies the axis)")
+    swe_import.add_argument("--expected-files", default=None,
+                            help="comma-separated expected files for axes Phân tích / Đúng việc "
+                                 "(default: the gold patch's non-test files; needed when the "
+                                 "gold patch touches only test files)")
+    swe_import.add_argument("--lesson-ref", default=None,
+                            help="lesson reference for axis Trí nhớ (SWE-bench carries no "
+                                 "lesson; Trí nhớ without one is skipped)")
     web = commands.add_parser("web", help="Kite's web page: one owner account with 2FA, an API for every tab")
     web_commands = web.add_subparsers(dest="web_command", required=True)
     web_admin = web_commands.add_parser(
@@ -568,12 +619,7 @@ def _worker_add(args: argparse.Namespace) -> int:
                secrets={**(template.get("secrets") or {}), "worker_token": f"file:{token_path}"})
     providers.append(new)
     raw["providers"] = providers
-    validate_config(raw)
-    backup = args.config.with_name(f"{args.config.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    shutil.copy2(args.config, backup)
-    text = (json.dumps(raw, ensure_ascii=False, indent=2) + "\n" if args.config.suffix == ".json"
-            else yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
-    args.config.write_text(text, encoding="utf-8")
+    backup = _save_config(args.config, raw)
     _emit({"added": args.worker_id, "owner": args.owner, "copied_from": template.get("id"),
            "models": new.get("models") or [new.get("model")], "backup": str(backup),
            "next": [f"kite worker token {args.worker_id}",
@@ -627,14 +673,16 @@ def _worker_add_api(args: argparse.Namespace) -> int:
         raw.setdefault("gateway", {}).setdefault("model_context", {}).update(dict.fromkeys(names, args.context))
     validate_config(raw)                      # before asking for the key: a typo costs nothing
     if not args.no_key:
+        if key_path.is_symlink():
+            raise ConfigError(f"{key_path} is a symlink; replace it with the real 0600 key file")
         if key_path.exists():
+            os.chmod(key_path, 0o600)  # a hand-placed key file may be loose; tighten on reuse
             report["key"] = f"dùng lại {key_path}"
         else:
             value = getpass.getpass(f"API key cho {args.worker_id} (không hiện ra màn hình): ").strip()
             if not value:
                 raise ConfigError("key is empty")
-            key_path.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(key_path.parent, 0o700)
+            _prepare_secrets_dir(key_path.parent)
             fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(value + "\n")
@@ -688,14 +736,16 @@ def _worker_add_runpod(args: argparse.Namespace) -> int:
     if not args.no_key:
         asks.append((server_key, "API key của model server trên pod (vLLM --api-key)", False))
     for path, label, required in asks:
+        if path.is_symlink():
+            raise ConfigError(f"{path} is a symlink; replace it with the real 0600 key file")
         if path.exists():
+            os.chmod(path, 0o600)  # a hand-placed key file may be loose; tighten on reuse
             report[path.name] = "dùng lại file có sẵn"
             continue
         value = getpass.getpass(f"{label} (không hiện ra màn hình): ").strip()
         if not value:
             raise ConfigError(f"{path.name}: key is empty")
-        secrets_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(secrets_dir, 0o700)
+        _prepare_secrets_dir(secrets_dir)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(value + "\n")
@@ -784,16 +834,66 @@ def _worker_spend(args: argparse.Namespace) -> int:
     return 0
 
 
+def _atomic_write_0600(path: Path, data: bytes) -> None:
+    """Replace ``path`` with ``data`` atomically at 0600 (unique mkstemp temp:
+    a planted ``<name>.tmp`` symlink is never written through, a loose temp
+    never loosens the result, a failed write leaves no copy behind)."""
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _backup_0600(path: Path, backup: Path) -> None:
+    """Copy ``path`` to ``backup`` at 0600, atomically (a plain copy2 would
+    hand the backup the source's mode — 0644 for a hand-written config)."""
+    source_stat = path.stat()
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{backup.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream, path.open("rb") as source:
+            shutil.copyfileobj(source, stream)
+        os.utime(temp, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        os.replace(temp, backup)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _prepare_secrets_dir(secrets_dir: Path) -> Path:
+    """The secrets folder, ready for a 0600 write: a real folder at 0700.
+
+    A symlinked secrets folder is refused — writing through it would put
+    keys in another directory and chmod that directory 0700."""
+    if secrets_dir.is_symlink():
+        raise ConfigError(f"{secrets_dir} is a symlink; the secrets folder must be a real folder")
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(secrets_dir, 0o700)
+    return secrets_dir
+
+
 def _save_config(path: Path, raw: dict) -> Path:
-    """Validate, keep a timestamped backup, write; returns the backup path."""
+    """Validate, keep a timestamped backup, write; returns the backup path.
+
+    The backup and the new config are both 0600 and written atomically;
+    the backup name carries microseconds so two saves in one second keep
+    two distinct backups."""
     import yaml
 
     validate_config(raw)
-    backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    shutil.copy2(path, backup)
+    from datetime import datetime
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = path.with_name(f"{path.name}.bak-{stamp}")
+    _backup_0600(path, backup)
     text = (json.dumps(raw, ensure_ascii=False, indent=2) + "\n" if path.suffix == ".json"
             else yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
-    path.write_text(text, encoding="utf-8")
+    _atomic_write_0600(path, text.encode("utf-8"))
     return backup
 
 
@@ -898,14 +998,17 @@ def _worker_autostart(args: argparse.Namespace) -> int:
         secrets_dir = args.config.parent / "secrets"
         token_path = secrets_dir / f"kaggle_api_token_{args.worker_id}"
         reference = (provider.get("secrets") or {}).get("kaggle_api_token")
+        if reference is None and token_path.is_symlink():
+            raise ConfigError(f"{token_path} is a symlink; replace it with the real 0600 token file")
+        if reference is None and token_path.exists():
+            os.chmod(token_path, 0o600)  # a hand-placed token file may be loose; tighten on reuse
         if reference is None and not token_path.exists():
             print("Kaggle API token của tài khoản sở hữu notebook (kaggle.com/settings/api -> "
                   "Generate New Token). Nội dung không hiện ra màn hình.", file=sys.stderr)
             value = getpass.getpass("Kaggle API token: ").strip()
             if not value:
                 raise ConfigError("token is empty")
-            secrets_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(secrets_dir, 0o700)
+            _prepare_secrets_dir(secrets_dir)
             fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(value + "\n")
@@ -926,12 +1029,7 @@ def _worker_autostart(args: argparse.Namespace) -> int:
             report["warning"] = ("launch.token: kaggle-secret: token worker trong Kaggle Secret không tự "
                                  "hết hạn; nếu nghi lộ, xoay vòng bằng `kite worker rotate-token` rồi "
                                  "cập nhật Kaggle Secret")
-    validate_config(raw)
-    backup = args.config.with_name(f"{args.config.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    shutil.copy2(args.config, backup)
-    text = (json.dumps(raw, ensure_ascii=False, indent=2) + "\n" if args.config.suffix == ".json"
-            else yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
-    args.config.write_text(text, encoding="utf-8")
+    backup = _save_config(args.config, raw)
     report["backup"] = str(backup)
     report["next"] = ["sudo systemctl restart kite-gateway", f"kite worker start {args.worker_id}",
                       "kite worker status"] if not args.off else ["sudo systemctl restart kite-gateway"]
@@ -1262,6 +1360,75 @@ def _web_admin(args: argparse.Namespace, store, sealer) -> int:
     return 0
 
 
+def _gateway_timeout_seconds(method: str, path: str) -> float:
+    """How long the web waits on one gateway call (V4-6).
+
+    Reads (``GET /status``, browser status/token) feed page loads and the
+    live WS loop: a hung gateway must fail fast into the "gateway down"
+    state instead of holding every page open for the old flat 30s. Wake and
+    browser-open legitimately take minutes (notebook start, Chromium
+    launch); the remaining mutations keep 30s.
+    """
+    if path in ("/kite/wake", "/kite/browser/open"):
+        return 600.0
+    if method == "GET":
+        return 3.0
+    return 30.0
+
+
+class _QuotaCache:
+    """Stale-while-revalidate cache for the Kaggle GPU quota reading.
+
+    Việc 8: the Kaggle CLI spawn + network call takes seconds under load;
+    when the 600s cache expired it blocked the whole Overview burst
+    (measured 2.9s), so a stale reading is served immediately while the
+    refresh runs in the background — the weekly GPU quota moves slowly and
+    the next poll sees the fresh value.
+
+    V4-6: the cold start used to await that first refresh in full (the CLI
+    probe allows 60s per provider), so the first Overview load after every
+    web restart waited on Kaggle. A cold call now waits at most
+    ``cold_wait`` seconds for the in-flight refresh and then answers {}
+    (the same shape as "no Kaggle provider") while the refresh finishes in
+    the background; a refresh that fails fast still raises, exactly as the
+    uncapped await did.
+    """
+
+    def __init__(self, read: Callable[[], dict], *, ttl: float = 600.0,
+                 cold_wait: float = 1.5, clock: Callable[[], float] = time.time):
+        self._read = read
+        self._ttl = ttl
+        self._cold_wait = cold_wait
+        self._clock = clock
+        self._at = 0.0
+        self._value: dict | None = None
+        self._task: asyncio.Task | None = None
+
+    async def _refresh(self) -> dict:
+        value = await asyncio.to_thread(self._read)
+        self._at = self._clock()
+        self._value = value
+        return value
+
+    async def get(self) -> dict:
+        task = self._task
+        if task is None or task.done():
+            if self._value is not None and self._clock() - self._at < self._ttl:
+                return self._value
+            task = asyncio.create_task(self._refresh())
+            # A background refresh that fails must not surface as an
+            # unretrieved task exception; the awaiting path still raises.
+            task.add_done_callback(
+                lambda t: None if t.cancelled() else t.exception())
+            self._task = task
+        if self._value is not None:
+            return self._value
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), self._cold_wait)
+        except TimeoutError:
+            return {}
+
+
 def _web_serve(args: argparse.Namespace, store, sealer) -> int:
     import aiohttp
     import uvicorn
@@ -1287,47 +1454,44 @@ def _web_serve(args: argparse.Namespace, store, sealer) -> int:
     base = f"http://{config.gateway.host}:{config.gateway.port}"
 
     async def gateway(method: str, path: str, body: dict | None) -> dict:
-        timeout = aiohttp.ClientTimeout(total=600 if path in ("/kite/wake", "/kite/browser/open") else 30)
+        timeout = aiohttp.ClientTimeout(total=_gateway_timeout_seconds(method, path))
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.request(method, base + path, json=body, timeout=timeout) as response:
                     data = await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError,
+                UnicodeDecodeError) as exc:
             raise GatewayDown(f"{type(exc).__name__}") from exc
         if response.status >= 400:
-            raise ValueError((data or {}).get("error") or f"gateway HTTP {response.status}")
+            # A garbled error body (valid JSON, wrong shape) must still be
+            # the gateway's refusal, not an AttributeError escaping as a
+            # web 500 (A1, Pha 4).
+            reason = data.get("error") if isinstance(data, dict) else None
+            raise ValueError(reason or f"gateway HTTP {response.status}")
         return data
 
     async def restart(services: list[str]) -> dict:
-        from . import stack
+        from . import service_restart
 
-        if stack.in_compose():          # kite-stack on the host restarts the containers
-            queued = stack.request("restart", services=services)
-            return {"ok": True, "services": services, "queued": True, "request": queued["request"], "error": None}
-        done = await asyncio.to_thread(subprocess.run, ["sudo", "-n", "systemctl", "restart", *services],
-                                       capture_output=True, text=True, timeout=120)
-        return {"ok": done.returncode == 0, "services": services, "error": done.stderr.strip()[-300:] or None}
+        return await asyncio.to_thread(service_restart.restart_services, services,
+                                       config_path=config_path, gateway_host=config.gateway.host,
+                                       gateway_port=config.gateway.port, state_dir=config_path.parent)
 
-    cache: dict = {"at": 0.0, "value": None}
+    def read_quota() -> dict:
+        from .doctor import default_probes, gpu_quota
+        from .launcher import kaggle_command
 
-    async def quota() -> dict:
-        if time.time() - cache["at"] < 600:
-            return cache["value"]
+        out = {}
+        for p in load_config(config_path).providers:
+            token = p.secrets.get("kaggle_api_token", "")
+            if p.adapter == "pull" and p.enabled and token.startswith("file:"):
+                status, detail, _fix = gpu_quota(default_probes(), kaggle_command(), token[5:])
+                out[p.effective_worker_id] = {"status": status, "detail": detail}
+        return out
 
-        def read() -> dict:
-            from .doctor import default_probes, gpu_quota
-            from .launcher import kaggle_command
-
-            out = {}
-            for p in load_config(config_path).providers:
-                token = p.secrets.get("kaggle_api_token", "")
-                if p.adapter == "pull" and p.enabled and token.startswith("file:"):
-                    status, detail, _fix = gpu_quota(default_probes(), kaggle_command(), token[5:])
-                    out[p.effective_worker_id] = {"status": status, "detail": detail}
-            return out
-
-        cache.update(at=time.time(), value=await asyncio.to_thread(read))
-        return cache["value"]
+    # SWR + capped cold wait: see _QuotaCache. The web's quota callable is
+    # the cache's get(); page endpoints never wait on the Kaggle CLI.
+    quota = _QuotaCache(read_quota).get
 
     password_file = args.config.parent / "secrets" / "opencode_server_password"
     dist = Path(__file__).resolve().parents[2] / "web" / "dist"
@@ -1336,7 +1500,11 @@ def _web_serve(args: argparse.Namespace, store, sealer) -> int:
     def opencode_locator() -> tuple[str, str | None]:
         from .web.app import find_opencode
 
-        fallback = password_file.read_text(encoding="utf-8").strip() if password_file.is_file() else None
+        fallback = None
+        if password_file.is_file() and not password_file.is_symlink():
+            if password_file.stat().st_mode & 0o077:
+                os.chmod(password_file, 0o600)  # a loose password file is tightened on use
+            fallback = password_file.read_text(encoding="utf-8").strip()
         return find_opencode(Path.home(), fallback_url, fallback)
 
     # dist is looked up on each request: `kite web build` (or kite update) swaps a new one in.
@@ -1427,13 +1595,16 @@ async def _serve_gateway(args: argparse.Namespace, config) -> None:
     notifier = _notifier(config)
     kernels = {p.effective_worker_id: p.launch.kernel for p in config.providers
                if p.adapter == "pull" and p.enabled and p.launch is not None}
-    browser = None
-    if kernels:
-        # Kite's own browser for kaggle.com (browser.py): Chromium starts only when it is used.
-        from .browser import KiteBrowser
+    # Kite's own browser for kaggle.com (browser.py) always exists, even with no
+    # provider yet: a fresh deploy must still let the owner sign in to Kaggle to
+    # create the first Kaggle worker, so the browser routes must not 404. Creating
+    # it is cheap and lazy — KiteBrowser only stores paths and mints its token;
+    # Chromium starts on first use (ensure), and a missing Chromium becomes a
+    # clear status error there instead of breaking gateway startup.
+    from .browser import KiteBrowser
 
-        browser = KiteBrowser(state_dir, kernels=kernels)
-        browser_watch = asyncio.get_running_loop().create_task(browser.watch())   # noqa: F841 (kept alive)
+    browser = KiteBrowser(state_dir, kernels=kernels)
+    browser_watch = asyncio.get_running_loop().create_task(browser.watch())   # noqa: F841 (kept alive)
     kaggle = None
     if kernels:
         from .launcher import KaggleLauncher
@@ -1497,10 +1668,13 @@ async def _serve_gateway(args: argparse.Namespace, config) -> None:
         token_file = Path(os.environ.get("KITE_SANDBOX_TOKEN_FILE")
                           or state_dir / "secrets" / "sandbox_client_token")
         sandbox_digest = issue_sandbox_client_token(token_file)
+    # access_log=None: aiohttp's access log writes the request line, and the
+    # browser screen socket carries its token in the query (?k=...) — the
+    # token must never land in a log file if logging is ever turned up.
     runner = web.AppRunner(create_app(gateway, launcher=launcher, worker_code=worker_code, browser=browser,
                                       switches=switches, relays=relays,
                                       sandbox_host=config.sandbox.gateway_host if config.sandbox else None,
-                                      sandbox_token_digest=sandbox_digest))
+                                      sandbox_token_digest=sandbox_digest), access_log=None)
     await runner.setup()
     hosts = [config.gateway.host]
     if config.sandbox is not None:
@@ -1586,11 +1760,8 @@ def _notify_command(args: argparse.Namespace) -> int:
         return 0
     url = f"{args.server.rstrip('/')}/{args.topic or notify.new_topic()}"
     notify.split_url(url)                          # validate before writing anything
-    secret.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(secret.parent, 0o700)
-    fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(url + "\n")
+    _prepare_secrets_dir(secret.parent)
+    _atomic_write_0600(secret, (url + "\n").encode("utf-8"))
     raw["notify"] = {"ntfy": f"file:{secret}"}
     backup = _save_config(args.config, raw)
     server, topic = notify.split_url(url)
@@ -1994,20 +2165,51 @@ def v1_hidden_test_files(task, v1_tasks: dict) -> dict[str, str] | None:
 def write_bench_criteria(results: dict, out: Path, *, state_dir: Path, network: dict,
                          gate_set: str | None, bench_root=None, worker: str = "",
                          v1_tasks: dict | None = None) -> dict:
-    """Stamp the v1 criteria block (bench-standard §9.2) into this run's ``results.json``.
+    """Stamp the v2 criteria block into this run's ``results.json``.
 
-    One record per model: per-task scores -> per-axis means -> overall + Dreyfus level,
-    all through ``bench_criteria`` (never recomputed by hand). Old-suite outcomes carry
-    no declared axes, so they contribute nothing to the axes (an all-``None`` record is
-    still stamped: the run happened, it just predates the criteria). The two run-level
-    axes: Chi phí compares this run's median GPU minutes per task with the latest
-    previous run of the same gate set + version (no baseline yet -> ``None`` -- the
-    run *becomes* the baseline); Ổn định is 100 per task unless the gateway journal
-    shows that task hit an infrastructure error (a fault task scores by pass/fail).
-    A networked run is stamped with ``gate_set=None``, so the official summary never
-    mixes it into the gate set. The official summary spans every run under
-    ``<state>/bench``, not just this file. Returns the ``criteria`` dict.
+    One record per model, all through ``bench_criteria`` (never recomputed
+    by hand): each task votes pass/fail on its ONE primary axis, an axis
+    score is the pass rate of its tasks, an axis with fewer than 3 tasks
+    is ``None`` ("chưa đủ dữ liệu"), and the overall is the mean of the
+    axes that have data (``overall_axes`` says how many). A vote's
+    identity is ``(suite, task_id)``: an outcome votes only for a task
+    of its OWN suite that declared an axis before the run -- a v1
+    outcome for a task in ``v1_tasks`` (the set being scored; the
+    task's axis wins over the outcome's, a legacy ``axes`` declaration
+    votes only through its recorded migration), a lead outcome for a
+    scenario in the code-declared registry. The old code suite declares
+    no axis, so its outcomes never vote and never borrow another
+    suite's axis through a colliding id. One task, one vote:
+    duplicates keep the first valid vote (lead registry ids win a
+    cross-suite collision) and counts count tasks, never outcomes.
+    Every outcome that does not vote is recorded in the stamp's
+    ``unscored_outcomes`` with its reason.
+    Per-axis pass rules: Tốc độ also needs ``wall_seconds <= par_seconds``,
+    Chi phí also needs every declared budget the worker measured to be
+    within budget -- GPU minutes from the outcome's ``gpu_seconds``, USD
+    from the relay spend journal lines tagged with the task's run id
+    (the per-task split of the spend ledger; the outcome's ``usd`` is
+    the fallback when the journal has no line for the task) -- with at
+    least one budget really graded, so a worker reporting no cost
+    measurement fails Chi phí and the stamp records the missing
+    measurement (``cost_missing_measurements``; a measurement or budget
+    that is present but broken -- inf/NaN/negative/not a number -- is
+    named in ``invalid_measurements``/``invalid_budgets`` and the stamp
+    carries cleaned finite values or ``None``, never inf/NaN), Ổn định
+    also needs no infrastructure error/rerun in the task's own
+    execution (gateway journal tags: the task's tag, its ``-r`` rerun,
+    its ``-t2`` second try, its ``-bN`` best-of-N helpers -- plus
+    outcome infra fields).
+    Outcomes with no
+    primary axis (old code suite) contribute nothing; an all-``None``
+    record is still stamped. Previous runs' stamps are read for the
+    official summary only -- v1 stamps keep their v1 numbers and never mix
+    into the v2 official (version separation in ``bench_criteria``).
+    A networked run is stamped with ``gate_set=None``, so the official
+    summary never mixes it into the gate set. Returns the ``criteria`` dict.
     """
+    import math
+
     from . import bench, bench_criteria as bc, bench_stats
 
     v1_tasks = v1_tasks or {}
@@ -2021,15 +2223,134 @@ def write_bench_criteria(results: dict, out: Path, *, state_dir: Path, network: 
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            previous.extend((data.get("criteria") or {}).get("runs") or [])
+            # Junk shapes are skipped with a warning, never a crash
+            # (same hardening as bench_api.criteria_records): a
+            # results.json that is not a mapping, a criteria block that
+            # is not a mapping, a runs value that is not a list, or a
+            # run entry without a run_id simply contributes no previous
+            # run to the official summary.
+            if not isinstance(data, dict):
+                print(f"cảnh báo: bỏ qua {path}: results.json không phải mapping",
+                      file=sys.stderr)
+                continue
+            criteria_block = data.get("criteria")
+            runs = criteria_block.get("runs") if isinstance(criteria_block, dict) else None
+            if not isinstance(runs, list):
+                continue
+            for run in runs:
+                if isinstance(run, dict) and isinstance(run.get("run_id"), str) \
+                        and run["run_id"]:
+                    previous.append(run)
+                else:
+                    print(f"cảnh báo: bỏ qua một run trong {path}: "
+                          "không phải mapping hoặc thiếu run_id", file=sys.stderr)
     journal = Journal(Path(state_dir) / "journal")
+
+    def own_gateway_tag(tag, task_run_id):
+        """Whether a gateway journal tag belongs to this task run's own
+        execution: the task's tag, its infra rerun ``-r``, its second
+        try ``-t2``, and its best-of-N helpers ``-bN`` (sub-calls of
+        the task's own attempt, not retries -- an infra failure in a
+        helper is still the task's own infra failure, so it fails
+        Ổn định; the rerun's helpers ``-r-bN`` count the same way).
+        Another task's tag never matches: helper suffixes must be
+        digits, so a neighbouring run id cannot leak in by prefix."""
+        if not isinstance(tag, str):
+            return False
+        if tag in (task_run_id, f"{task_run_id}-r", f"{task_run_id}-t2"):
+            return True
+        for prefix in (f"{task_run_id}-b", f"{task_run_id}-r-b"):
+            if tag.startswith(prefix) and tag[len(prefix):].isdigit():
+                return True
+        return False
 
     def infra_hit(task_run_id):
         if not task_run_id:
             return False
         records = [r for r in journal.read("gateway")
-                   if r.get("tag") == task_run_id or r.get("tag") == f"{task_run_id}-r"]
+                   if own_gateway_tag(r.get("tag"), task_run_id)]
         return bool(bench.infra_errors(records))
+
+    # The relay spend ledger's per-task split: every settled charge is a
+    # journal ``spend`` line carrying the request tag (the task's run id,
+    # plus ``-b`` best-of-N helpers -- the same convention task_usage
+    # sums by). The durable SQLite ledger keeps worker/day totals only,
+    # so the tagged journal lines are what attribute USD to one task.
+    spend_by_tag: dict[str, list[float]] = {}
+    spend_invalid_tags: set[str] = set()
+    for spend_record in journal.read("spend"):
+        tag, usd = spend_record.get("tag"), spend_record.get("usd")
+        if not isinstance(tag, str):
+            continue
+        if isinstance(usd, (int, float)) and not isinstance(usd, bool) \
+                and math.isfinite(usd) and usd >= 0:
+            spend_by_tag.setdefault(tag, []).append(float(usd))
+        elif usd is not None:
+            # A spend line naming the task with an unusable amount
+            # (inf/NaN/negative/not a number) is a broken measurement,
+            # recorded as invalid in the stamp -- never summed, never
+            # a crash, never a silent $0.
+            spend_invalid_tags.add(tag)
+
+    def spend_usd(task_run_id):
+        """USD the spend journal attributes to one task run, or None when
+        no spend line names it (a GPU worker writes none: no USD
+        measurement, which is not the same as a measured $0)."""
+        if not task_run_id:
+            return None
+        amounts = [usd for tag, values in spend_by_tag.items()
+                   if tag == task_run_id or tag.startswith(f"{task_run_id}-b")
+                   for usd in values]
+        return round(sum(amounts), 6) if amounts else None
+
+    def outcome_cost_usd(outcome):
+        """The task's measured USD: the spend journal first (source of
+        truth), else the outcome's own USD. ``task_usage`` writes
+        ``usd: 0.0`` for a run with no spend lines (Kaggle), so a bare
+        outcome ``usd`` only counts as a measurement when positive; an
+        explicit ``cost_usd`` counts even at 0 (a free relay worker
+        really did measure $0)."""
+        measured = spend_usd(outcome.get("task_id"))
+        if measured is not None:
+            return measured
+        raw = outcome.get("cost_usd", outcome.get("usd"))
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) \
+                and math.isfinite(raw) and raw >= 0 \
+                and ("cost_usd" in outcome or raw > 0):
+            return round(float(raw), 6)
+        return None
+
+    def cost_usd_detail_input(outcome, measured_usd):
+        """What the criteria sees for USD: the measured value, or an
+        invalid marker when a measurement was reported but unusable
+        (a spend line with an inf/NaN amount, an outcome ``cost_usd``
+        that is not a finite non-negative number), so the stamp records
+        ``cost_usd`` as an invalid measurement instead of a plain
+        missing one. The Kaggle ``usd: 0.0`` convention (no spend lines)
+        stays missing, not invalid."""
+        if measured_usd is not None:
+            return measured_usd
+        task_run_id = outcome.get("task_id")
+        if task_run_id and any(tag == task_run_id or tag.startswith(f"{task_run_id}-b")
+                               for tag in spend_invalid_tags):
+            return math.inf
+        if "cost_usd" in outcome:
+            raw = outcome.get("cost_usd")
+            if raw is not None and not (isinstance(raw, (int, float))
+                                        and not isinstance(raw, bool)
+                                        and math.isfinite(raw) and raw >= 0):
+                return math.inf
+        return None
+
+    def clean_number(value):
+        """A stamp-safe number: a finite non-bool number as a float,
+        else ``None``. The stamp never carries inf/NaN (not strict
+        JSON) or a non-number where a measurement belongs; the broken
+        field is named in ``invalid_measurements`` instead."""
+        if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and math.isfinite(value):
+            return float(value)
+        return None
 
     def median(values):
         values = sorted(values)
@@ -2042,58 +2363,207 @@ def write_bench_criteria(results: dict, out: Path, *, state_dir: Path, network: 
     records = []
     for model, entry in (results.get("models") or {}).items():
         task_records = []
-        per_axis: dict[str, list] = {axis: [] for axis in bc.AXES}
+        counts: dict[str, dict[str, int]] = {axis: {"passed": 0, "total": 0} for axis in bc.AXES}
+        votes: dict[str, list[float]] = {axis: [] for axis in bc.AXES}
         gpu_minutes: list[float] = []
-        stability: list[float] = []
-        for outcome in (entry.get("code") or []) + (entry.get("v1") or []):
+        # Resolve every outcome's vote by (suite, task_id) BEFORE any
+        # counting: the axis comes from the outcome's own suite only --
+        # a v1 outcome from its task in ``v1_tasks`` (the task's axis
+        # wins; the outcome's differing axis is recorded, not obeyed),
+        # a lead outcome from the code-declared scenario registry, a
+        # code-suite outcome from nowhere (that suite declares no axis,
+        # so it can never borrow a v1 task's axis through a colliding
+        # id like ``C1-bugfix``, and a v1 outcome can never borrow a
+        # lead scenario's axis through ``L05``). An outcome matching no
+        # task of its suite does not vote; it is recorded in the
+        # stamp's ``unscored_outcomes``. When no scored set was handed
+        # in (``v1_tasks`` empty), a v1 outcome's own axis -- set by
+        # the dispatch from its task before the run -- is the
+        # declaration; a bare legacy ``axes`` list without a recorded
+        # migration never becomes a v2 vote on its own.
+        suite_outcomes = [(suite, outcome)
+                          for suite in ("code", "v1", "lead")
+                          for outcome in (entry.get(suite) or [])]
+        resolved = []   # (suite, outcome, axis, bench_task, migrated, outcome_axis_mismatch)
+        unscored: list[tuple[int, dict]] = []
+        for order, (suite, outcome) in enumerate(suite_outcomes):
             task_id = outcome.get("id")
-            bench_task = v1_tasks.get(task_id)
-            axes = list(outcome.get("axes") or (list(bench_task.axes) if bench_task else []))
-            if not axes:
+            outcome_axis = outcome.get("axis")
+            bench_task = None
+            migrated: list = []
+            axis = None
+            reason = None
+            if not isinstance(task_id, str) or not task_id:
+                reason = "missing_task_id"
+            elif suite == "code":
+                reason = "code_suite_declares_no_axis"
+            elif suite == "lead":
+                axis = bench.LEAD_SCENARIO_AXES.get(str(task_id))
+                if axis is None:
+                    reason = "unmatched_task"
+            elif task_id in v1_tasks:
+                bench_task = v1_tasks[task_id]
+                axis = bench_task.axis
+                migrated = list(bench_task.migrated_from_axes)
+                if axis not in bc.AXES:
+                    axis, reason = None, "unknown_axis"
+            elif v1_tasks:
+                reason = "unmatched_task"
+            elif outcome_axis in bc.AXES:
+                axis = outcome_axis
+                raw_migrated = outcome.get("migrated_from_axes")
+                migrated = (list(raw_migrated)
+                            if isinstance(raw_migrated, (list, tuple)) else [])
+            elif outcome_axis:
+                reason = "unknown_axis"
+            elif outcome.get("axes"):
+                reason = "legacy_axes_not_migrated"
+            else:
+                reason = "no_declared_axis"
+            if reason is not None:
+                unscored.append((order, {"suite": suite, "task_id": task_id,
+                                         "reason": reason}))
                 continue
-            passed = bool(outcome.get("passed"))
-            common = float(outcome["score_100"]) if "score_100" in outcome else (100.0 if passed else 0.0)
-            scores_by_axis: dict[str, float] = {}
-            if ("Tốc độ" in axes and bench_task is not None and bench_task.par_seconds
-                    and outcome.get("wall_seconds")):
-                scores_by_axis["Tốc độ"] = bc.round_score(
-                    100 * min(1, bench_task.par_seconds / outcome["wall_seconds"]))
-            for axis in axes:
-                if axis in ("Chi phí", "Ổn định"):
-                    continue            # run-level axes, scored below
-                per_axis[axis].append(scores_by_axis.get(axis, common))
-            # Ổn định (spec §4): every task in the run contributes, whether or not it
-            # declares the axis -- a fault task scores by pass/fail, any other task by
-            # whether it had to be rerun after an infrastructure error. Scenario outcomes
-            # never ran in the sandbox, so they do not contribute here.
-            if outcome.get("kind") in ("code", "repo", "terminal", None):
-                if bench_task is not None and bench_task.fault:
-                    stability.append(100.0 if passed else 0.0)
-                else:
-                    stability.append(0.0 if infra_hit(outcome.get("task_id")) else 100.0)
-            if outcome.get("gpu_seconds"):
-                gpu_minutes.append(round(outcome["gpu_seconds"] / 60, 1))
-            task_record = {"task_id": task_id, "axes": axes, "score": common}
-            if scores_by_axis:
-                task_record["scores_by_axis"] = scores_by_axis
+            mismatch = outcome_axis if outcome_axis and outcome_axis != axis else None
+            resolved.append((order, suite, outcome, axis, bench_task, migrated, mismatch))
+        # One task, one vote: the FIRST valid vote for a task id wins,
+        # except that a lead registry id (L01-L24, reserved in code for
+        # the gate scenarios) wins a cross-suite collision over a v1
+        # task reusing the id. Later duplicates are recorded, never
+        # counted, so the <3-task floor counts tasks, not outcomes.
+        # (The infra ``-r`` rerun keeps its own rule: kite_run returns
+        # only the rerun's outcome, whose infra signal fails Ổn định.)
+        priority = {"lead": 0, "v1": 1, "code": 2}
+        winners: dict = {}
+        for index, item in enumerate(resolved):
+            task_id = item[2].get("id")
+            current = winners.get(task_id)
+            if current is None or priority[item[1]] < priority[resolved[current][1]]:
+                winners[task_id] = index
+        winning = set(winners.values())
+        for index, item in enumerate(resolved):
+            if index in winning:
+                continue
+            winner_suite = resolved[winners[item[2].get("id")]][1]
+            unscored.append((item[0], {
+                "suite": item[1], "task_id": item[2].get("id"),
+                "reason": ("duplicate_outcome" if winner_suite == item[1]
+                           else "id_collision_cross_suite")}))
+        unscored_outcomes = [entry_ for _, entry_ in sorted(unscored)]
+        for index, (order, suite, outcome, axis, bench_task, migrated, mismatch) in enumerate(resolved):
+            if index not in winning:
+                continue
+            task_id = outcome.get("id")
+            checker_passed = bool(outcome.get("passed"))
+            wall = outcome.get("wall_seconds")
+            if wall is None:
+                wall = outcome.get("seconds")
+            par = bench_task.par_seconds if bench_task else outcome.get("par_seconds")
+            gpu_seconds = outcome.get("gpu_seconds")
+            # What the criteria grades for GPU minutes: the rounded
+            # minutes of a real measurement; a broken one (inf/NaN/
+            # negative/not a number) passes through so the detail names
+            # it invalid instead of the driver silently calling it
+            # missing. gpu_seconds 0/absent stays missing (a GPU worker
+            # that measured nothing), as before.
+            if isinstance(gpu_seconds, (int, float)) and not isinstance(gpu_seconds, bool):
+                gpu_detail_input = (round(gpu_seconds / 60, 1) if gpu_seconds > 0
+                                    and math.isfinite(gpu_seconds)
+                                    else (gpu_seconds / 60 if gpu_seconds != 0 else None))
+            elif gpu_seconds is None:
+                gpu_detail_input = None
+            else:
+                gpu_detail_input = gpu_seconds
+            cost_gpu_minutes = (gpu_detail_input
+                                if isinstance(gpu_detail_input, (int, float))
+                                and math.isfinite(gpu_detail_input) and gpu_detail_input > 0
+                                else None)
+            # Budgets go to the criteria RAW (BenchTask budgets are
+            # validator-checked finite; an outcome-fallback budget that
+            # is inf/NaN/negative is a broken declaration the criteria
+            # fails and names in invalid_budgets -- cleaning it to None
+            # here would let the other basis pass the task quietly).
+            # The stamp carries the cleaned finite value or None.
+            budget = (bench_task.cost_budget_gpu_minutes if bench_task
+                      else outcome.get("cost_budget_gpu_minutes"))
+            cost_usd = outcome_cost_usd(outcome)
+            budget_usd = (bench_task.cost_budget_usd if bench_task
+                          else outcome.get("cost_budget_usd"))
+            cost_detail = bc.cost_axis_detail(
+                cost_gpu_minutes=gpu_detail_input, cost_budget_gpu_minutes=budget,
+                cost_usd=cost_usd_detail_input(outcome, cost_usd),
+                cost_budget_usd=budget_usd)
+            speed_detail = bc.speed_axis_detail(wall_seconds=wall, par_seconds=par)
+            # Broken fields, named for the stamp: speed fields by name,
+            # cost bases by their stamp field names. Measurements and
+            # budgets stay separate lists, mirroring the criteria detail.
+            cost_field = {bc.COST_BASIS_GPU_MINUTES: "cost_gpu_minutes",
+                          bc.COST_BASIS_USD: "cost_usd"}
+            budget_field = {bc.COST_BASIS_GPU_MINUTES: "cost_budget_gpu_minutes",
+                            bc.COST_BASIS_USD: "cost_budget_usd"}
+            invalid_measurements = (
+                list(speed_detail["invalid_measurements"])
+                + [cost_field[basis] for basis in cost_detail["invalid_measurements"]])
+            invalid_budgets = [budget_field[basis]
+                               for basis in cost_detail["invalid_budgets"]]
+            # Ổn định signal: the gateway journal for this task's run id,
+            # plus infra fields the outcome itself carries. Lead scenarios
+            # have no journal tag, so for them only the outcome fields can
+            # speak (recorded per task as ``infra_checked``).
+            hit = bool(outcome.get("infra_rerun") or outcome.get("infra_errors")
+                       or infra_hit(outcome.get("task_id")))
+            axis_passed = bc.task_counts_as_passed(
+                axis, checker_passed, wall_seconds=wall, par_seconds=par,
+                cost_gpu_minutes=gpu_detail_input,
+                cost_budget_gpu_minutes=budget,
+                cost_usd=cost_usd_detail_input(outcome, cost_usd),
+                cost_budget_usd=budget_usd, infra_hit=hit)
+            counts[axis]["total"] += 1
+            counts[axis]["passed"] += 1 if axis_passed else 0
+            votes[axis].append(100.0 if axis_passed else 0.0)
+            if cost_gpu_minutes is not None:
+                gpu_minutes.append(cost_gpu_minutes)
+            raw_score = clean_number(outcome.get("score_100"))
+            common = raw_score if raw_score is not None else (100.0 if checker_passed else 0.0)
+            task_record = {"task_id": task_id, "suite": suite,
+                           "axis": axis, "axes": [axis],
+                           "passed": axis_passed, "checker_passed": checker_passed,
+                           "score": common,
+                           # Stamp values are cleaned finite numbers or
+                           # None (never inf/NaN); a broken field is
+                           # named in invalid_measurements/invalid_budgets.
+                           "wall_seconds": clean_number(wall),
+                           "par_seconds": clean_number(par),
+                           "cost_gpu_minutes": cost_gpu_minutes,
+                           "cost_budget_gpu_minutes": clean_number(budget),
+                           "cost_usd": cost_usd,
+                           "cost_budget_usd": clean_number(budget_usd),
+                           # Which declared budgets were really graded, and
+                           # which had no measurement: a Chi phí task with
+                           # no graded basis failed for missing measurement,
+                           # recorded here instead of a fabricated cost.
+                           "cost_graded_bases": cost_detail["graded_bases"],
+                           "cost_missing_measurements": cost_detail["missing_measurements"],
+                           "invalid_measurements": invalid_measurements,
+                           "invalid_budgets": invalid_budgets,
+                           "infra_hit": hit,
+                           "infra_checked": bool(outcome.get("task_id")
+                                                 or outcome.get("infra_rerun")
+                                                 or outcome.get("infra_errors"))}
+            if migrated:
+                task_record["migrated_from_axes"] = migrated
+            if mismatch is not None:
+                # The task's declared axis won; the outcome's differing
+                # axis is kept on the record instead of obeyed.
+                task_record["outcome_axis"] = mismatch
+                task_record["axis_mismatch"] = True
             task_records.append(task_record)
-        axis_scores = {axis: bc.axis_score(per_axis[axis]) for axis in bc.AXES}
-        # Standard error of each axis over its tasks: how far one run's axis score is from noise.
-        axis_errors = {axis: bench_stats.mean_se(stability if axis == "Ổn định" else per_axis[axis])[1]
-                       for axis in bc.AXES}
+        # Standard error of each axis over its 0/100 votes: how far one
+        # run's axis score is from noise.
+        axis_errors = {axis: bench_stats.mean_se(votes[axis])[1] for axis in bc.AXES}
         cost_basis = median(gpu_minutes)
-        if gate_set is not None and cost_basis:
-            same = [r for r in previous
-                    if r.get("gate_set") == gate_set
-                    and r.get("criteria_version") == bc.CRITERIA_VERSION
-                    and r.get("cost_basis_gpu_minutes_median")]
-            if same:
-                axis_scores["Chi phí"] = bc.round_score(
-                    100 * min(1, same[-1]["cost_basis_gpu_minutes_median"] / cost_basis))
-        if stability:
-            axis_scores["Ổn định"] = bc.axis_score(stability)
         record = bc.build_run_result(
-            axis_scores=axis_scores,
+            axis_counts=counts,
             system_config={"worker": worker, "model": model,
                            "harness": "poc/kaggle_worker/bench.py",
                            "harness2": "poc/kaggle_worker/harness2.py"},
@@ -2101,13 +2571,17 @@ def write_bench_criteria(results: dict, out: Path, *, state_dir: Path, network: 
         record["run_id"] = f"{Path(out).name}-{re.sub(r'[^a-z0-9]+', '-', model.lower()).strip('-')}"
         record["started"] = results.get("started")
         record["tasks"] = task_records
+        record["unscored_outcomes"] = unscored_outcomes
         record["cost_basis_gpu_minutes_median"] = cost_basis
         record["axes_se"] = {axis: None if se is None else bc.round_score(se) for axis, se in axis_errors.items()}
         records.append(record)
-    annotated, official = bc.annotate_runs(previous + records, gate_set="gate-v1")
+    # The official summary is for this run's gate set (a networked run,
+    # gate_set=None, still reports the gate-v1 official it does not join).
+    annotated, official = bc.annotate_runs(previous + records,
+                                           gate_set=gate_set or "gate-v1")
     new_ids = {r["run_id"] for r in records}
     criteria = {"criteria_version": bc.CRITERIA_VERSION, "gate_set": gate_set,
-                "runs": [r for r in annotated if r["run_id"] in new_ids],
+                "runs": [r for r in annotated if r.get("run_id") in new_ids],
                 "official": official}
     results["criteria"] = criteria
     (Path(out) / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2),
@@ -2127,8 +2601,15 @@ def check_no_leased_tasks(db_path: Path) -> list[dict]:
 
     if not Path(db_path).exists():
         return []
-    with SQLiteSchedulerStore(Path(db_path)) as store:
-        leased = leased_tasks(store)
+    try:
+        with SQLiteSchedulerStore(Path(db_path)) as store:
+            leased = leased_tasks(store)
+    except Exception as exc:
+        # Fail closed with the true reason (mirrors bench_start): an
+        # unreadable scheduler store cannot prove no task holds the GPU.
+        raise ConfigError(
+            f"chưa chạy bench được: không đọc được trạng thái task đang chạy "
+            f"({exc}); kiểm tra kho scheduler rồi chạy `kite bench run` lại") from exc
     if leased:
         raise ConfigError(
             f"đang có task chạy ({leased_tasks_text(leased)}): bench giữ GPU nên không đo cùng lúc được. "
@@ -2163,27 +2644,68 @@ def _bench_command(args: argparse.Namespace) -> int:
         return 0
     if args.bench_command == "import":
         # No operator config or gateway needed: the importers validate the
-        # produced task against bench-standard v1 themselves, and a skip
-        # (source not expressible in v1) is a reported outcome, not a crash.
+        # produced task against the bench standard themselves, and a skip
+        # (source not expressible) is a reported outcome, not a crash.
         from . import bench_importers as bi
 
         dest_root = args.dest_root.expanduser() if args.dest_root else args.config.parent / "bench-tasks"
         if args.import_source == "terminal-bench":
-            result = bi.import_terminal_bench(args.src.expanduser(), dest_root, task_id=args.task_id)
+            for name, value in (("par-seconds", args.par_seconds),
+                                ("cost-budget-gpu-minutes", args.cost_budget_gpu_minutes),
+                                ("cost-budget-usd", args.cost_budget_usd)):
+                if value is not None and not (math.isfinite(value) and value > 0):
+                    raise ConfigError(f"--{name} phải là số dương hữu hạn")
+            axis, axis_by_category = bi.parse_axis_override(args.axis)
+            expected_files = None
+            if args.expected_files is not None:
+                expected_files = [p.strip() for p in args.expected_files.split(",") if p.strip()]
+                if not expected_files:
+                    raise ConfigError("--expected-files phải có ít nhất một đường dẫn")
+            result = bi.import_terminal_bench(
+                args.src.expanduser(), dest_root, task_id=args.task_id,
+                axis=axis, axis_by_category=axis_by_category or None,
+                par_seconds=args.par_seconds,
+                cost_budget_gpu_minutes=args.cost_budget_gpu_minutes,
+                cost_budget_usd=args.cost_budget_usd,
+                expected_files=expected_files,
+                lesson_ref=(args.lesson_ref.strip()
+                            if args.lesson_ref and args.lesson_ref.strip() else None))
         else:
             for name, value in (("agent-timeout", args.agent_timeout), ("test-timeout", args.test_timeout)):
-                if value <= 0:
-                    raise ConfigError(f"--{name} phải là số giây dương")
+                if not (math.isfinite(value) and value > 0):
+                    raise ConfigError(f"--{name} phải là số giây dương hữu hạn")
+            for name, value in (("par-seconds", args.par_seconds),
+                                ("cost-budget-gpu-minutes", args.cost_budget_gpu_minutes),
+                                ("cost-budget-usd", args.cost_budget_usd)):
+                if value is not None and not (math.isfinite(value) and value > 0):
+                    raise ConfigError(f"--{name} phải là số dương hữu hạn")
             checkout = args.repo_checkout.expanduser()
             if not checkout.is_dir():
                 raise ConfigError(f"--repo-checkout {checkout} không phải thư mục")
+            axis, axis_by_repo, axis_by_instance = bi.parse_swe_axis_override(args.axis)
+            expected_files = None
+            if args.expected_files is not None:
+                expected_files = [p.strip() for p in args.expected_files.split(",") if p.strip()]
+                if not expected_files:
+                    raise ConfigError("--expected-files phải có ít nhất một đường dẫn")
             instance = bi.load_swebench_instance_file(args.instance_file.expanduser(), args.instance_id)
             result = bi.import_swebench(instance, dest_root,
                                         timeouts={"agent": args.agent_timeout, "test": args.test_timeout},
-                                        repo_checkout=checkout)
+                                        repo_checkout=checkout,
+                                        axis=axis,
+                                        axis_by_repo=axis_by_repo or None,
+                                        axis_by_instance=axis_by_instance or None,
+                                        par_seconds=args.par_seconds,
+                                        cost_budget_gpu_minutes=args.cost_budget_gpu_minutes,
+                                        cost_budget_usd=args.cost_budget_usd,
+                                        expected_files=expected_files,
+                                        lesson_ref=(args.lesson_ref.strip()
+                                                    if args.lesson_ref and args.lesson_ref.strip()
+                                                    else None))
         _emit({"ok": result.ok, "task_id": result.task_id,
                "dest": str(result.dest) if result.dest else None, "source": result.source,
-               "skipped": result.skipped, "reason": result.reason, "warnings": list(result.warnings)})
+               "skipped": result.skipped, "reason": result.reason, "warnings": list(result.warnings),
+               "axis": result.axis, "axis_source": result.axis_source})
         return 0 if result.ok else 1
     config = _load_operator_config(args)
     if args.bench_command == "apply":
@@ -2379,6 +2901,15 @@ def _bench_command(args: argparse.Namespace) -> int:
         lock = bench.acquire_lock(args.config.parent, label=args.label or out.name, out=out)
     except bench.BenchBusy as exc:
         raise ConfigError(str(exc)) from exc
+    # Re-check after taking the lock (same race closure as bench_start):
+    # a task leased between the check above and the lock must still
+    # refuse the run; the lease side holds a shared lock across its
+    # commit, so any lease that beat us to the lock is visible now.
+    try:
+        check_no_leased_tasks(_db_path(args))
+    except ConfigError:
+        bench.release_lock(lock)
+        raise
     log(f"bench -> {out} | models {models} | suites {suites} | {len(scenarios)} kịch bản, {len(code_tasks)} task code"
         f" | harness {harness}")
     proxy = None
@@ -2506,14 +3037,12 @@ def _sandbox_command(args: argparse.Namespace) -> int:
 
 def _operator_command(args: argparse.Namespace) -> int:
     if args.command == "setup":
-        secrets_dir = args.config.parent / "secrets"
-        secrets_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(secrets_dir, 0o700)
+        secrets_dir = _prepare_secrets_dir(args.config.parent / "secrets")
         if args.secret_name:
             if not args.secret_name.replace("_", "").isalnum() or not args.secret_name[0].isalpha():
                 raise ConfigError("secret name must contain only letters, digits, and underscores")
             secret_path = secrets_dir / args.secret_name.lower()
-            if secret_path.exists():
+            if secret_path.is_symlink() or secret_path.exists():
                 raise ConfigError("secret file already exists; refusing to overwrite it")
             value = getpass.getpass(f"Enter value for {args.secret_name} (input hidden): ")
             if not value:
@@ -2601,13 +3130,12 @@ def _operator_command(args: argparse.Namespace) -> int:
                 if item["id"] == provider.id:
                     item["enabled"] = True
                     break
-            temp_path = args.config.with_suffix(args.config.suffix + ".tmp")
             if args.config.suffix.lower() == ".json":
-                temp_path.write_text(json.dumps(raw_config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                text = json.dumps(raw_config, indent=2, sort_keys=True) + "\n"
             else:
                 import yaml
-                temp_path.write_text(yaml.safe_dump(raw_config, sort_keys=False), encoding="utf-8")
-            temp_path.replace(args.config)
+                text = yaml.safe_dump(raw_config, sort_keys=False)
+            _atomic_write_0600(args.config, text.encode("utf-8"))
             _emit({"provider_id": provider.id, "enabled": True})
             return 0
         if args.provider_command == "sync":
@@ -2679,14 +3207,9 @@ def _operator_command(args: argparse.Namespace) -> int:
             token_path = args.config.parent / "secrets" / f"worker_token_{args.worker_id}"
         if token_path.exists() and not args.force:
             raise ConfigError("token file already exists; pass --force to rotate it")
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(token_path.parent, 0o700)
+        _prepare_secrets_dir(token_path.parent)
         token = token_secrets.token_urlsafe(32)
-        temp_path = token_path.with_name(token_path.name + ".tmp")
-        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(token + "\n")
-        os.replace(temp_path, token_path)
+        _atomic_write_0600(token_path, (token + "\n").encode("utf-8"))
         _emit({"worker_id": args.worker_id, "secret_reference": f"file:{token_path.resolve()}",
                "token": token,
                "next": "Lưu token này vào Kaggle Secrets với tên KITE_WORKER_TOKEN. Token chỉ in một lần; "

@@ -39,6 +39,15 @@ def _run(runner: Runner, cmd: list[str], cwd: Path, timeout: int = 120) -> subpr
     return runner(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
 
 
+def _safe_output(text: str) -> str:
+    """Command output safe to show the owner: last 300 chars, with any URL
+    userinfo (``scheme://user:pass@host``) redacted — a git remote URL can
+    carry a token, and fetch/pull errors echo it (A8, Pha 4)."""
+    import re
+
+    return re.sub(r"(\w[\w+.-]*://)[^/@\s]+@", r"\1***@", text.strip())[-300:]
+
+
 def _uv() -> str | None:
     uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     return uv if Path(uv).is_file() else None
@@ -74,7 +83,7 @@ def _restore(runner: Runner, python: str, saved: Path, repo: Path) -> str:
     done = _run(runner, command, repo, timeout=1800)
     if done.returncode == 0:
         return "đã cài lại đúng thư viện cũ"
-    return ("cài lại thư viện cũ lỗi (" + (done.stderr or done.stdout).strip()[-300:]
+    return ("cài lại thư viện cũ lỗi (" + _safe_output(done.stderr or done.stdout)
             + "); chạy tay: " + " ".join(command))
 
 
@@ -82,18 +91,28 @@ def plan(repo: Path = REPO, runner: Runner = subprocess.run) -> dict:
     """What an update would bring: the new commits on the branch's upstream, and whether the worker
     notebook changed (then the Kaggle worker needs a restart to run it)."""
     git = lambda *args: _run(runner, ["git", "-c", "core.fsmonitor=false", *args], repo)   # noqa: E731
-    fetched = git("fetch", "-q")
+    try:
+        fetched = git("fetch", "-q")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # No git binary / no repo dir / a hung fetch: the plan contract
+        # reports failures as {"error": ...}, never raises (A8, Pha 4).
+        return {"error": f"không chạy được git fetch ({type(exc).__name__})"}
     if fetched.returncode != 0:
-        return {"error": "git fetch lỗi: " + fetched.stderr.strip()[-300:]}
-    head = git("rev-parse", "HEAD").stdout.strip()
-    upstream = git("rev-parse", "@{u}")
-    if upstream.returncode != 0:
-        return {"error": "nhánh hiện tại không theo dõi nhánh nào trên GitHub",
-                "error_code": "no_upstream"}
-    target = upstream.stdout.strip()
-    commits = [line for line in git("log", "--oneline", f"{head}..{target}").stdout.splitlines() if line]
-    dirty = [line[3:] for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line]
-    notebook = git("diff", "--quiet", head, target, "--", NOTEBOOK).returncode != 0 if commits else False
+        from .github_env import git_failure_message
+
+        return {"error": git_failure_message(fetched.stderr, "fetch")}
+    try:
+        head = git("rev-parse", "HEAD").stdout.strip()
+        upstream = git("rev-parse", "@{u}")
+        if upstream.returncode != 0:
+            return {"error": "nhánh hiện tại không theo dõi nhánh nào trên GitHub",
+                    "error_code": "no_upstream"}
+        target = upstream.stdout.strip()
+        commits = [line for line in git("log", "--oneline", f"{head}..{target}").stdout.splitlines() if line]
+        dirty = [line[3:] for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line]
+        notebook = git("diff", "--quiet", head, target, "--", NOTEBOOK).returncode != 0 if commits else False
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"error": f"không chạy được git ({type(exc).__name__})"}
     return {"head": head[:12], "target": target[:12], "commits": [c[:120] for c in commits[:20]],
             "behind": len(commits), "dirty": dirty, "notebook_changed": notebook}
 
@@ -113,7 +132,9 @@ def run(repo: Path = REPO, *, python: str = sys.executable, runner: Runner = sub
     old = git("rev-parse", "HEAD").stdout.strip()
     pulled = git("pull", "--ff-only", "-q")
     if pulled.returncode != 0:
-        return {**report, "updated": False, "error": "git pull lỗi: " + pulled.stderr.strip()[-300:]}
+        from .github_env import git_failure_message
+
+        return {**report, "updated": False, "error": git_failure_message(pulled.stderr, "pull")}
     changed = git("diff", "--name-only", old, "HEAD", "--", *DEPENDENCY_FILES).stdout.split()
     libraries: Path | None = None
     if changed and (repo / "requirements.txt").is_file():
@@ -122,7 +143,7 @@ def run(repo: Path = REPO, *, python: str = sys.executable, runner: Runner = sub
             git("reset", "--hard", "-q", old)
             return {**report, "updated": False,
                     "error": "không lưu được danh sách thư viện đang cài nên chưa cập nhật: "
-                             + (frozen.stderr or frozen.stdout).strip()[-300:]}
+                             + _safe_output(frozen.stderr or frozen.stdout)}
         libraries = saved or Path.home() / ".cache" / "kite" / "libraries-before-update.txt"
         libraries.parent.mkdir(parents=True, exist_ok=True)
         libraries.write_text(frozen.stdout, encoding="utf-8")
@@ -140,7 +161,7 @@ def run(repo: Path = REPO, *, python: str = sys.executable, runner: Runner = sub
             browser = _run(runner, [str(playwright), "install", "chromium"], repo, timeout=900)
             if browser.returncode != 0:
                 report["browser_error"] = ("playwright install chromium lỗi: "
-                                           + (browser.stderr or browser.stdout).strip()[-300:])
+                                           + _safe_output(browser.stderr or browser.stdout))
     tests = _run(runner, [python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"], repo, timeout=1800)
     summary = (tests.stdout.strip().splitlines() or [""])[-1][-200:]
     if tests.returncode != 0:
@@ -163,7 +184,7 @@ def run(repo: Path = REPO, *, python: str = sys.executable, runner: Runner = sub
         result["restarted"] = done.returncode == 0
         if done.returncode != 0:
             result["restart_with"] = f"sudo systemctl restart {' '.join(names)}"
-            result["restart_error"] = done.stderr.strip()[-300:]
+            result["restart_error"] = _safe_output(done.stderr)
     if after is not None:
         try:
             result.update(after())

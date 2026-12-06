@@ -11,8 +11,9 @@ catch-all. This module never touches ``app.py`` itself.
 TÁI DÙNG — không bịa endpoint, không trùng route đã có trong ``app.py``:
 
 * list/tạo session theo môi trường, chuyển session (chỉ Default -> env repo,
-  1 chiều, 409 nếu sai), archive/delete, lịch sử chuyển: ``app.py``
-  ``/api/chat/sessions*`` — KHÔNG có ở đây.
+  1 chiều, 409 nếu sai), archive, delete XÓA CỨNG (3d: row + thư mục phiên +
+  bản sao repo, task gỡ liên kết, còn task QUEUED/LEASED thì 409), lịch sử
+  chuyển: ``app.py`` ``/api/chat/sessions*`` — KHÔNG có ở đây.
 * gửi tin / dừng / đọc lịch sử OpenCode: ``app.py`` ``/api/opencode/*`` theo
   allowlist ``OPENCODE_ROUTES``. Router này chỉ thêm lớp vỏ theo
   ``kite_session_id`` (``/messages``, ``/prompt``, ``/stop``): session
@@ -46,7 +47,7 @@ NGỮ CẢNH 3 TẦNG (``GET .../context``):
   do ``app.py`` ghi lúc tạo session + danh sách file).
 * Tầng 3 task: task có ``chat_session_id`` bằng session này trong
   ``SQLiteSchedulerStore.list_tasks()``.
-* Token là ƯỚC TÍNH ``ký tự // 4`` (ghi rõ trong response), trần 32.000.
+* Token là ƯỚC TÍNH ``ceil(ký tự / 4)`` (ghi rõ trong response), trần 32.000.
   Skill chắt lọc/tóm tắt ngữ cảnh (đã duyệt thiết kế 29/11: lọc phần liên
   quan, tóm tắt, cắt phần ít liên quan nhất khi vượt trần) CHƯA CÓ trong
   code thật — endpoint trả ``distillation: {"available": false, ...}`` và
@@ -56,12 +57,13 @@ Lựa chọn Agent trưởng lưu trong bảng ``chat_session_lead`` của
 ``scheduler.sqlite3`` (``chat_store.ChatStore``: worker phải đã đăng ký +
 đang bật, model phải nằm trong ``model_ids_json`` của worker) — không còn
 file ``lead-agent.json`` trong thư mục session. Ngữ cảnh 3 tầng thì KHÔNG
-nối sang ``chat_store.measure_context``: router đo bằng ``ký tự // 4`` trên
+nối sang ``chat_store.measure_context`` (tập dữ liệu khác: router đo trên
 ``.kite.md`` (cắt 100.000 ký tự) / ``AGENTS.md`` của session / dòng
-``task_id state goal``, còn store đo bằng ``ceil(chars / 4)`` trên toàn bộ
-file text trong thư mục session và toàn bộ ``payload_json`` — hai phép đo
-khác nhau, mỗi bên đã ghim bằng test riêng; chờ coordinator quyết phép đo
-nào là chuẩn trước khi nối (xem báo cáo lane 3 wave 3.5).
+``task_id state goal``, còn store đo trên toàn bộ file text trong thư mục
+session và toàn bộ ``payload_json``), nhưng PHÉP ĐO thì thống nhất:
+cả hai dùng ``ceil(chars / 4)`` — router dùng lại ``chat_store.estimate_tokens``
+(quyết định của lane chat-syn, REDO-100 batch 8 rev: ceil không bao giờ ước
+thiếu so với trần 32.000, floor thì thiếu tới 1 token/tầng).
 
 Chỗ nào chưa có dữ liệu thật thì response ghi rõ (``present: false`` kèm
 ``note``), KHÔNG bịa số.
@@ -82,8 +84,8 @@ from fastapi.responses import JSONResponse
 
 from .. import secretary as sec
 from ..schedules import ScheduleStore
-from ..store import StoreError
-from .chat_store import ChatStore, list_secretary_reports, load_secretary_report
+from ..store import SQLiteSchedulerStore, StoreError
+from .chat_store import ChatStore, estimate_tokens, list_secretary_reports, load_secretary_report
 from .workers import worker_rows as _worker_rows
 
 CONTEXT_TOKEN_CAP = 32_000       # trần ngữ cảnh mỗi task, theo thiết kế đã duyệt 29/11
@@ -95,8 +97,12 @@ PROMPT_REPLY_TIMEOUT = 5.0       # như secretary_api: chờ tối đa 5s rồi 
 
 
 def _estimate_tokens(text: str) -> int:
-    """Ước tính token bằng ký tự // 4 — KHÔNG phải đếm tokenizer thật."""
-    return len(text) // 4
+    """Ước tính token bằng ceil(ký tự / 4) — dùng lại ``chat_store.estimate_tokens``.
+
+    Một phép đo duy nhất cho cả router lẫn store (quyết định chat-syn):
+    ceil không ước thiếu so với trần 32.000. KHÔNG phải đếm tokenizer thật.
+    """
+    return estimate_tokens(len(text))
 
 
 async def _body(request: Request) -> dict:
@@ -144,10 +150,15 @@ def create_router(
         """The scheduler SQLite store, exactly like ``app.py``'s closure."""
         if store_factory is not None:
             return store_factory()
-        ops = ctx.ops()
-        factory = getattr(ops, "_store", None)
+        try:
+            ops = ctx.ops()
+        except Exception:  # noqa: BLE001 - config hỏng không được khóa sổ phiên (A6/D13)
+            ops = getattr(ctx, "_ops", None)
+        factory = getattr(ops, "_store", None) if ops is not None else None
         if factory is None:
-            raise HTTPException(501, "scheduler store chưa sẵn sàng cho session chat")
+            if ops is not None:
+                raise HTTPException(501, "scheduler store chưa sẵn sàng cho session chat")
+            return SQLiteSchedulerStore(state_dir / "scheduler.sqlite3")
         return factory()
 
     def session_dir(kite_session_id: str) -> Path:
@@ -223,7 +234,15 @@ def create_router(
             status, gateway_up = None, False
         from ..browser import auto_click_on
 
-        rows = _worker_rows(ctx.config(), status, ctx.ledger(),
+        try:
+            config = ctx.config()
+        except Exception:  # noqa: BLE001 - config hỏng là trạng thái config_error
+            # Danh sách worker không khẳng định được khi config không đọc
+            # được: suy giảm thành rỗng thay vì 400 cả lead-agents (A6/D13).
+            # Cổng config_error của prompt/tạo phiên đọc config riêng nên
+            # taxonomy không đổi.
+            return False, []
+        rows = _worker_rows(config, status, ctx.ledger(),
                             lambda wid: auto_click_on(state_dir, wid))
         return gateway_up, rows
 
@@ -233,6 +252,66 @@ def create_router(
         if opencode_call is not None:
             return opencode_call(method, path, json_body=json_body, params=params)
         return _call_opencode(ctx, method, path, json_body=json_body, params=params)
+
+    async def _chat_blocked() -> HTTPException | None:
+        """409 khi chat chưa bắt đầu được (cùng taxonomy với
+        ``app._chat_not_ready`` / ``/api/chat/info``): gửi tin lúc chưa có
+        worker/gateway chưa nạp/gateway sập/config hỏng phải bị từ chối
+        đúng lý do thay vì để OpenCode nhận rồi chết ở lượt gọi model
+        (V1-9b). Đọc qua ``worker_list()`` — seam sẵn có của router (config
+        + gateway /status gộp thành hàng worker) — nên test tiêm
+        worker_source vẫn đi đúng đường này. OpenCode không nghe cổng
+        không thuộc cổng này: đường gọi OpenCode tự trả 502 đúng nghĩa."""
+        from ..config import ConfigError
+
+        if worker_source is None:
+            # Đọc config trước như app._chat_not_ready: mọi lỗi đọc config
+            # (ConfigError, file mất, file không phải UTF-8, YAML hỏng —
+            # load_config chỉ bọc JSON/OSError thành ConfigError) đều là
+            # config_error. Thiếu bước này, config hỏng kiểu
+            # UnicodeDecodeError/YAMLError rơi vào nhánh gateway_down ở
+            # dưới và lệch taxonomy với /api/chat/info (A6/D6). ctx.config
+            # có cache theo mtime nên lần đọc trong worker_list không tốn
+            # thêm.
+            try:
+                ctx.config()
+            except Exception as exc:  # noqa: BLE001 - config hỏng là trạng thái
+                return HTTPException(409, f"không đọc được cấu hình Kite ({type(exc).__name__}): "
+                                          "kiểm tra lại cấu hình worker rồi thử lại")
+        try:
+            gateway_up, rows = await worker_list()
+        except (ConfigError, FileNotFoundError) as exc:
+            # FileNotFoundError: file config mất hẳn (ctx.config stat
+            # trước load_config) — vẫn là lỗi cấu hình, không phải gateway.
+            return HTTPException(409, f"không đọc được cấu hình Kite ({type(exc).__name__}): "
+                                      "kiểm tra lại cấu hình worker rồi thử lại")
+        except Exception:  # noqa: BLE001 - gateway lỗi ngoài GatewayDown vẫn là gateway_down
+            return HTTPException(409, "gateway không trả lời: khởi động lại Kite rồi thử lại")
+        models = {model for row in rows if row.get("enabled")
+                  for model in (row.get("models") or [])}
+        if not models:
+            return HTTPException(409, "chưa có worker nào phục vụ model: thêm worker rồi thử lại")
+        if not gateway_up:
+            return HTTPException(409, "gateway không trả lời: khởi động lại Kite rồi thử lại")
+        loaded = any(row.get("enabled") and row.get("in_gateway")
+                     and set(row.get("models") or []) & models for row in rows)
+        if not loaded:
+            # Chỉ chặn gateway_pending khi có bằng chứng gateway đã trả
+            # lời kèm danh sách worker mà worker phục vụ model không nằm
+            # trong đó (gateway_state "not_loaded"). Gateway trả lời
+            # không có danh sách dùng được ("unknown") thì không khẳng
+            # định được — không chặn, nhất quán với /api/chat/info và
+            # app._chat_not_ready (U1 Pha 4). Hàng tiêm từ test không có
+            # gateway_state thì in_gateway=False là bằng chứng đủ.
+            evidence = any(row.get("enabled")
+                           and set(row.get("models") or []) & models
+                           and row.get("gateway_state", "not_loaded") == "not_loaded"
+                           for row in rows)
+            if evidence:
+                return HTTPException(409, "worker đã tạo nhưng gateway chưa nạp cấu hình: "
+                                          "chờ gateway nạp xong (hoặc khởi động lại gateway "
+                                          "ở trang Worker) rồi thử lại")
+        return None
 
     # ------------------------------------------------------------------ lead agent
     @router.get("/api/chat/lead-agents")
@@ -319,6 +398,19 @@ def create_router(
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise HTTPException(400, "worker_id phải là chuỗi không rỗng")
         worker_id = worker_id.strip()
+        try:
+            worker_id.encode("utf-8")
+        except UnicodeEncodeError:
+            # Lone surrogate: 400 rõ nghĩa thay vì lỗi codec thô khi thông
+            # điệp 404 vọng lại worker_id (A6/D9, cùng lớp D4).
+            raise HTTPException(400, "worker_id phải là văn bản UTF-8 hợp lệ") from None
+        if worker_source is None:
+            try:
+                ctx.config()
+            except Exception as exc:  # noqa: BLE001 - config hỏng là config_error (A6/D13)
+                raise HTTPException(
+                    409, f"không đọc được cấu hình Kite ({type(exc).__name__}): "
+                         "kiểm tra lại cấu hình worker rồi thử lại") from exc
         gateway_up, rows = await worker_list()
         match = next((r for r in rows if str(r.get("id")) == worker_id), None)
         if match is None:
@@ -372,7 +464,11 @@ def create_router(
         kite_md = ""
         if repo_path:
             try:
-                kite_md = (Path(repo_path) / ".kite.md").read_text(encoding="utf-8")
+                # errors="replace" như chat_store.measure_context: file
+                # không phải UTF-8 vẫn đo được tầng repo, không làm hỏng
+                # cả panel ngữ cảnh (A6/D1).
+                kite_md = (Path(repo_path) / ".kite.md").read_text(
+                    encoding="utf-8", errors="replace")
             except OSError:
                 kite_md = ""
         if len(kite_md) > KITE_MD_MAX_CHARS:
@@ -393,17 +489,45 @@ def create_router(
         session_text = ""
         files: list[dict[str, Any]] = []
         if directory.is_dir():
-            for path in sorted(directory.iterdir()):
-                if path.is_file() and not path.name.endswith((".lock", ".tmp")):
-                    files.append({"name": path.name, "size": path.stat().st_size})
             try:
-                session_text = (directory / "AGENTS.md").read_text(encoding="utf-8")
+                entries = sorted(directory.iterdir())
+            except OSError:
+                # Thư mục mất quyền đọc/biến mất giữa chừng: tầng session
+                # trống, không 500 cả panel (A6/D11, cùng lớp D3).
+                entries = []
+            for path in entries:
+                if path.is_file() and not path.name.endswith((".lock", ".tmp")):
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        # File vừa bị xóa ở tab khác giữa iterdir và stat:
+                        # bỏ qua, không 500 cả panel (A6/D3, cùng guard
+                        # V1-9b của list_plans).
+                        continue
+                    files.append({"name": path.name, "size": size})
+            try:
+                session_text = (directory / "AGENTS.md").read_text(
+                    encoding="utf-8", errors="replace")
             except OSError:
                 session_text = ""
         if len(session_text) > KITE_MD_MAX_CHARS:
             session_text = session_text[:KITE_MD_MAX_CHARS]
-        session_note = None if session_text else \
-            "chưa có dữ liệu thật: thư mục session chưa có AGENTS.md"
+        # D13 (lane chat-c15c17): tầng Session luôn có mô tả — trước đây
+        # tầng có dữ liệu thì detail=None nên modal không hiện gì, trong khi
+        # tầng Repo/Task trống lại có ghi chú. Mô tả chỉ dùng dữ liệu thật:
+        # tiêu đề phiên, môi trường, AGENTS.md của session, file trong thư mục.
+        session_title = str(row.get("title") or "Phiên chưa đặt tên")
+        session_env = str(row.get("environment_id") or "default")
+        file_names = ", ".join(f["name"] for f in files)
+        if session_text:
+            session_note = (
+                f"Phiên “{session_title}” · môi trường {session_env} · "
+                f"AGENTS.md của session ({len(session_text)} ký tự)"
+                + (f" · {len(files)} file: {file_names}" if files else ""))
+        else:
+            session_note = (
+                f"Phiên “{session_title}” · môi trường {session_env} — "
+                "chưa có dữ liệu thật: thư mục session chưa có AGENTS.md")
         layers.append({"tier": 2, "key": "session", "name": "session",
                        "label": "Session", "source": "AGENTS.md",
                        "present": bool(session_text),
@@ -446,7 +570,7 @@ def create_router(
         return {"kite_session_id": kite_session_id, "tiers": layers,
                 "total_tokens": total, "token_cap": CONTEXT_TOKEN_CAP,
                 "over_cap": total > CONTEXT_TOKEN_CAP,
-                "token_note": "ước tính bằng ký tự // 4, không phải đếm tokenizer thật",
+                "token_note": "ước tính bằng ceil(ký tự / 4), không phải đếm tokenizer thật",
                 "layers": layers, "total_tokens_estimate": total,
                 "distillation": {
                     "available": False,
@@ -480,7 +604,10 @@ def create_router(
     async def _opencode_sessions_in_dir(directory: Path) -> list[dict[str, Any]]:
         """OpenCode sessions inside one Kite session's folder (502 when unreachable)."""
         if not (directory / "opencode.json").is_file():
-            raise HTTPException(409, "chưa có thư mục chat của Kite: chạy kite chat setup")
+            # Thư mục của chính session này (không phải thư mục legacy):
+            # mất file nghĩa là thư mục session đã mất/hỏng — chat setup
+            # không dựng lại được nó, tạo session mới mới đúng.
+            raise HTTPException(409, "thư mục chat của session này đã mất: tạo session mới")
         status, data = await _opencode("GET", "api/session",
                                        params={"directory": str(directory), "limit": "100"})
         if status != 200:
@@ -493,9 +620,22 @@ def create_router(
         best: dict[str, Any] | None = None
         best_time = -1.0
         for item in items:
+            if not _parse_session_id(item):
+                # Mục không có id dùng được không được che các session thật
+                # (nó thắng vòng so thời gian rồi trả None → tạo session
+                # mới thừa thay vì dùng session mới nhất có thật, A6/D7).
+                continue
             created = ((item.get("time") or {}).get("created")
                        if isinstance(item.get("time"), dict) else None)
-            stamp = float(created) if isinstance(created, (int, float)) else 0.0
+            try:
+                stamp = float(created) if isinstance(created, (int, float)) else 0.0
+            except (OverflowError, ValueError):
+                # OpenCode trả time.created là số nguyên khổng lồ
+                # (10**400): float() tràn → coi như không có dấu thời
+                # gian, không 500 cả prompt/stop (A6/D7).
+                stamp = 0.0
+            if stamp != stamp:  # NaN từ JSON thượng nguồn: so sánh luôn sai
+                stamp = 0.0
             if best is None or stamp >= best_time:
                 best, best_time = item, stamp
         return _parse_session_id(best) if best is not None else None
@@ -602,9 +742,32 @@ def create_router(
         agent = body.get("agent")
         if agent is not None and not isinstance(agent, str):
             raise HTTPException(400, "agent phải là chuỗi")
+        for value, field in ((text, "text"), (wanted, "opencode_session_id"),
+                             (agent, "agent")):
+            if value is None:
+                continue
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                # Lone surrogate: 400 rõ nghĩa thay vì lỗi codec lúc gọi
+                # OpenCode (A6/D4).
+                raise HTTPException(400, f"{field} phải là văn bản UTF-8 hợp lệ") from None
+        blocked = await _chat_blocked()
+        if blocked is not None:
+            raise blocked
         _check_opencode_allowed("POST", "api/session", {"agent": agent} if agent else {})
         opencode_id = await _resolve_opencode_session(
             session_dir(kite_session_id), wanted, create=True, agent=agent)
+        # Record the mapping like the F1 proxy path does: without it the Kite
+        # row keeps opencode_session_id NULL, the Chat tab's ensure creates a
+        # second (empty) OpenCode session, and the conversation this prompt
+        # just wrote becomes invisible in the UI. Best effort — a mapping
+        # failure never breaks the prompt itself.
+        try:
+            with scheduler_store() as store:
+                store.set_chat_session_opencode_id(kite_session_id, opencode_id)
+        except Exception:  # noqa: BLE001 - mapping is best effort
+            pass
         _check_opencode_allowed("POST", f"api/session/{opencode_id}/prompt", {"text": text})
         result = await _post_prompt(opencode_id, text)
         if not result["accepted"]:
@@ -645,11 +808,35 @@ def create_router(
         return plans_dir() / _check_plan_name(name)
 
     def _write_plan(path: Path, content: str) -> None:
-        """Atomic write (.tmp + os.replace), như secretary.save_report."""
+        """Atomic write (.tmp + os.replace), như secretary.save_report.
+
+        Tên file tạm duy nhất theo lần ghi: hai tab ghi cùng một kế hoạch
+        không giẫm lên cùng một .tmp (trước đây temp dùng chung tên nên
+        os.replace của lần thua ném FileNotFoundError -> 500, V1-9b)."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_name(path.name + ".tmp")
-        temp.write_text(content, encoding="utf-8")
-        os.replace(temp, path)
+        temp = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+        try:
+            temp.write_text(content, encoding="utf-8")
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _create_plan_file(path: Path, content: str) -> bool:
+        """Tạo file kế hoạch độc quyền: True khi lần gọi này thắng tên,
+        False khi tên đã có (kể cả thua đua). Ghi temp duy nhất rồi
+        os.link — link thất bại nguyên tử nếu đích đã tồn tại, nên hai
+        POST cùng tên đồng thời không thể cùng qua vòng kiểm exists."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+        try:
+            temp.write_text(content, encoding="utf-8")
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                return False
+            return True
+        finally:
+            temp.unlink(missing_ok=True)
 
     def _plan_schedules(plan_path: Path) -> list[str]:
         try:
@@ -660,8 +847,12 @@ def create_router(
 
     def _plan_out(path: Path) -> dict[str, Any]:
         stat = path.stat()
+        # Đếm ký tự trên bản decode replace: một file plan hỏng UTF-8
+        # không được làm hỏng cả danh sách kế hoạch (A6/D1); đọc nội dung
+        # nguyên văn vẫn chặt ở get_plan.
+        chars = len(path.read_bytes().decode("utf-8", "replace"))
         return {"name": path.name, "path": str(path),
-                "chars": len(path.read_text(encoding="utf-8")),
+                "chars": chars,
                 "updated_at": stat.st_mtime, "schedules": _plan_schedules(path)}
 
     @router.get("/api/chat/plans")
@@ -670,7 +861,28 @@ def create_router(
         folder = plans_dir()
         if not folder.is_dir():
             return {"plans": []}
-        return {"plans": [_plan_out(p) for p in sorted(folder.glob("*.md"))]}
+        plans = []
+        for p in sorted(folder.glob("*.md")):
+            try:
+                plans.append(_plan_out(p))
+            except OSError:
+                # File vừa bị xóa ở tab khác giữa glob và đọc: bỏ qua,
+                # không 500 cả danh sách (V1-9b).
+                continue
+        return {"plans": plans}
+
+    def _check_plan_content(content: Any) -> str:
+        if not isinstance(content, str):
+            raise HTTPException(400, "content phải là chuỗi")
+        if len(content) > PLAN_MAX_CHARS:
+            raise HTTPException(400, f"content tối đa {PLAN_MAX_CHARS} ký tự")
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            # Lone surrogate từ JSON "\ud800": 400 rõ nghĩa thay vì lỗi
+            # codec thô lúc ghi file (A6/D4).
+            raise HTTPException(400, "content phải là văn bản UTF-8 hợp lệ") from None
+        return content
 
     @router.post("/api/chat/plans")
     async def create_plan(request: Request):
@@ -678,11 +890,7 @@ def create_router(
         session = auth(request)
         body = await _body(request)
         name = _check_plan_name(body.get("name") or "")
-        content = body.get("content")
-        if not isinstance(content, str):
-            raise HTTPException(400, "content phải là chuỗi")
-        if len(content) > PLAN_MAX_CHARS:
-            raise HTTPException(400, f"content tối đa {PLAN_MAX_CHARS} ký tự")
+        content = _check_plan_content(body.get("content"))
         path = _plan_path(name)
         if path.exists():
             raise HTTPException(409, f"đã có kế hoạch {name}")
@@ -699,7 +907,17 @@ def create_router(
             if (not isinstance(weekdays, list)
                     or any(type(d) is not int for d in weekdays)):
                 raise HTTPException(400, "schedule.weekdays phải là danh sách số 1 (Thứ 2) .. 7 (CN)")
-        _write_plan(path, content)
+        # Giành tên nguyên tử (V1-9b): vòng exists() ở trên chỉ là đường
+        # tắt; hai POST cùng tên đồng thời chỉ một lần link thắng, lần
+        # thua 409 thay vì ghi đè + tạo lịch trùng.
+        try:
+            created = _create_plan_file(path, content)
+        except OSError as exc:
+            # Thư mục chat-plans bị chặn (file thường/mất quyền ghi):
+            # 409 đúng trạng thái máy chủ, không 500 trần (A6/D2).
+            raise HTTPException(409, f"không ghi được file kế hoạch: {exc}") from exc
+        if not created:
+            raise HTTPException(409, f"đã có kế hoạch {name}")
         schedule_out: dict[str, Any] | None = None
         if schedule is not None:
             assert weekdays is not None and run_at is not None
@@ -709,10 +927,20 @@ def create_router(
             except ValueError as exc:
                 path.unlink(missing_ok=True)
                 raise HTTPException(400, str(exc)) from exc
+            except StoreError as exc:
+                # Kho lịch lỗi: gỡ file vừa tạo (không để kế hoạch mồ côi
+                # không lịch) và trả 409 thay vì 500 trần (A6/D2).
+                path.unlink(missing_ok=True)
+                raise HTTPException(409, f"không tạo được lịch cho kế hoạch: {exc}") from exc
             schedule_out = created.to_dict()
         audit(session, "chat_plan_create", name, True,
               {"schedule": schedule_out["id"] if schedule_out else None})
-        out = _plan_out(path)
+        try:
+            out = _plan_out(path)
+        except OSError as exc:
+            # File vừa biến mất giữa ghi và đọc tóm tắt (tab khác xóa):
+            # 409 rõ nghĩa, không 500 trần (A6/D15).
+            raise HTTPException(409, f"không đọc lại được kế hoạch {name}: {exc}") from exc
         out["schedule"] = schedule_out
         return JSONResponse(status_code=201, content=out)
 
@@ -722,8 +950,20 @@ def create_router(
         path = _plan_path(name)
         if not path.is_file():
             raise HTTPException(404, f"không có kế hoạch {name}")
-        out = _plan_out(path)
-        out["content"] = path.read_text(encoding="utf-8")
+        try:
+            out = _plan_out(path)
+            out["content"] = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            # Vừa bị xóa ở tab khác: 404 đúng nghĩa, không 500 (V1-9b).
+            raise HTTPException(404, f"không có kế hoạch {name}") from None
+        except UnicodeDecodeError:
+            # File trên đĩa không phải UTF-8 (sửa tay/hỏng): 409 rõ nghĩa,
+            # không lỗi codec thô và không 500 (A6/D1).
+            raise HTTPException(
+                409, f"file kế hoạch {name} không phải UTF-8: sửa file trên đĩa rồi thử lại"
+            ) from None
+        except OSError as exc:
+            raise HTTPException(409, f"không đọc được kế hoạch {name}: {exc}") from exc
         return out
 
     @router.patch("/api/chat/plans/{name}")
@@ -733,17 +973,19 @@ def create_router(
         unknown = set(body) - {"content"}
         if unknown:
             raise HTTPException(400, f"không sửa được trường: {', '.join(sorted(unknown))}")
-        content = body.get("content")
-        if not isinstance(content, str):
-            raise HTTPException(400, "content phải là chuỗi")
-        if len(content) > PLAN_MAX_CHARS:
-            raise HTTPException(400, f"content tối đa {PLAN_MAX_CHARS} ký tự")
+        content = _check_plan_content(body.get("content"))
         path = _plan_path(name)
         if not path.is_file():
             raise HTTPException(404, f"không có kế hoạch {name}")
-        _write_plan(path, content)
+        try:
+            _write_plan(path, content)
+        except OSError as exc:
+            raise HTTPException(409, f"không ghi được file kế hoạch: {exc}") from exc
         audit(session, "chat_plan_update", name)
-        out = _plan_out(path)
+        try:
+            out = _plan_out(path)
+        except OSError as exc:
+            raise HTTPException(409, f"không đọc lại được kế hoạch {name}: {exc}") from exc
         out["content"] = content
         return out
 
@@ -754,10 +996,24 @@ def create_router(
         if not path.is_file():
             raise HTTPException(404, f"không có kế hoạch {name}")
         removed = 0
-        for schedule_id in _plan_schedules(path):
-            if _schedules().delete(schedule_id):
-                removed += 1
-        path.unlink()
+        try:
+            # Liệt kê chặt khi xóa: _plan_schedules (bản hiển thị) nuốt lỗi
+            # kho thành [] — dùng nó ở đây sẽ xóa file và để lại lịch mồ
+            # côi trỏ vào plan không còn khi kho lỗi (A6/D15).
+            schedule_ids = [s.id for s in _schedules().list()
+                            if str(s.plan_path) == str(path)]
+            for schedule_id in schedule_ids:
+                if _schedules().delete(schedule_id):
+                    removed += 1
+        except StoreError as exc:
+            # Kho lịch lỗi giữa chừng: giữ file kế hoạch (thử lại xóa được
+            # phần lịch còn lại), trả 409 thay vì 500 trần (A6/D8).
+            raise HTTPException(
+                409, f"không xóa được lịch của kế hoạch {name}: {exc}") from exc
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise HTTPException(409, f"không xóa được file kế hoạch: {exc}") from exc
         audit(session, "chat_plan_delete", name, True, {"schedules_deleted": removed})
         return {"deleted": True, "name": name, "schedules_deleted": removed}
 
@@ -774,7 +1030,10 @@ def create_router(
         from .. import confirm
         from ..backend import task_slug
 
-        ops = ctx.ops()
+        try:
+            ops = ctx.ops()
+        except Exception:  # noqa: BLE001 - config hỏng: d2 vẫn đọc được trạng thái patch (A6/D13)
+            ops = None
         resolve = getattr(ops, "resolve", None)
         if callable(resolve):
             try:
@@ -785,8 +1044,13 @@ def create_router(
             resolved = task_id
         patch_path = state_dir / "tasks" / task_slug(str(resolved)) / "result.patch"
         patch_sha = None
-        if patch_path.is_file() and patch_path.stat().st_size > 0:
-            patch_sha = confirm.patch_sha256(patch_path.read_bytes())
+        try:
+            if patch_path.is_file() and patch_path.stat().st_size > 0:
+                patch_sha = confirm.patch_sha256(patch_path.read_bytes())
+        except OSError:
+            # Patch vừa bị xóa/đổi ở tab khác giữa is_file và read: coi
+            # như chưa có patch, không 500 (A6/D12, cùng lớp D3).
+            patch_sha = None
         try:
             web_codes = bool(ctx.config().web_confirm_codes)
         except Exception:  # noqa: BLE001 - config chưa đọc được: coi như chưa bật

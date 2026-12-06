@@ -50,6 +50,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 from typing import Any
 
@@ -66,13 +67,21 @@ SECRET_KEY = re.compile(r"password|passwd|secret|token|cookie", re.IGNORECASE)
 
 
 def _write_private(path: Path, data: bytes) -> None:
+    if path.parent.is_symlink():
+        raise OSError(f"{path.parent} is a symlink; refusing to write private files through it")
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    temp = path.with_name(path.name + ".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
-    os.replace(temp, path)
+    # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted "<name>.tmp"
+    # symlink is never written through and writers never share a temp.
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 def _has_secret_key(value: Any) -> bool:

@@ -70,11 +70,11 @@ Storage, restore, rollback, idempotency
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -111,56 +111,32 @@ def _utcnow_iso(now: float | None = None) -> str:
 
 def compute_config_hash(config: Any) -> str:
     """SHA-256 of a config dict (canonical JSON): the code hash for a remote MCP, whose
-    'code' is its URL + parameters — there is no source tree to hash."""
-    text = json.dumps(config, ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    'code' is its URL + parameters — there is no source tree to hash. Delegates to
+    the engine so the store and the enable gate hash identically."""
+    return engine.compute_config_hash(config)
 
 
 def compute_file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return engine.compute_file_hash(Path(path))
 
 
 def compute_dir_hash(path: Path) -> str:
-    """SHA-256 over a source tree: sorted relative paths + file bytes. Skips ``.git``,
-    ``__pycache__`` and ``.venv`` (generated, not code). A changed file, an added file
-    or a removed file all change the hash — that is the point: the scan must be redone."""
-    root = Path(path)
-    if not root.is_dir():
-        raise ConnectStoreError(f"không phải thư mục để băm mã: {path}")
-    digest = hashlib.sha256()
-    skipped = {".git", "__pycache__", ".venv"}
-    files = sorted(p for p in root.rglob("*")
-                   if p.is_file() and not any(part in skipped for part in p.relative_to(root).parts))
-    for file_path in files:
-        digest.update(str(file_path.relative_to(root)).encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(compute_file_hash(file_path).encode("ascii"))
-        digest.update(b"\0")
-    return digest.hexdigest()
+    """SHA-256 over a source tree (engine.compute_dir_hash): sorted relative
+    paths + file bytes, skipping ``.git``/``__pycache__``/``.venv``. A changed
+    file, an added file or a removed file all change the hash — that is the
+    point: the scan must be redone."""
+    try:
+        return engine.compute_dir_hash(Path(path))
+    except engine.ConnectError as exc:
+        raise ConnectStoreError(str(exc)) from exc
 
 
 def compute_code_hash(*, kind: str, config: dict) -> str:
-    """The code hash to record with a scan, per item kind. Local/source MCP and skills
-    hash their source tree; a package hashes its lock integrity when one is stored
-    (else its pinned name@version); a remote MCP hashes its config (URL + params)."""
-    path = config.get("path")
-    if kind in ("local", "source") or kind == "skill":
-        if path:
-            return compute_dir_hash(Path(path))
-        return compute_config_hash(config)
-    if kind == "package":
-        lock = config.get("lock") or {}
-        integrity = lock.get("integrity_sha512") or lock.get("integrity_sha256") or ""
-        if integrity:
-            return hashlib.sha256(f"lock:{integrity}".encode("utf-8")).hexdigest()
-        return compute_config_hash({"package": config.get("package"),
-                                    "version": config.get("version"),
-                                    "ecosystem": config.get("ecosystem", "npm")})
-    return compute_config_hash(config)
+    """The code hash to record with a scan, per item kind (engine.compute_code_hash):
+    local/source MCP and skills hash their source tree; a package hashes its lock
+    integrity when one is stored (else its pinned name@version); a remote MCP
+    hashes its config (URL + params)."""
+    return engine.compute_code_hash(kind, config)
 
 
 def map_engine_verdict(verdict: str) -> str:
@@ -172,6 +148,14 @@ def map_engine_verdict(verdict: str) -> str:
     except KeyError as exc:
         raise ConnectStoreError(f"verdict quét không hỗ trợ: {verdict!r} "
                                 "(chỉ pass/fail/wait/safe/warning)") from exc
+
+
+def _scan_stamp(scan: dict) -> tuple[str, str, str]:
+    """Identity of one scan result: (scanned_at, code_hash, verdict).
+    Two scans sharing a timestamp still differ when the code or the
+    verdict differs; replaying the same scan yields the same stamp."""
+    return (str(scan.get("scanned_at", "")), str(scan.get("code_hash", "") or ""),
+            str(scan.get("raw_verdict") or scan.get("verdict", "")))
 
 
 def _registry_scan(scan: dict) -> dict:
@@ -213,12 +197,20 @@ class ConnectStore:
         self.sealer = sealer
         self.clock = clock
         self.dir = self.state_dir / engine.CONNECT_DIRNAME
+        if self.dir.is_symlink():
+            raise ConnectStoreError(f"{self.dir} là symlink; thư mục connect phải là thư mục thật")
         self.dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.dir, 0o700)
         except OSError:
             pass
         self.path = self.dir / DB_FILENAME
+        # Registry scan stamps this instance has already seen (set by
+        # sync_from_registry / scan adoption): how sync_to_registry tells
+        # "a scan landed after the last adopt" apart from "the store
+        # deliberately invalidated that very scan" — an unstamped legacy
+        # scan carries no fingerprint to tell them apart by itself.
+        self._registry_scan_seen: dict[tuple[str, str], tuple[str, str, str]] = {}
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, timeout=10.0, check_same_thread=False,
                                      isolation_level=None)
@@ -226,6 +218,13 @@ class ConnectStore:
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA busy_timeout = 10000")
         self._conn.execute("PRAGMA journal_mode = WAL")
+        # MCP env values in this DB can themselves be secrets: owner-only
+        # file (and WAL sidecars, which carry the same rows).
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(Path(f"{self.path}{suffix}"), 0o600)
+            except OSError:
+                pass
         self.ensure_schema()
 
     def close(self) -> None:
@@ -293,7 +292,7 @@ class ConnectStore:
 
     @staticmethod
     def _public_config(config: dict) -> dict:
-        return {k: v for k, v in config.items() if k not in _SECRET_CONFIG_KEYS}
+        return engine.strip_secret_keys(dict(config))
 
     def _latest_scan_row(self, item_kind: str, item_id: str):
         return self._conn.execute(
@@ -303,14 +302,15 @@ class ConnectStore:
     @staticmethod
     def _derived_status(enabled: bool, last_scan) -> str:
         """The page status, same derivation as ``connect.tool_status``: enabled /
-        pending_scan / pending_approval / disabled — from stored fields only."""
-        if enabled:
-            return "enabled"
+        pending_scan / pending_approval / disabled — from stored fields only.
+        ``enabled`` shows only while the latest scan is ``safe``: a stored
+        flag whose scan turned ``warning`` (or was never scanned) never
+        reads as enabled."""
         if last_scan is None:
             return "pending_scan"
-        if last_scan["verdict"] == "safe":
-            return "pending_approval"
-        return "disabled"
+        if last_scan["verdict"] != "safe":
+            return "disabled"
+        return "enabled" if enabled else "pending_approval"
 
     # ------------------------------------------------------------------ MCP
     def upsert_mcp(self, name: str, kind: str, config: dict | None = None, *,
@@ -318,19 +318,50 @@ class ConnectStore:
                    tools: list | None = None, connection_status: str = "unknown",
                    enabled: bool = False) -> dict:
         """Insert or update one MCP by id. Idempotent: the same id never creates a
-        second row, and replaying the same payload leaves the same single row."""
-        name = (name or "").strip()
-        if not name:
+        second row, and replaying the same payload leaves the same single row.
+        When the update changes the code that runs (command / address / package /
+        version / source — the fields ``engine.config_fingerprint`` hashes for
+        the enable gate), the old connection probe is stale and is reset
+        (``connection_status='unknown'``, ``last_error=''``, ``last_checked_at=None``),
+        so the next probe measures the new code. A rename keeps the probe."""
+        if not isinstance(name, str) or not name.strip():
             raise ConnectStoreError("cần tên cho MCP")
+        name = name.strip()
         if kind not in MCP_KINDS:
             raise ConnectStoreError(f"kind MCP không hỗ trợ: {kind!r} (chỉ {', '.join(MCP_KINDS)})")
         if connection_status not in CONNECTION_STATUSES:
             raise ConnectStoreError(f"trạng thái kết nối không hỗ trợ: {connection_status!r}")
         config = self._clean_config(config)
+        # Secret trong config (token remote MCP, ...) không bao giờ vào DB: key
+        # sống trong file niêm phong riêng (xem ``delete_mcp`` / router PUT reseal).
+        # Router + ``sync_from_registry`` cũng lọc trước — đây là lớp chặn cuối ở
+        # biên của store, để store giữ đúng lời hứa "không lưu secret" dù caller
+        # nào quên lọc. (Giá trị biến môi trường thì khác: runtime cần để chạy
+        # MCP nên vẫn lưu trong DB/gương; public view giấu chúng — xem
+        # ``public_mcp``.)
+        config = engine.strip_secret_keys(config)
+        if kind in ("package", "remote"):
+            # Lớp chặn cuối cho path lạc (cùng vai với lọc secret trên):
+            # ``path`` chỉ có nghĩa với MCP local/source; package/remote
+            # không lưu path dù caller nào gửi kèm (kể cả ``tools.json``
+            # sửa tay qua ``sync_from_registry``), để path không lọt vào
+            # fingerprint gây quét lại oan.
+            config.pop("path", None)
         if kind in ("local", "source"):
             command = config.get("command")
-            if not command or not all(isinstance(p, str) and p for p in command):
+            if (not isinstance(command, list) or not command
+                    or not all(isinstance(p, str) and p for p in command)):
                 raise ConnectStoreError("MCP local/source cần config.command là danh sách lệnh")
+            # Lớp chặn cuối cho path hệ thống (cùng luật cửa API + tầng
+            # quét): store không lưu thư mục hệ thống (gốc + thư mục con,
+            # symlink giải quyết trước khi so) làm mã nguồn — registry sửa
+            # tay path=/etc bị chặn ở đây, sync nhận nó thành mục hỏng
+            # đọc được thay vì adopted nguyên trạng.
+            path = config.get("path")
+            if (isinstance(path, str) and path.strip()
+                    and engine.system_source_path(path, self.state_dir)):
+                raise ConnectStoreError(
+                    "đường dẫn mã nguồn MCP là thư mục hệ thống — khai thư mục chứa mã nguồn MCP")
         elif kind == "remote":
             url = config.get("url", "")
             if not isinstance(url, str) or not url.startswith("https://"):
@@ -345,12 +376,29 @@ class ConnectStore:
                                                  else engine.OFFICIAL_PYPI_REGISTRY))
             except engine.ConnectError as exc:
                 raise ConnectStoreError(str(exc)) from exc
+        if env is not None and not isinstance(env, dict):
+            raise ConnectStoreError("env phải là dict")
+        if tools is not None and not isinstance(tools, (list, tuple)):
+            raise ConnectStoreError("tools phải là danh sách")
         env = dict(env or {})
+        # F1: biến môi trường có hai nhà lưu — top-level ``env`` và
+        # ``config.env`` (form thêm MCP ghi vào ``config.env``). Gộp về một
+        # nhà duy nhất là ``env_json`` (``config.env`` mới hơn thì thắng);
+        # ``config`` lưu trong DB từ đây không còn key ``env`` nữa. Giá trị
+        # vẫn lưu plaintext trong DB/gương (runtime cần để chạy MCP — hiện
+        # runtime chưa export chúng, xem ghi chú ở ``public_tool``) và chỉ
+        # public view mới giấu chúng. ``env`` không nằm trong
+        # ``_SCANNED_CONFIG_KEYS`` nên việc gộp này không đổi fingerprint và
+        # không vô hiệu lần quét cũ.
+        config_env = config.pop("env", None)
+        if isinstance(config_env, dict):
+            env = {**env, **{str(k): v for k, v in config_env.items()}}
         tools = [str(t) for t in (tools or [])]
         item_id = item_id or engine.new_tool_id()
         now = self.clock()
         with self._lock:
-            row = self._conn.execute("SELECT created_at FROM connect_mcp WHERE id = ?",
+            row = self._conn.execute("SELECT created_at, kind, config_json "
+                                     "FROM connect_mcp WHERE id = ?",
                                      (item_id,)).fetchone()
             if row is None:
                 self._conn.execute(
@@ -359,6 +407,17 @@ class ConnectStore:
                     (item_id, name, kind, json.dumps(config, ensure_ascii=False),
                      json.dumps(env, ensure_ascii=False), json.dumps(tools, ensure_ascii=False),
                      connection_status, "", None, 1 if enabled else 0, now, now))
+            elif (engine.config_fingerprint({"kind": row["kind"],
+                                             "config": json.loads(row["config_json"])})
+                  != engine.config_fingerprint({"kind": kind, "config": config})):
+                # Mã chạy đã đổi: lần kiểm kết nối cũ hết giá trị.
+                self._conn.execute(
+                    "UPDATE connect_mcp SET name=?, kind=?, config_json=?, env_json=?, "
+                    "tools_json=?, connection_status='unknown', last_error='', "
+                    "last_checked_at=NULL, enabled=?, updated_at=? WHERE id=?",
+                    (name, kind, json.dumps(config, ensure_ascii=False),
+                     json.dumps(env, ensure_ascii=False), json.dumps(tools, ensure_ascii=False),
+                     1 if enabled else 0, now, item_id))
             else:
                 self._conn.execute(
                     "UPDATE connect_mcp SET name=?, kind=?, config_json=?, env_json=?, "
@@ -379,13 +438,29 @@ class ConnectStore:
             rows = self._conn.execute("SELECT * FROM connect_mcp ORDER BY name").fetchall()
         return [self._mcp_row(r) for r in rows]
 
+    @staticmethod
+    def _json_or(text, default):
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return default
+        return value
+
     def _mcp_row(self, row) -> dict:
-        config = json.loads(row["config_json"])
+        config = self._json_or(row["config_json"], {})
+        if not isinstance(config, dict):
+            config = {}
+        env = self._json_or(row["env_json"], {})
+        if not isinstance(env, dict):
+            env = {}
+        tools = self._json_or(row["tools_json"], [])
+        if not isinstance(tools, list):
+            tools = []
         last_scan = self._latest_scan_row("mcp", row["id"])
         return {"id": row["id"], "name": row["name"], "kind": row["kind"],
                 "config": config,
-                "env": json.loads(row["env_json"]),
-                "tools": json.loads(row["tools_json"]),
+                "env": env,
+                "tools": tools,
                 "connection_status": row["connection_status"],
                 "last_error": row["last_error"],
                 "last_checked_at": row["last_checked_at"],
@@ -396,10 +471,22 @@ class ConnectStore:
 
     def public_mcp(self, row: dict) -> dict:
         """What the browser may see: no secret values in ``config``, environment
-        variable *names* only (``env_keys``) — a value may itself be a token."""
+        variable *names* only (``env_keys``) — a value may itself be a token.
+        Keys are collected from both env homes (``env`` and a legacy
+        ``config.env`` left by rows written before the F1 merge in
+        ``upsert_mcp``), so an old row still lists its keys without leaking
+        any value."""
         out = dict(row)
-        out["config"] = self._public_config(dict(row.get("config", {})))
-        out["env_keys"] = sorted(str(k) for k in (row.get("env") or {}))
+        raw_config = row.get("config", {})
+        config = dict(raw_config) if isinstance(raw_config, dict) else {}
+        out["config"] = self._public_config(config)
+        out["config"].pop("env", None)  # legacy home — values never leave
+        raw_env = row.get("env")
+        keys = {str(k) for k in raw_env} if isinstance(raw_env, dict) else set()
+        legacy = config.get("env")
+        if isinstance(legacy, dict):
+            keys.update(str(k) for k in legacy)
+        out["env_keys"] = sorted(keys)
         out.pop("env", None)
         return out
 
@@ -442,11 +529,14 @@ class ConnectStore:
     # ------------------------------------------------------------------ skills
     def upsert_skill(self, name: str, source_path: str, *, item_id: str | None = None,
                      description: str = "", version: str = "", enabled: bool = False) -> dict:
-        name, source_path = (name or "").strip(), (source_path or "").strip()
-        if not name:
+        if not isinstance(name, str) or not name.strip():
             raise ConnectStoreError("cần tên cho skill")
-        if not source_path:
+        if not isinstance(source_path, str) or not source_path.strip():
             raise ConnectStoreError("skill cần file nguồn (source_path)")
+        name, source_path = name.strip(), source_path.strip()
+        if engine.system_source_path(source_path, self.state_dir):
+            raise ConnectStoreError(
+                "đường dẫn skill là thư mục hệ thống — khai thư mục chứa skill")
         item_id = item_id or engine.new_tool_id()
         now = self.clock()
         with self._lock:
@@ -655,14 +745,29 @@ class ConnectStore:
                 "AND code_hash=? AND verdict=?", (item_kind, item_id, stamp, code_hash,
                                                   stored)).fetchone()
             if dup is not None:
-                return self._scan_row(dup)
-            cursor = self._conn.execute(
-                "INSERT INTO connect_scans (" + ",".join(_SCAN_COLUMNS[1:]) + ") "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (item_kind, item_id, stored, str(verdict), scanner, scanner_version,
-                 scanned_version, code_hash, details_text, stamp, self.clock()))
-            row = self._conn.execute("SELECT * FROM connect_scans WHERE id = ?",
-                                     (cursor.lastrowid,)).fetchone()
+                row = dup
+            else:
+                cursor = self._conn.execute(
+                    "INSERT INTO connect_scans (" + ",".join(_SCAN_COLUMNS[1:]) + ") "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (item_kind, item_id, stored, str(verdict), scanner, scanner_version,
+                     scanned_version, code_hash, details_text, stamp, self.clock()))
+                row = self._conn.execute("SELECT * FROM connect_scans WHERE id = ?",
+                                         (cursor.lastrowid,)).fetchone()
+            if item_kind in ("mcp", "skill"):
+                # Same invariant as the engine's scan merge: enabled ⇒
+                # latest scan safe. Judged on the LATEST scan after this
+                # recording, so replaying an old warning behind a newer
+                # safe scan does not turn the item off, while a fresh
+                # (or replayed-latest) warning does — in the same
+                # transaction. A safe scan never turns anything on by
+                # itself. (Platforms carry no enabled flag in schema
+                # v1 — their runtime flag lives in the registry mirror.)
+                latest = self._latest_scan_row(item_kind, item_id)
+                if latest is not None and latest["verdict"] != "safe":
+                    self._conn.execute(
+                        f"UPDATE {table} SET enabled=0, updated_at=? WHERE id=?",
+                        (self.clock(), item_id))
         return self._scan_row(row)
 
     def latest_scan(self, item_kind: str, item_id: str) -> dict | None:
@@ -709,61 +814,200 @@ class ConnectStore:
         if not stored or not current_code_hash:
             return True
         import hmac
-        return not hmac.compare_digest(stored, current_code_hash)
+        # Bytes, not str: a stored hash with non-ASCII characters must
+        # read as "changed", not raise TypeError.
+        return not hmac.compare_digest(stored.encode("utf-8", "surrogatepass"),
+                                       current_code_hash.encode("utf-8", "surrogatepass"))
 
     # ------------------------------------------------------------------ registry adoption
+    def _sanitize_broken_mcp_config(self, kind: str, raw) -> dict:
+        """The salvageable subset of a malformed registry config: fields that
+        are already well-typed for the kind survive (so the owner repairs
+        one field, not the whole item); wrong-typed fields and system paths
+        are dropped. The result always reads back — a broken item shows as
+        broken, never as an HTTP 500."""
+        if not isinstance(raw, dict):
+            return {}
+        cfg = engine.strip_secret_keys({str(k): v for k, v in raw.items()})
+        cfg.pop("env", None)
+        if kind in ("local", "source"):
+            out: dict = {}
+            command = cfg.get("command")
+            if (isinstance(command, list) and command
+                    and all(isinstance(p, str) and p for p in command)):
+                out["command"] = list(command)
+            path = cfg.get("path")
+            if (isinstance(path, str) and path.strip()
+                    and not engine.system_source_path(path, self.state_dir)):
+                out["path"] = path
+            return out
+        if kind == "package":
+            out = {key: cfg[key] for key in ("ecosystem", "package", "version", "registry")
+                   if isinstance(cfg.get(key), str)}
+            server_command = cfg.get("server_command")
+            if (isinstance(server_command, list) and server_command
+                    and all(isinstance(p, str) and p for p in server_command)):
+                out["server_command"] = list(server_command)
+            return out
+        if kind == "remote":
+            url = cfg.get("url")
+            return {"url": url} if isinstance(url, str) and url.startswith("https://") else {}
+        return {}
+
+    def _adopt_broken_mcp(self, tool_id: str, name: str, kind: str, raw_config,
+                          env, tools) -> dict:
+        """Adopt a malformed registry MCP as a readable broken row: sanitized
+        config, disabled, scans cleared (no stale pass can ride along).
+        The owner repairs it through the normal edit flow (PUT validates
+        the merged config), or deletes it."""
+        config = self._sanitize_broken_mcp_config(kind, raw_config)
+        env_clean = {str(k): v for k, v in env.items()} if isinstance(env, dict) else {}
+        if isinstance(raw_config, dict) and isinstance(raw_config.get("env"), dict):
+            env_clean.update({str(k): v for k, v in raw_config["env"].items()})
+        tools_clean = [str(t) for t in tools] if isinstance(tools, list) else []
+        now = self.clock()
+        with self._lock:
+            exists = self._conn.execute("SELECT 1 FROM connect_mcp WHERE id = ?",
+                                        (tool_id,)).fetchone() is not None
+            if not exists:
+                self._conn.execute(
+                    "INSERT INTO connect_mcp (" + ",".join(_MCP_COLUMNS) + ") "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (tool_id, name, kind, json.dumps(config, ensure_ascii=False),
+                     json.dumps(env_clean, ensure_ascii=False),
+                     json.dumps(tools_clean, ensure_ascii=False),
+                     "unknown", "", None, 0, now, now))
+            else:
+                self._conn.execute(
+                    "UPDATE connect_mcp SET name=?, kind=?, config_json=?, env_json=?, "
+                    "tools_json=?, connection_status='unknown', last_error='', "
+                    "last_checked_at=NULL, enabled=0, updated_at=? WHERE id=?",
+                    (name, kind, json.dumps(config, ensure_ascii=False),
+                     json.dumps(env_clean, ensure_ascii=False),
+                     json.dumps(tools_clean, ensure_ascii=False), now, tool_id))
+        self.clear_scans("mcp", tool_id)
+        return self.get_mcp(tool_id)  # type: ignore[return-value]
+
+    def _adopt_broken_skill(self, tool_id: str, name: str) -> dict:
+        """Adopt a malformed registry skill as a readable broken row (no
+        source path, disabled, scans cleared) — see _adopt_broken_mcp."""
+        now = self.clock()
+        with self._lock:
+            exists = self._conn.execute("SELECT 1 FROM connect_skills WHERE id = ?",
+                                        (tool_id,)).fetchone() is not None
+            if not exists:
+                self._conn.execute(
+                    "INSERT INTO connect_skills (" + ",".join(_SKILL_COLUMNS) + ") "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (tool_id, name, "", "", "", 0, now, now))
+            else:
+                self._conn.execute(
+                    "UPDATE connect_skills SET name=?, source_path='', description='', "
+                    "version='', enabled=0, updated_at=? WHERE id=?",
+                    (name, now, tool_id))
+        self.clear_scans("skill", tool_id)
+        return self.get_skill(tool_id)  # type: ignore[return-value]
+
+    def _adopt_registry_scan(self, item_kind: str, item_id: str, tool: dict,
+                             config: dict) -> None:
+        """Adopt a registry ``last_scan`` into the store. A malformed scan
+        (unknown verdict, wrong-typed fields) fails closed: the item's
+        scans are cleared and it is disabled, so no stale pass survives —
+        but adoption itself never crashes the read path."""
+        last = tool.get("last_scan")
+        if not (isinstance(last, dict) and last.get("verdict") and last.get("scanned_at")):
+            return
+        findings = last.get("findings", [])
+        try:
+            self.record_scan(item_kind, item_id, verdict=str(last.get("verdict")),
+                             scanner=str(last.get("scanner", "")),
+                             scanner_version=str(last.get("scanner_version", "")),
+                             scanned_version=str(
+                                 config.get("version", "") or tool.get("version", "")),
+                             code_hash=str(last.get("code_hash", "")),
+                             details={"findings": findings if isinstance(findings, list) else []},
+                             scanned_at=str(last.get("scanned_at")))
+        except (ConnectStoreError, engine.ConnectError, TypeError, ValueError, AttributeError):
+            self.clear_scans(item_kind, item_id)
+            try:
+                if item_kind == "mcp":
+                    self.set_mcp_enabled(item_id, False)
+                else:
+                    self.set_skill_enabled(item_id, False)
+            except ConnectStoreError:
+                pass
+
     def sync_from_registry(self) -> dict:
         """Adopt the live registry (``tools.json``) into this store: every MCP and
         skill becomes (or stays) one row; platforms keep their stored status. One-way
         and idempotent — running it twice changes nothing the second time, and it
-        never deletes rows the registry no longer names (deletes stay explicit)."""
+        never deletes rows the registry no longer names (deletes stay explicit).
+        A malformed registry entry (hand-edited ``config=42``, a system path, a
+        wrong-typed command) is adopted as a readable broken row — disabled,
+        scans cleared — instead of crashing every read with HTTP 500.
+
+        The whole adopt runs under the engine registry lock: the snapshot
+        it loads cannot be swapped mid-adopt by a scan merge or another
+        writer, so the store never adopts half of one registry version
+        and half of the next."""
+        with engine.registry_lock(self.state_dir):
+            return self._sync_from_registry_locked()
+
+    def _sync_from_registry_locked(self) -> dict:
         registry = engine.load_registry(self.state_dir)
         counts = {"mcp": 0, "skills": 0, "platforms": 0}
         for tool in registry.get("mcp", []):
+            if not isinstance(tool, dict):
+                continue
             tool_id = str(tool.get("id") or engine.new_tool_id())
+            raw_config = tool.get("config")
             # A secret that leaked into a registry config (legacy) must not
             # move into the database: secrets live only in sealed files.
-            config = {k: v for k, v in (tool.get("config") or {}).items()
-                      if k not in _SECRET_CONFIG_KEYS}
+            config = (engine.strip_secret_keys(
+                          {str(k): v for k, v in raw_config.items()})
+                      if isinstance(raw_config, dict) else {})
             env = {k: v for k, v in (tool.get("env") or {}).items()} if isinstance(
                 tool.get("env"), dict) else {}
-            self.upsert_mcp(str(tool.get("name", tool_id)), str(tool.get("kind", "local")),
-                            config, item_id=tool_id, env=env,
-                            tools=list(tool.get("tools") or []),
-                            enabled=bool(tool.get("enabled")))
-            last = tool.get("last_scan")
-            if isinstance(last, dict) and last.get("verdict") and last.get("scanned_at"):
-                self.record_scan("mcp", tool_id, verdict=str(last.get("verdict")),
-                                 scanner=str(last.get("scanner", "")),
-                                 scanner_version=str(last.get("scanner_version", "")),
-                                 scanned_version=str(
-                                     config.get("version", "") or tool.get("version", "")),
-                                 code_hash=str(last.get("code_hash", "")),
-                                 details={"findings": last.get("findings", [])},
-                                 scanned_at=str(last.get("scanned_at")))
+            tools_raw = tool.get("tools")
+            tools = list(tools_raw) if isinstance(tools_raw, list) else []
+            name = str(tool.get("name", tool_id))
+            kind = str(tool.get("kind", "local"))
+            try:
+                self.upsert_mcp(name, kind, config, item_id=tool_id, env=env,
+                                tools=tools, enabled=bool(tool.get("enabled")))
+            except (ConnectStoreError, engine.ConnectError,
+                    TypeError, AttributeError, ValueError):
+                self._adopt_broken_mcp(tool_id, name, kind, raw_config, env, tools)
+            else:
+                self._adopt_registry_scan("mcp", tool_id, tool, config)
+            self._note_registry_scan_seen("mcp", tool_id, tool)
             counts["mcp"] += 1
         for tool in registry.get("skills", []):
+            if not isinstance(tool, dict):
+                continue
             tool_id = str(tool.get("id") or engine.new_tool_id())
-            config = dict(tool.get("config") or {})
-            self.upsert_skill(str(tool.get("name", tool_id)),
-                              str(config.get("path", "") or tool.get("path", "")),
-                              item_id=tool_id,
-                              description=str(config.get("description", "")
-                                              or tool.get("description", "")),
-                              version=str(config.get("version", "") or tool.get("version", "")),
-                              enabled=bool(tool.get("enabled")))
-            last = tool.get("last_scan")
-            if isinstance(last, dict) and last.get("verdict") and last.get("scanned_at"):
-                self.record_scan("skill", tool_id, verdict=str(last.get("verdict")),
-                                 scanner=str(last.get("scanner", "")),
-                                 scanner_version=str(last.get("scanner_version", "")),
-                                 scanned_version=str(config.get("version", "")
-                                                     or tool.get("version", "")),
-                                 code_hash=str(last.get("code_hash", "")),
-                                 details={"findings": last.get("findings", [])},
-                                 scanned_at=str(last.get("scanned_at")))
+            raw_config = tool.get("config")
+            config = dict(raw_config) if isinstance(raw_config, dict) else {}
+            name = str(tool.get("name", tool_id))
+            path_value = config.get("path")
+            source_path = (path_value if isinstance(path_value, str)
+                           else tool.get("path") if isinstance(tool.get("path"), str) else "")
+            description = config.get("description") or tool.get("description", "")
+            version = config.get("version") or tool.get("version", "")
+            try:
+                self.upsert_skill(name, source_path, item_id=tool_id,
+                                  description=str(description), version=str(version),
+                                  enabled=bool(tool.get("enabled")))
+            except (ConnectStoreError, engine.ConnectError,
+                    TypeError, AttributeError, ValueError):
+                self._adopt_broken_skill(tool_id, name)
+            else:
+                self._adopt_registry_scan("skill", tool_id, tool, config)
+            self._note_registry_scan_seen("skill", tool_id, tool)
             counts["skills"] += 1
         for entry in registry.get("platforms", []):
+            if not isinstance(entry, dict):
+                continue
             platform_id = str(entry.get("id", ""))
             if not platform_id:
                 continue
@@ -806,6 +1050,11 @@ class ConnectStore:
                 else {row["id"]: row for row in self.list_skills()})
         out: list[dict] = []
         for entry in entries:
+            if not isinstance(entry, dict):
+                out.append({"id": "", "kind": "unknown", "name": "(mục hỏng)",
+                            "enabled": False, "config": {}, "lock": None,
+                            "last_scan": None})
+                continue
             row = rows.pop(str(entry.get("id", "")), None)
             if row is None:
                 out.append(dict(entry))
@@ -813,12 +1062,12 @@ class ConnectStore:
             merged = dict(entry)
             if kind == "mcp":
                 merged.update({"id": row["id"], "name": row["name"], "kind": row["kind"],
-                               "config": {k: v for k, v in row["config"].items()
-                                          if k not in _SECRET_CONFIG_KEYS},
+                               "config": engine.strip_secret_keys(dict(row["config"])),
                                "env": dict(row["env"]), "tools": list(row["tools"]),
                                "enabled": bool(row["enabled"])})
             else:
-                config = dict(entry.get("config", {}) or {})
+                raw_config = entry.get("config", {})
+                config = dict(raw_config) if isinstance(raw_config, dict) else {}
                 config["path"] = row["source_path"]
                 if row["description"]:
                     config["description"] = row["description"]
@@ -837,8 +1086,7 @@ class ConnectStore:
             if kind == "mcp":
                 merged = {"id": row["id"], "kind": row["kind"], "name": row["name"],
                           "enabled": bool(row["enabled"]),
-                          "config": {k: v for k, v in row["config"].items()
-                                     if k not in _SECRET_CONFIG_KEYS},
+                          "config": engine.strip_secret_keys(dict(row["config"])),
                           "env": dict(row["env"]), "tools": list(row["tools"]),
                           "lock": None, "last_scan": None}
             else:
@@ -861,6 +1109,8 @@ class ConnectStore:
         rows = {row["id"]: row for row in self.list_platforms()}
         out: list[dict] = []
         for entry in entries:
+            if not isinstance(entry, dict):
+                continue
             row = rows.pop(str(entry.get("id", "")), None)
             if row is None:
                 # Platform tự thêm đã xóa khỏi store thì cũng rời khỏi gương
@@ -873,7 +1123,9 @@ class ConnectStore:
             merged = dict(entry)
             merged["name"] = row["name"]
             if row["api_url"]:
-                merged.setdefault("config", {})["api_url"] = row["api_url"]
+                if not isinstance(merged.get("config"), dict):
+                    merged["config"] = {}
+                merged["config"]["api_url"] = row["api_url"]
             if row["id"] not in catalogue:
                 merged["status"] = row["status"]
             out.append(merged)
@@ -887,24 +1139,98 @@ class ConnectStore:
             out.append(merged)
         return out
 
+    def _note_registry_scan_seen(self, kind: str, tool_id: str, tool: dict) -> None:
+        """Remember the registry scan stamp this instance has accounted
+        for (adopted, or adopted-as-broken and cleared)."""
+        last = tool.get("last_scan") if isinstance(tool, dict) else None
+        if isinstance(last, dict) and last.get("scanned_at"):
+            self._registry_scan_seen[(kind, tool_id)] = _scan_stamp(last)
+
+    def _adopt_fresh_registry_scans(self, registry: dict) -> None:
+        """Adopt scan results the engine wrote to the registry after this
+        store last adopted (a scan finishing while a PUT was in flight).
+
+        Without this, :meth:`sync_to_registry` overlays the store's older
+        scan state onto the fresh registry entry and the scan result —
+        verdict and tool list — is silently lost, the mirror-side twin
+        of the scan engine's lost update. Only a scan whose stamp this
+        instance has not accounted for counts as fresh: a scan the store
+        deliberately invalidated (PUT changed the code, source content
+        changed) was already seen at the last adopt and stays
+        invalidated. A fresh scan is adopted only when it still covers
+        the store row's current code: the stamped ``scan_fingerprint``
+        must match the row's config and the stamped ``code_hash`` must
+        match the current source."""
+        for collection, kind in (("mcp", "mcp"), ("skills", "skill")):
+            for entry in registry.get(collection, []):
+                if not isinstance(entry, dict):
+                    continue
+                last = entry.get("last_scan")
+                if not (isinstance(last, dict) and last.get("verdict")
+                        and last.get("scanned_at")):
+                    continue
+                tool_id = str(entry.get("id", ""))
+                row = self.get_mcp(tool_id) if kind == "mcp" else self.get_skill(tool_id)
+                if row is None:
+                    continue  # new registry rows are sync_from_registry's job
+                stamp = _scan_stamp(last)
+                if self._registry_scan_seen.get((kind, tool_id)) == stamp:
+                    continue  # accounted for at the last adopt — invalidation stands
+                store_latest = self.latest_scan(kind, tool_id)
+                if store_latest is not None and _scan_stamp(store_latest) == stamp:
+                    self._registry_scan_seen[(kind, tool_id)] = stamp
+                    continue  # store already holds exactly this scan
+                if kind == "mcp":
+                    candidate = {"kind": row["kind"], "config": dict(row["config"]),
+                                 "last_scan": last,
+                                 "scan_fingerprint": entry.get("scan_fingerprint")}
+                else:
+                    raw_config = entry.get("config", {})
+                    config = dict(raw_config) if isinstance(raw_config, dict) else {}
+                    config["path"] = row["source_path"]
+                    candidate = {"kind": "skill", "config": config,
+                                 "last_scan": last,
+                                 "scan_fingerprint": entry.get("scan_fingerprint")}
+                stamped = entry.get("scan_fingerprint")
+                if stamped is not None and stamped != engine.config_fingerprint(candidate):
+                    continue  # scan covered older code; the store's invalidation stands
+                if engine.code_hash_stale(candidate, self.state_dir):
+                    continue  # source content changed after that scan
+                self._adopt_registry_scan(kind, tool_id, entry, candidate["config"])
+                self._registry_scan_seen[(kind, tool_id)] = stamp
+                if kind == "mcp" and isinstance(entry.get("tools"), list):
+                    with self._lock:
+                        self._conn.execute(
+                            "UPDATE connect_mcp SET tools_json=? WHERE id=?",
+                            (json.dumps([str(t) for t in entry["tools"]],
+                                        ensure_ascii=False), tool_id))
+
     def sync_to_registry(self, *, catalogue_ids=(), overrides: dict | None = None) -> dict:
         """Write the merged registry (see :meth:`merged_registry`) to
         ``tools.json`` and return it. ``overrides`` sets registry-only fields
         the store does not model — ``{collection: {id: {field: value}}}``,
         e.g. a remote MCP's ``has_auth`` after resealing, or a platform's
         ``last_check`` after a connection test. This is the only write path
-        from the store to ``tools.json`` besides :meth:`set_platform_runtime`."""
-        merged = self.merged_registry(catalogue_ids=catalogue_ids)
-        for collection, items in (overrides or {}).items():
-            for tool_id, fields in (items or {}).items():
-                entry = next((t for t in merged.get(collection, [])
-                              if t.get("id") == tool_id), None)
-                if entry is None:
-                    continue
-                for key, value in (fields or {}).items():
-                    entry[key] = value
-        engine.save_registry(self.state_dir, merged)
-        return merged
+        from the store to ``tools.json`` besides :meth:`set_platform_runtime`.
+
+        The merge-and-save cycle holds the engine registry lock, and
+        first adopts any scan result the engine landed in the registry
+        since this store last adopted (:meth:`_adopt_fresh_registry_scans`):
+        a scan finishing mid-request is merged, never overwritten by the
+        mirror write."""
+        with engine.registry_lock(self.state_dir):
+            self._adopt_fresh_registry_scans(engine.load_registry(self.state_dir))
+            merged = self.merged_registry(catalogue_ids=catalogue_ids)
+            for collection, items in (overrides or {}).items():
+                for tool_id, fields in (items or {}).items():
+                    entry = next((t for t in merged.get(collection, [])
+                                  if t.get("id") == tool_id), None)
+                    if entry is None:
+                        continue
+                    for key, value in (fields or {}).items():
+                        entry[key] = value
+            engine.save_registry(self.state_dir, merged)
+            return merged
 
     def set_platform_runtime(self, platform_id: str, *, enabled: bool | None = None,
                              last_check: dict | None = None,
@@ -914,22 +1240,25 @@ class ConnectStore:
         the registry entry, written here by the store, never by a router. A
         missing entry is created from ``template`` (a catalogue entry); without
         a template an unknown id raises instead of inventing a platform."""
-        registry = engine.load_registry(self.state_dir)
-        entry = next((p for p in registry.get("platforms", [])
-                      if p.get("id") == platform_id), None)
-        if entry is None:
-            if template is None:
-                raise ConnectStoreError(f"không có platform {platform_id!r}")
-            entry = {"id": platform_id, "kind": "platform",
-                     "name": str(template.get("name", platform_id)),
-                     "enabled": False, "config": {}, "last_check": None}
-            registry["platforms"].append(entry)
-        if enabled is not None:
-            entry["enabled"] = bool(enabled)
-        if last_check is not None:
-            entry["last_check"] = last_check
-        engine.save_registry(self.state_dir, registry)
-        return dict(entry)
+        def apply(registry: dict) -> dict:
+            entry = next((p for p in registry.get("platforms", [])
+                          if p.get("id") == platform_id), None)
+            if entry is None:
+                if template is None:
+                    raise ConnectStoreError(f"không có platform {platform_id!r}")
+                entry = {"id": platform_id, "kind": "platform",
+                         "name": str(template.get("name", platform_id)),
+                         "enabled": False, "config": {}, "last_check": None}
+                registry["platforms"].append(entry)
+            if enabled is not None:
+                entry["enabled"] = bool(enabled)
+            if last_check is not None:
+                entry["last_check"] = last_check
+            return dict(entry)
+
+        # Chu trình đọc-sửa-ghi có khóa như mọi đường ghi registry khác:
+        # không ghi đè ảnh chụp cũ lên thay đổi đồng thời.
+        return engine.update_registry(self.state_dir, apply)
 
     # ------------------------------------------------------------------ export / snapshot / rollback
     def export_state(self) -> dict:
@@ -943,16 +1272,30 @@ class ConnectStore:
                     "SELECT * FROM connect_scans ORDER BY scanned_at, id").fetchall()]}
 
     def _atomic_write(self, path: Path, text: str) -> None:
+        # File tạm duy nhất theo writer (cùng luật engine._atomic_write_json):
+        # file tạm cố định dùng chung làm hai ghi đồng thời mất file tạm
+        # của nhau (FileNotFoundError) hoặc công bố file viết dở.
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-        temp = path.with_name(path.name + ".tmp")
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        os.replace(temp, path)
+        fd, temp_name = tempfile.mkstemp(dir=path.parent,
+                                         prefix=f".{path.name}.{os.getpid()}.",
+                                         suffix=".tmp")
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+        except BaseException:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            raise
 
     def _full_dump(self) -> dict:
         """Every row with full values (including MCP env values) — the snapshot shape.

@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -37,7 +38,7 @@ from .journal import Journal, append_jsonl, clean_tag, read_jsonl, short, task_u
 from . import memory
 from .integration import ReviewBundle, build_review_bundle
 from .protocol import WorkerResult
-from .store import StoreError
+from .store import LeaseError, StoreError
 from .temporal_state import RecoveryDecision
 from .temporal_workflow import CodingRunResult, CodingTaskInput, RouteLease
 
@@ -250,6 +251,11 @@ class SandboxActivityBackend:
         seconds = round(time.monotonic() - started, 1)
         if task_id:
             self._check_cancelled(task_id)
+            try:
+                await asyncio.to_thread(sbx.check_workspace_limit, self.settings,
+                                        self.task_dir(task_id) / "work")
+            except sbx.SandboxError as exc:
+                raise ApplicationError(str(exc), non_retryable=True) from exc
             self._trace(task_id, "step", step=name.split("-")[1], state=state, seconds=seconds, exit=code,
                         output_chars=len(output), tail=output[-400:] if code != 0 else None,
                         stuck=watch.reason if watch is not None and watch.reason else None)
@@ -319,13 +325,42 @@ class SandboxActivityBackend:
         if not task.goal.strip():
             raise ApplicationError("task goal is empty", non_retryable=True)
 
+    def _recorded_base(self, task_id: str) -> dict | None:
+        """The host-side record of what a task's clone was prepared from (base.json).
+
+        The clone's own refs live in agent-writable .git, so they cannot anchor trust:
+        the agent could rewrite refs/kite/patch-base and shrink its own patch. The
+        record lives in the task directory, outside the clone."""
+        try:
+            record = json.loads((self.task_dir(task_id) / "base.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return record if isinstance(record, dict) else None
+
     async def prepare_workspace(self, task: CodingTaskInput, key: str) -> str:
         root = self.task_dir(task.task_id)
         work, deps = root / "work", root / "deps"
         if (work / ".git").exists():
+            record = self._recorded_base(task.task_id)
+            if record is not None:
+                if record.get("repo_head") == task.repo_head and record.get("patch_base"):
+                    await asyncio.to_thread(sbx.sanitize_clone_git, work)
+                    return str(work)
+                raise ApplicationError(
+                    f"{work} was prepared for commit {record.get('repo_head')}, not {task.repo_head}",
+                    non_retryable=True)
+            # A clone prepared before base.json existed: trust its refs once, then record
+            # them — but only if patch-base still descends from the base commit (an agent
+            # from an earlier attempt may have rewritten the ref; then re-clone below).
             base = sbx._git(work, "rev-parse", "--verify", "-q", "refs/kite/base", check=False)
             ready = sbx._git(work, "rev-parse", "--verify", "-q", "refs/kite/patch-base", check=False)
-            if base == task.repo_head and ready:
+            descendant = ready and subprocess.run(
+                ["git", *sbx.GIT_HARDENING, "-C", str(work), "merge-base", "--is-ancestor", base, ready],
+                capture_output=True).returncode == 0
+            if base == task.repo_head and ready and descendant:
+                (root / "base.json").write_text(json.dumps(
+                    {"repo_head": base, "patch_base": ready}, indent=2), encoding="utf-8")
+                await asyncio.to_thread(sbx.sanitize_clone_git, work)
                 return str(work)
             if base and base != task.repo_head:
                 raise ApplicationError(f"{work} was prepared for commit {base}, not {task.repo_head}",
@@ -375,6 +410,8 @@ class SandboxActivityBackend:
                 self._trace(task.task_id, "deps_stored", key=key)
         patch_base = sbx.commit_setup_changes(work)
         sbx._git(work, "update-ref", "refs/kite/patch-base", patch_base)
+        (root / "base.json").write_text(json.dumps(
+            {"repo_head": task.repo_head, "patch_base": patch_base}, indent=2), encoding="utf-8")
         if task.base_patch:
             # "Sửa tiếp": the previous task's result goes into the clone as uncommitted changes, so the
             # agent builds on it and this task's patch holds both (it applies to the same commit).
@@ -407,7 +444,23 @@ class SandboxActivityBackend:
                            heartbeat: Callable[[dict], None]) -> CodingRunResult:
         root, work, slug = self.task_dir(task.task_id), Path(workspace_path), task_slug(task.task_id)
         deps = root / "deps"
-        patch_base = sbx._git(work, "rev-parse", "refs/kite/patch-base")
+        if not getattr(self, "_network_ready", False):
+            # The agent network must be --internal (gateway only), verified before any agent
+            # container runs — not only when someone ran `kite sandbox build`.
+            try:
+                await asyncio.to_thread(sbx.ensure_network, self.settings, self.runner)
+            except sbx.SandboxError as exc:
+                raise ApplicationError(str(exc), non_retryable=True) from exc
+            self._network_ready = True
+        record = self._recorded_base(task.task_id)
+        if record is not None:
+            if record.get("repo_head") != task.repo_head or not record.get("patch_base"):
+                raise ApplicationError(
+                    f"base record for task {task.task_id} does not match commit {task.repo_head}",
+                    non_retryable=True)
+            patch_base = str(record["patch_base"])
+        else:
+            patch_base = sbx._git(work, "rev-parse", "refs/kite/patch-base")
         config_file = root / "opencode.json"
         config_file.write_text(json.dumps(sbx.agent_config(
             self.settings, model=route.model_id, models=self.models,
@@ -475,7 +528,7 @@ class SandboxActivityBackend:
             if quick:
                 name = sbx.container_name("quick", slug)
                 code, output, _ = await self._run_container(
-                    name, sbx.docker_run_args(self.settings, name=name, workspace=work, network="none", deps=deps)
+                    name, sbx.docker_run_args(self.settings, name=name, workspace=work, network="none", deps=deps, deps_readonly=True)
                     + ["sh", "-c", quick], settings.test_timeout_seconds, heartbeat, "TESTING", task.task_id)
                 with (root / "test.log").open("a", encoding="utf-8") as stream:
                     stream.write(f"\n===== quick after {after} exit={code} =====\n{output}")
@@ -483,7 +536,7 @@ class SandboxActivityBackend:
                     return code, output, quick
             name = sbx.container_name("test", slug)
             code, output, _ = await self._run_container(
-                name, sbx.docker_run_args(self.settings, name=name, workspace=work, network="none", deps=deps)
+                name, sbx.docker_run_args(self.settings, name=name, workspace=work, network="none", deps=deps, deps_readonly=True)
                 + ["sh", "-c", test_command], settings.test_timeout_seconds, heartbeat, "TESTING", task.task_id)
             with (root / "test.log").open("a", encoding="utf-8") as stream:
                 stream.write(f"\n===== after {after} exit={code} =====\n{output}")
@@ -502,7 +555,7 @@ class SandboxActivityBackend:
                 return None, "", ""
             name = sbx.container_name("check", slug)
             code, output, _ = await self._run_container(
-                name, sbx.docker_run_args(self.settings, name=name, workspace=work, network="none", deps=deps)
+                name, sbx.docker_run_args(self.settings, name=name, workspace=work, network="none", deps=deps, deps_readonly=True)
                 + ["sh", "-c", command], settings.test_timeout_seconds, heartbeat, "TESTING", task.task_id)
             with (root / "test.log").open("a", encoding="utf-8") as stream:
                 stream.write(f"\n===== check after {after} exit={code} =====\n{output}")
@@ -532,7 +585,7 @@ class SandboxActivityBackend:
                     name = sbx.container_name(kind, slug)
                     code_, output_, _ = await self._run_container(
                         name, sbx.docker_run_args(self.settings, name=name, workspace=work, network="none",
-                                                  deps=deps) + ["sh", "-c", command],
+                                                  deps=deps, deps_readonly=True) + ["sh", "-c", command],
                         settings.test_timeout_seconds, heartbeat, "TESTING", task.task_id)
                     with (root / "test.log").open("a", encoding="utf-8") as stream:
                         stream.write(f"\n===== {kind} exit={code_} =====\n{output_}")
@@ -611,7 +664,7 @@ class SandboxActivityBackend:
             watch = sbx.StuckWatch(on_action=self._action_tracer(task.task_id, kind))
             code, output, step_seconds = await self._run_container(
                 name, sbx.docker_run_args(self.settings, name=name, workspace=work, network=self.settings.network,
-                                          config_file=config_file, deps=deps)
+                                          config_file=config_file, deps=deps, deps_readonly=True)
                 + ["opencode", "run", "-m", f"kite/{route.model_id}", prompt],
                 self.settings.agent_timeout_seconds, heartbeat, "AGENT_RUNNING" if attempt == 0 else "FIXING",
                 task.task_id, watch)
@@ -681,7 +734,7 @@ class SandboxActivityBackend:
             if review_mode == "agent":
                 review_code, review_output, step_seconds = await self._run_container(
                     name, sbx.docker_run_args(self.settings, name=name, workspace=work, network=self.settings.network,
-                                              config_file=config_file, deps=deps)
+                                              config_file=config_file, deps=deps, deps_readonly=True)
                     + ["opencode", "run", "-m", f"kite/{route.model_id}",
                        sbx.review_prompt(goal, test_command, await asyncio.to_thread(
                            sbx.codemap.impact, graph, work, patch_base) if graph is not None else "", quick=template,
@@ -712,23 +765,34 @@ class SandboxActivityBackend:
 
         patch_path = root / "result.patch"
         tests_edited = await asyncio.to_thread(sbx.edited_tests, work, patch_base)
+        added_tests = await asyncio.to_thread(sbx.added_test_files, work, patch_base)
+        appended_tests = await asyncio.to_thread(sbx.appended_test_files, work, patch_base)
         scratch = await asyncio.to_thread(sbx.scratch_files, work, patch_base)
         changed = await asyncio.to_thread(sbx.collect_patch, work, patch_base, patch_path)
         verified = status in ("ok", "stuck") and test_code == 0 and check_code in (None, 0) and bool(changed)
         verified_reason = ""
-        if tests_edited:
+        verify_exit_code: int | None = None
+        if tests_edited or added_tests or appended_tests:
             # The patch is already collected, so the tree can be touched: put the base commit's
-            # tests back and re-run them as the verification of record (patched code + pristine
-            # tests). A patch that weakens a test to pass is caught here — and even when the
-            # pristine tests pass, a result whose patch edits existing tests is never "verified":
-            # the person must look at the test changes themselves.
-            verified = False
-            verified_reason = (f"patch changed existing tests ({', '.join(tests_edited)}): verification "
-                               "re-ran with those tests restored from the base commit, and the result "
-                               "is not marked verified — review the test changes in the patch")
+            # tests back, drop test files the patch adds, and re-run as the verification of
+            # record (patched code + pristine tests). A patch that weakens a test — or adds one
+            # that forges a pass — is caught here. Even when the pristine tests pass, a result
+            # whose patch edits existing tests is never "verified": the person must look at the
+            # test changes themselves. Added/appended tests alone keep the pristine verdict.
             if test_command:
-                await asyncio.to_thread(sbx.restore_base_files, work, patch_base, tests_edited)
+                await asyncio.to_thread(sbx.restore_base_files, work, patch_base,
+                                        [*tests_edited, *added_tests, *appended_tests])
                 test_code, test_output, _ran = await run_tests("verify", test_output)
+                verify_exit_code = test_code
+            if tests_edited:
+                verified = False
+                verified_reason = (f"patch changed existing tests ({', '.join(tests_edited)}): verification "
+                                   "re-ran with those tests restored from the base commit, and the result "
+                                   "is not marked verified — review the test changes in the patch")
+            else:
+                verified = status in ("ok", "stuck") and test_code == 0 and check_code in (None, 0) and bool(changed)
+                verified_reason = (f"verification re-ran with the base tests only "
+                                   f"(patch adds/appends: {', '.join([*added_tests, *appended_tests])})")
         patch = patch_path.read_text(encoding="utf-8")
 
         lines = [f"Agent {route.model_id} on {route.worker_id}: {status} (exit {code}, {seconds}s"
@@ -765,6 +829,9 @@ class SandboxActivityBackend:
         if tests_edited:
             lines.append(f"NOT VERIFIED: {verified_reason}. The test verdict below is that pristine-test "
                          "re-run (the patch itself still contains the test changes).")
+        elif added_tests or appended_tests:
+            lines.append(f"Verification: {verified_reason}; the test verdict below is that pristine "
+                         "re-run (the patch still contains the added test files).")
         if scratch:
             lines.append(f"NOTE: new files that look like experiments: {', '.join(scratch)} - drop them if they "
                          "are not part of the change.")
@@ -791,6 +858,8 @@ class SandboxActivityBackend:
             "agent_status": status, "agent_exit_code": code, "agent_seconds": seconds,
             "changed_files": changed, "test_exit_code": test_code, "fix_rounds_used": attempt,
             "review": review, "stuck_stops": stuck_stops, "tests_edited": tests_edited,
+            "added_tests": added_tests, "appended_tests": appended_tests,
+            "verify_exit_code": verify_exit_code,
             "check_command": check_ran, "check_exit_code": check_code, "scratch_files": scratch,
             "fast_path": fast_status, "fast_seconds": fast_seconds, "review_mode": review_mode, "repro": repro,
             "fast_attempts": fast_attempts, "patch_added": added, "patch_removed": removed, **tools, **usage,
@@ -803,7 +872,9 @@ class SandboxActivityBackend:
                "instruction": short(instruction, 500), "status": "finished", "agent_status": status,
                "agent_exit": code, "seconds": seconds, "fix_rounds": attempt, "review": review,
                "test_command": test_command, "test_exit": test_code, "stuck_stops": stuck_stops,
-               "tests_edited": tests_edited, "check_exit": check_code, "scratch_files": scratch,
+               "tests_edited": tests_edited, "added_tests": added_tests,
+               "appended_tests": appended_tests,
+               "verify_exit_code": verify_exit_code, "check_exit": check_code, "scratch_files": scratch,
                "fast_path": fast_status, "fast_seconds": fast_seconds, "review_mode": review_mode,
                "repro": repro, "fast_attempts": fast_attempts, "verified": verified,
                "verified_reason": verified_reason,
@@ -849,6 +920,13 @@ class SandboxActivityBackend:
 
     async def build_review_bundle(self, task: CodingTaskInput, route: RouteLease, result: CodingRunResult,
                                   checkpoint_path: str, key: str) -> ReviewBundle:
+        # A worker whose lease expired (and whose task may have been reassigned) must not
+        # produce a review bundle: its result is stale even if it finished computing.
+        active = await asyncio.to_thread(self.store.active_lease_for_task, task.task_id, self.clock())
+        if active != route.lease_id:
+            raise ApplicationError(
+                f"lease {route.lease_id} for task {task.task_id} is no longer active; "
+                "the stale result is refused", non_retryable=True)
         return build_review_bundle(self._worker_result(task, route, result),
                                    expected_repo_head=task.repo_head, expected_task_id=task.task_id,
                                    expected_lease_id=route.lease_id, expected_worker_id=route.worker_id)
@@ -858,8 +936,16 @@ class SandboxActivityBackend:
         now = self.clock()
         try:
             if outcome == "COMPLETED" and result is not None:
-                await asyncio.to_thread(self.store.complete, route.lease_id,
-                                        self._worker_result(task, route, result), now)
+                try:
+                    await asyncio.to_thread(self.store.complete, route.lease_id,
+                                            self._worker_result(task, route, result), now)
+                except LeaseError as exc:
+                    # The lease died between the bundle check and settlement (or another
+                    # attempt settled first): this result is stale and must not become
+                    # READY_FOR_REVIEW. An idempotent re-complete does not raise.
+                    raise ApplicationError(
+                        f"lease {route.lease_id} could not settle task {task.task_id}: {exc}",
+                        non_retryable=True) from exc
             elif outcome == "CANCELLED":
                 await asyncio.to_thread(self.store.cancel, task.task_id, now)
             else:

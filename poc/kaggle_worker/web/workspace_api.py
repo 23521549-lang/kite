@@ -111,15 +111,23 @@ def _scheduler_tasks(ctx: Any) -> list[dict]:
     """
     ops = ctx.ops()
     db_path = getattr(ops, "db_path", None)
-    if db_path is None or not Path(db_path).is_file():
+    if db_path is None or not Path(db_path).exists():
         return []
+    if not Path(db_path).is_file():
+        raise HTTPException(409, "không đọc được danh sách task; thử lại sau")
     from ..store import SQLiteSchedulerStore
 
-    store = SQLiteSchedulerStore(db_path)
     try:
-        return store.list_tasks()
-    finally:
-        store.close()
+        store = SQLiteSchedulerStore(db_path)
+        try:
+            return store.list_tasks()
+        finally:
+            store.close()
+    except HTTPException:
+        raise
+    except Exception as exc:                      # a corrupt scheduler db is a state conflict, not a 500
+        raise HTTPException(409, f"không đọc được danh sách task ({type(exc).__name__}); "
+                                 "thử lại sau") from exc
 
 
 def _caps(ctx: Any) -> dict[str, Any]:

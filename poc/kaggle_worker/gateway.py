@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import secrets as token_secrets
 import sys
+import tempfile
 import time
 import uuid
 from typing import Any
@@ -57,17 +58,25 @@ def issue_sandbox_client_token(path: str | Path) -> str:
     process itself keeps just the digest in memory.
     """
     path = Path(path)
+    if path.parent.is_symlink():
+        raise OSError(f"{path.parent} is a symlink; refusing to write the sandbox token through it")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
     except OSError:
         pass
     token = token_secrets.token_urlsafe(32)
-    temp = path.with_name(path.name + ".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(token + "\n")
-    os.replace(temp, path)
+    # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted "<name>.tmp"
+    # symlink is never written through and writers never share a temp.
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(token + "\n")
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     return sandbox_token_digest(token)
 
 
@@ -126,6 +135,7 @@ class Job:
     chunks: asyncio.Queue | None = None   # streamed chunks for the client; None marks the end
     sent: int = 0                   # chunks accepted from the worker (the next index expected)
     exclusive: bool = False         # ran out of KV cache next to another request: run it alone
+    session: str | None = None      # the worker session this job was assigned to (set in next_job)
 
     @property
     def is_chat(self) -> bool:
@@ -193,6 +203,7 @@ class ModelGateway:
         # digest -> (worker_id, expires_at). The worker's own long-lived token keeps working.
         self._launch_tokens: dict[str, tuple[str, float]] = {}
         self.stop_requested: set[str] = set()     # `kite worker stop`: told to the worker on its next heartbeat
+        self._stop_acked: dict[str, str] = {}     # worker -> session that acked the stop by draining: it must end
         self.workers = {w.worker_id: WorkerState(w.worker_id, tuple(w.model_ids)) for w in workers}
         self.aliases = {a.name: a for a in aliases}
         self.job_timeout_seconds = job_timeout_seconds
@@ -235,12 +246,17 @@ class ModelGateway:
         if not header or not header.startswith("Bearer "):
             return None
         digest = self._digest(header[len("Bearer "):].strip())
+        # Bytes, not str: launch digests are read back from a token file,
+        # so a hand-edited non-ASCII digest must fail closed (no match),
+        # not raise TypeError on every authentication.
         for known, worker_id in self._tokens.items():
-            if hmac.compare_digest(known, digest):
+            if hmac.compare_digest(known.encode("utf-8", "surrogatepass"),
+                                   digest.encode("utf-8", "surrogatepass")):
                 return worker_id
         now = self.clock()
         for known, (worker_id, expires_at) in list(self._launch_tokens.items()):
-            if hmac.compare_digest(known, digest):
+            if hmac.compare_digest(known.encode("utf-8", "surrogatepass"),
+                                   digest.encode("utf-8", "surrogatepass")):
                 return worker_id if now < expires_at else None
         return None
 
@@ -256,8 +272,18 @@ class ModelGateway:
     def request_stop(self, worker_id: str) -> None:
         if worker_id not in self.workers:
             raise ValueError(f"unknown worker {worker_id}")
+        self._stop_acked.pop(worker_id, None)
         self.stop_requested.add(worker_id)
         self._notify()
+
+    def stopped(self, worker_id: str) -> bool:
+        """The owner's stop is in force for the session now holding this worker: requested and
+        not yet acked, or acked by this very session (it must end, not flip back to ready and
+        take jobs again). A new session — a real restart — is not stopped."""
+        if worker_id in self.stop_requested:
+            return True
+        acked = self._stop_acked.get(worker_id)
+        return acked is not None and self.workers[worker_id].session == acked
 
     def claim_session(self, worker_id: str, session: str | None) -> bool:
         """True if ``session`` is (or now becomes) the Kaggle session that serves ``worker_id``.
@@ -271,11 +297,14 @@ class ModelGateway:
         if worker.session is None or worker.session == session:
             worker.session = session
             return True
+        acked_stop = self._stop_acked.get(worker_id) == worker.session and worker_id in self._stop_acked
         holder_live = (bool(worker.last_seen) and self.clock() - worker.last_seen <= self.heartbeat_timeout_seconds
-                       and not worker.draining)
+                       and not worker.draining and not acked_stop)
         if holder_live:
             return False
         worker.session = session
+        self._stop_acked.pop(worker_id, None)       # the new holder is a fresh start, not the stopped session
+        self.stop_requested.discard(worker_id)      # the stopped holder is gone (silent/draining): stop served its purpose
         return True
 
     def no_worker_note(self, requested: Any, *, allow_autostart: bool = True) -> str | None:
@@ -325,7 +354,7 @@ class ModelGateway:
         not draining, not asked to stop."""
         w = self.workers[worker_id]
         return (bool(w.last_seen) and self.clock() - w.last_seen <= self.heartbeat_timeout_seconds
-                and not w.draining and worker_id not in self.stop_requested)
+                and not w.draining and not self.stopped(worker_id))
 
     def serving(self, model: str) -> bool:
         """A connected worker that may serve ``model`` exists (it may still be loading a model)."""
@@ -425,16 +454,25 @@ class ModelGateway:
         worker.ready = bool(payload.get("ready", False))
         worker.draining = bool(payload.get("draining", False))
         loaded = payload.get("loaded_model")
-        worker.loaded_model = loaded if isinstance(loaded, str) and loaded else None
+        worker.loaded_model = loaded[:200] if isinstance(loaded, str) and loaded else None
         cached = payload.get("cached_models", [])
-        worker.cached_models = tuple(m for m in cached if isinstance(m, str)) if isinstance(cached, list) else ()
+        cached_models: list[str] = []
+        if isinstance(cached, list):
+            for entry in cached:
+                if isinstance(entry, str):
+                    cached_models.append(entry[:200])
+                    if len(cached_models) >= 64:
+                        break
+        worker.cached_models = tuple(cached_models)
         slots = payload.get("slots", 1)
         worker.slots = min(max(slots, 1), 8) if isinstance(slots, int) and not isinstance(slots, bool) else 1
         version = payload.get("version")
         worker.version = version[:40] if isinstance(version, str) and version else None
         worker.last_seen = self.clock()
-        if worker.draining:
+        if worker.draining and worker_id in self.stop_requested:
             self.stop_requested.discard(worker_id)      # the worker got the stop request
+            if worker.session is not None:
+                self._stop_acked[worker_id] = worker.session   # this session must end; a new one may run
         if self.on_worker_status is not None:
             outcome = self.on_worker_status(worker, not was_ready and self._alive(worker, self.clock()))
             if asyncio.iscoroutine(outcome):
@@ -455,12 +493,12 @@ class ModelGateway:
             if job.pinned is not None and job.pinned != worker.worker_id:
                 holder = self.workers.get(job.pinned)
                 return (holder is None or holder.draining or not self._alive(holder, now)
-                        or holder.worker_id in self.stop_requested)
+                        or self.stopped(holder.worker_id))
             owner = self.affinity.get(job.tag) if job.pinned is None and job.tag else None
             if owner and owner != worker.worker_id and job.tag != "chat":
                 holder = self.workers.get(owner)
                 if (holder is not None and not holder.draining and self._alive(holder, now)
-                        and holder.worker_id not in self.stop_requested and self._serves(holder, job.model)):
+                        and not self.stopped(holder.worker_id) and self._serves(holder, job.model)):
                     # A task keeps the worker that took its first request: each worker may run another
                     # model, and switching in the middle changes the answers. It moves only when that
                     # worker is gone, stopped, or out of quota (not ready).
@@ -468,7 +506,7 @@ class ModelGateway:
             if worker.worker_id in self.paid and owner != worker.worker_id \
                     and now - job.created_at < self.free_first_seconds and any(
                     other.worker_id not in self.paid and other.worker_id != worker.worker_id
-                    and self._alive(other, now) and not other.draining and other.worker_id not in self.stop_requested
+                    and self._alive(other, now) and not other.draining and not self.stopped(other.worker_id)
                     and self._serves(other, job.model) and len(other.current_jobs) < other.slots
                     for other in self.workers.values()):
                 return False            # a free worker can take it: do not spend money on it
@@ -528,7 +566,7 @@ class ModelGateway:
         while True:
             self.reap()
             if worker.ready and not worker.draining and len(worker.current_jobs) < worker.slots \
-                    and worker_id not in self.stop_requested:
+                    and not self.stopped(worker_id):
                 job = self._pick_job(worker, busy=bool(worker.current_jobs))
                 if job is not None:
                     self._queue.remove(job.job_id)
@@ -537,6 +575,7 @@ class ModelGateway:
                                      else worker.model_ids[0])
                         job.body["model"] = job.model
                     job.worker_id = worker_id
+                    job.session = worker.session
                     job.assigned_at = self.clock()
                     if job.tag:
                         self.affinity.pop(job.tag, None)          # re-insert: newest last, oldest dropped
@@ -657,7 +696,7 @@ class ModelGateway:
                 "loaded_model": w.loaded_model, "cached_models": list(w.cached_models),
                 "busy": bool(w.current_jobs), "running": len(w.current_jobs), "slots": w.slots,
                 "version": w.version,
-                "stop_requested": w.worker_id in self.stop_requested,
+                "stop_requested": self.stopped(w.worker_id),
                 "seconds_since_heartbeat": round(now - w.last_seen, 1) if w.last_seen else None,
             } for w in self.workers.values()],
             "queued_jobs": len(self._queue),
@@ -720,7 +759,9 @@ def _hostname(value: str | None) -> str | None:
     """``host[:port]`` or a URL -> its host name, lower case, without IPv6 brackets."""
     from urllib.parse import urlsplit
 
-    if not value:
+    if not value or "@" in value:
+        # A Host/Origin never carries userinfo; "evil@127.0.0.1" is a raw
+        # client dressing a foreign name up as loopback, never a browser.
         return None
     try:
         host = urlsplit(value if "//" in value else "//" + value).hostname
@@ -760,15 +801,38 @@ def create_app(gateway: ModelGateway, *, max_body_bytes: int = 32 * 1024 * 1024,
             return False
         presented = request.headers.get(SANDBOX_TOKEN_HEADER)
         return presented is not None and hmac.compare_digest(
-            sandbox_token_digest, hashlib.sha256(presented.encode("utf-8")).hexdigest())
+            sandbox_token_digest.encode("utf-8", "surrogatepass"),
+            hashlib.sha256(presented.encode("utf-8", "surrogatepass")).hexdigest().encode(
+                "utf-8", "surrogatepass"))
+
+    def client_host_ok(request: web.Request) -> bool:
+        """The client API (/v1/*, /status) has no client authentication, so it
+        must only ever answer this machine's own clients: the Host must name
+        loopback (or the sandbox address on that listener) and a browser
+        Origin, when present, must name the same. Without this, DNS
+        rebinding — a public page whose name resolves to 127.0.0.1 — could
+        read /status and queue chat jobs from the owner's browser, the same
+        reach the sandbox token denies sandbox code. Legitimate clients
+        (OpenCode, curl, Kite's own tools) send a loopback/sandbox Host and
+        no Origin, so they are unaffected; /worker/* keeps its bearer token
+        and its public Host through Caddy."""
+        allowed = LOCAL_HOSTS | ({sandbox_host} if sandbox_host else set())
+        if _hostname(request.host) not in allowed:
+            return False
+        origin = request.headers.get("Origin")
+        return origin is None or _hostname(origin) in allowed
 
     async def models(request: web.Request) -> web.Response:
+        if not client_host_ok(request):
+            return _error(403, "this gateway API is for this machine only")
         if not sandbox_client_ok(request):
             return _error(401, "a sandbox client token is required on this listener")
         return web.json_response({"object": "list", "data": [
             {"id": m, "object": "model", "owned_by": "kite"} for m in gateway.served_models()]})
 
     async def chat(request: web.Request) -> web.StreamResponse:
+        if not client_host_ok(request):
+            return _error(403, "this gateway API is for this machine only")
         if not sandbox_client_ok(request):
             return _error(401, "a sandbox client token is required on this listener")
         sandboxed = on_sandbox_bind(request)
@@ -861,7 +925,7 @@ def create_app(gateway: ModelGateway, *, max_body_bytes: int = 32 * 1024 * 1024,
                                       "duplicate": True})
         worker = await gateway.heartbeat(worker_id, payload)
         return web.json_response({"worker_id": worker_id, "models": list(worker.model_ids),
-                                  "stop": worker_id in gateway.stop_requested})
+                                  "stop": gateway.stopped(worker_id)})
 
     async def jobs(request: web.Request) -> web.Response:
         worker_id = worker_id_or_401(request)
@@ -877,11 +941,23 @@ def create_app(gateway: ModelGateway, *, max_body_bytes: int = 32 * 1024 * 1024,
         return web.json_response({"job_id": job.job_id, "model": job.model, "body": job.body,
                                   "stream": job.stream})
 
+    def session_may_finish(request: web.Request, worker_id: str, job_id: str) -> bool:
+        """The session this job was assigned to, or the session now holding the worker, may
+        stream or finish it; a duplicate session (told to stop) may not forge its answer.
+        A draining holder still finishes the job it took before handing over."""
+        job = gateway.jobs.get(job_id)
+        if job is None or job.worker_id != worker_id:
+            return True            # complete()/add_chunks() answer 409 for those, as before
+        caller = (request.headers.get("X-Kite-Session") or "")[:64]
+        return caller == job.session or caller == gateway.workers[worker_id].session
+
     async def chunks(request: web.Request) -> web.Response:
         worker_id = worker_id_or_401(request)
         payload = await request.json()
         if not isinstance(payload, dict):
             return _error(400, "chunks must be a JSON object")
+        if not session_may_finish(request, worker_id, request.match_info["job_id"]):
+            return _error(409, "another session of this worker holds it; this one should stop")
         if not gateway.add_chunks(worker_id, request.match_info["job_id"], payload.get("start"),
                                   payload.get("chunks")):
             return _error(409, "job is not streaming to this worker (the client may have gone)")
@@ -892,11 +968,15 @@ def create_app(gateway: ModelGateway, *, max_body_bytes: int = 32 * 1024 * 1024,
         payload = await request.json()
         if not isinstance(payload, dict):
             return _error(400, "result must be a JSON object")
+        if not session_may_finish(request, worker_id, request.match_info["job_id"]):
+            return _error(409, "another session of this worker holds it; this one should stop")
         if not gateway.complete(worker_id, request.match_info["job_id"], payload):
             return _error(409, "job is not assigned to this worker (it may have timed out)")
         return web.json_response({"accepted": True})
 
     async def status(request: web.Request) -> web.Response:
+        if not client_host_ok(request):
+            return _error(403, "this gateway API is for this machine only")
         if not sandbox_client_ok(request):
             return _error(401, "a sandbox client token is required on this listener")
         report = gateway.status()

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import math
 import time
 from typing import Any, Callable
 
@@ -37,6 +38,22 @@ from . import workers as wk
 # usable timestamp is counted (never silently drop usage); only records provably
 # older than the window are left out.
 KAGGLE_WINDOW_SECONDS = 7 * 86400
+
+
+def finite_json(value: Any) -> Any:
+    """Deep-copy ``value`` with every non-finite float replaced by None.
+
+    JSON has no NaN/Infinity tokens: a passthrough payload carrying one
+    (the Kaggle quota dict is passed through verbatim on three endpoints)
+    serializes to text the browser's JSON parser rejects. None says
+    "no usable number" in the same shape (A8, Pha 4)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: finite_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite_json(item) for item in value]
+    return value
 
 
 def _pct(spent: float, cap: float | None) -> float | None:
@@ -61,15 +78,30 @@ def _kaggle_used_seconds(journal: Any, worker_id: str, since: float) -> float:
     status notes written by ``journal_note``) carry no ``run_s`` and are skipped by the
     ``or 0`` below. Only records with a numeric ``ts`` older than ``since`` are left
     out; a record without a usable timestamp is counted rather than silently dropped.
+    A record whose ``run_s`` is not a number (string, bool, list, dict — a corrupt
+    journal line) is skipped, not added: ``run_s or 0`` would raise ``TypeError``
+    (``str + float``) and take the whole page down. Same guard as
+    ``overview_store._kaggle_used_seconds`` and ``monitor_store.kaggle_usage``.
     """
+    return _kaggle_used_seconds_records(journal.read("gateway"), worker_id, since)
+
+
+def _kaggle_used_seconds_records(records: list[dict], worker_id: str, since: float) -> float:
+    """_kaggle_used_seconds over records already read (Việc 8: one gateway-journal
+    read serves every Kaggle worker instead of one full re-read per worker)."""
     total = 0.0
-    for r in journal.read("gateway"):
+    for r in records:
         if r.get("worker") != worker_id:
             continue
         ts = r.get("ts")
-        if isinstance(ts, (int, float)) and ts < since:
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+                and (not math.isfinite(ts) or ts < since):
             continue
-        total += r.get("run_s") or 0
+        run_s = r.get("run_s")
+        if isinstance(run_s, bool) or not isinstance(run_s, (int, float)) \
+                or not math.isfinite(run_s):
+            continue
+        total += run_s
     return round(total, 1)
 
 
@@ -80,9 +112,25 @@ def _runpod_hours_month(journal: Any, worker_id: str, month_start: float) -> flo
     when the pod is stopped or the flush interval passes, so hours accrued since the last
     flush are not in the journal yet — the same lag the spend ledger has.
     """
-    return round(sum(float(r.get("hours") or 0)
-                     for r in journal.read("spend", month_start)
-                     if r.get("kind") == "pod" and r.get("worker") == worker_id), 4)
+    return _runpod_hours_records(journal.read("spend", month_start), worker_id)
+
+
+def _runpod_hours_records(records: list[dict], worker_id: str) -> float:
+    """_runpod_hours_month over spend records already read with the month filter.
+
+    A record whose ``hours`` is not a finite number (a corrupt journal line)
+    is skipped, not converted: ``float("rác")`` would raise and take the
+    whole page down, and a NaN would poison the total."""
+    total = 0.0
+    for r in records:
+        if r.get("kind") != "pod" or r.get("worker") != worker_id:
+            continue
+        hours = r.get("hours")
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) \
+                or not math.isfinite(hours):
+            continue
+        total += float(hours)
+    return round(total, 4)
 
 
 def _workers_and_values(config: Any, ledger: Any, journal: Any, now: float,
@@ -96,6 +144,14 @@ def _workers_and_values(config: Any, ledger: Any, journal: Any, now: float,
     # worker_rows is the single source for brand/label/spend/caps/prices; the auto-click
     # flag it also returns is not surfaced here, so a stub is enough.
     rows = wk.worker_rows(config, status, ledger, lambda _wid: False)
+
+    # Việc 8: read each journal file once for all workers (the per-worker
+    # helpers used to re-read and re-parse the whole file per Kaggle/RunPod
+    # worker). Only read what some row actually needs.
+    gateway_records = (journal.read("gateway")
+                       if any(str(row["type"]) == "kaggle" for row in rows) else [])
+    spend_records = (journal.read("spend", month_start)
+                     if any(isinstance(row.get("pod"), dict) for row in rows) else [])
 
     workers: list[dict[str, Any]] = []
     values: dict[str, dict[str, float]] = {}
@@ -123,7 +179,7 @@ def _workers_and_values(config: Any, ledger: Any, journal: Any, now: float,
         kaggle: dict[str, Any] | None = None
         if kind == "kaggle":
             quota = int(provider.quota_gpu_seconds) if provider is not None else 0
-            used = _kaggle_used_seconds(journal, wid, now - KAGGLE_WINDOW_SECONDS)
+            used = _kaggle_used_seconds_records(gateway_records, wid, now - KAGGLE_WINDOW_SECONDS)
             pct = _pct(used, quota if quota > 0 else None)
             kaggle = {"quota_gpu_seconds": quota, "used_gpu_seconds": used,
                       "remaining_gpu_seconds": round(quota - used, 1),
@@ -134,7 +190,7 @@ def _workers_and_values(config: Any, ledger: Any, journal: Any, now: float,
         runpod: dict[str, Any] | None = None
         pod = row.get("pod")
         if isinstance(pod, dict):
-            hours = _runpod_hours_month(journal, wid, month_start)
+            hours = _runpod_hours_records(spend_records, wid)
             runpod = {"price_hour": pod.get("price_hour"), "running_hours_month": hours,
                       "cost_month_usd": round(float(spend["month_usd"]), 4),
                       "running": bool(row.get("alive"))}
@@ -185,8 +241,6 @@ def metric_values(ctx: Any) -> dict[str, dict[str, float]]:
 async def build_monitor_payload(ctx: Any) -> dict[str, Any]:
     """The GET /api/monitor response, exactly the shape in HOP-DONG-GIAO-TIEP.md (Gói 8)."""
     config = ctx.config()
-    ledger = ctx.ledger()
-    journal = ctx.journal()
     now = ctx.clock()
     month_start = _month_start_utc(now)
 
@@ -196,7 +250,10 @@ async def build_monitor_payload(ctx: Any) -> dict[str, Any]:
     except Exception:                                  # gateway down: every worker reads not alive
         status = None
 
-    workers, values = _workers_and_values(config, ledger, journal, now, month_start, status)
+    # Việc 8: ledger construction + the cost computation read journal files —
+    # in a thread, not on the event loop.
+    workers, values = await asyncio.to_thread(
+        lambda: _workers_and_values(config, ctx.ledger(), ctx.journal(), now, month_start, status))
 
     # Evaluation runs in a thread: ntfy sends synchronously inside evaluate_and_notify,
     # and a slow send must not block the event loop (see monitor_alerts.py).
@@ -205,7 +262,7 @@ async def build_monitor_payload(ctx: Any) -> dict[str, Any]:
     gpu_quota: dict | None = None
     if ctx.quota is not None:
         try:
-            gpu_quota = await ctx.quota()
+            gpu_quota = finite_json(await ctx.quota())
         except Exception:
             gpu_quota = None
 

@@ -5,7 +5,7 @@ detail, sync, PAT set/delete, description PATCH, context, codemap rebuild):
 this module owns them as one ``APIRouter`` so the page has a single back end
 to mount, instead of route handlers scattered through ``create_app``. The
 logic is the proven ``app.py`` implementation, carried over unchanged except
-for the three gaps fixed here (see below); nothing is invented, and no other
+for the four gaps fixed here (see below); nothing is invented, and no other
 page's routes live here.
 
 Data sources (real only):
@@ -37,7 +37,7 @@ Rules kept from ``app.py`` (Gói 2 / F4):
   the unique-name ``IntegrityError`` from ``add_repo`` is caught here (the
   old inline route in ``app.py`` lets it escape).
 
-Three gaps fixed here (thuộc phạm vi trang này):
+Four gaps fixed here (thuộc phạm vi trang này):
 
 1. Create by URL only (clone-from-URL): the body needs no ``path`` at all —
    ``{"name", "url"}`` (optionally ``branch`` / ``pat``) clones into a
@@ -58,6 +58,11 @@ Three gaps fixed here (thuộc phạm vi trang này):
    environment's folder is never deleted. The guard is unchanged: an
    active session or a QUEUED/LEASED task blocks the delete with 409 and
    the reason.
+4. The card carries ``node_count`` (the codemap node count, read through
+   ``environments_store.codemap_node_count`` over the same graph.json the
+   Context tab reads, ``None`` when there is no graph yet): the front end
+   no longer needs one extra ``GET .../context`` per card just to show
+   the "Số node" cell.
 
 The router also owns the v3 environment columns (``environments_store``):
 ``create_router`` applies them with ``ensure_environments_schema`` right
@@ -147,7 +152,8 @@ def _env_rows(ctx: Any) -> list[dict[str, Any]]:
              "description": None}]
     for repo in ctx.store.repo_rows():
         rows.append({"id": str(repo["id"]), "name": repo["name"], "path": repo["path"],
-                     "url": repo["url"], "kind": "github" if repo["url"] else "local",
+                     "url": env_store.public_url(repo["url"]),
+                     "kind": "github" if repo["url"] else "local",
                      "description": repo.get("description") or ""})
     return rows
 
@@ -176,7 +182,9 @@ def _plain_clone(url: str, dest: Path) -> None:
         raise HTTPException(400, f"URL không hợp lệ: {url}")
     done = subprocess.run(["git", "clone", "--quiet", url, str(dest)], capture_output=True, text=True)
     if done.returncode != 0:
-        raise HTTPException(400, "git clone lỗi: " + (done.stderr or done.stdout).strip()[-300:])
+        from ..github_env import git_failure_message
+
+        raise HTTPException(400, git_failure_message(done.stderr or done.stdout, "clone"))
 
 
 def _plain_pull(repo_path: str) -> str:
@@ -191,37 +199,136 @@ def _plain_pull(repo_path: str) -> str:
     head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
                           capture_output=True, text=True)
     if head.returncode != 0:
-        raise HTTPException(400, f"{repo} không phải repo Git có ít nhất một commit")
+        raise HTTPException(400, "Thư mục này không phải repo Git có ít nhất một commit")
+    # A cleartext origin (http/git) can be rewritten in transit: refuse it
+    # instead of pulling commits nobody authenticated. https, file://,
+    # ssh and local-path origins keep working (no credential is sent).
+    origin = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "origin"],
+                            capture_output=True, text=True)
+    if origin.returncode != 0 or not origin.stdout.strip():
+        raise HTTPException(400, "Repo này không có remote 'origin' để đồng bộ")
+    if urlsplit(origin.stdout.strip()).scheme in ("http", "git"):
+        raise HTTPException(400, "remote origin dùng http/git không mã hóa; "
+                                 "đổi origin sang https rồi đồng bộ lại")
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     env.pop("GIT_ASKPASS", None)
     done = subprocess.run(["git", "-C", str(repo), "pull", "--ff-only", "--quiet"],
                           capture_output=True, text=True, env=env)
     if done.returncode != 0:
-        raise HTTPException(400, "git pull lỗi: " + (done.stderr or done.stdout).strip()[-300:])
+        from ..github_env import git_failure_message
+
+        raise HTTPException(400, git_failure_message(done.stderr or done.stdout, "pull"))
     after = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
                            capture_output=True, text=True, check=True)
     return after.stdout.strip()
 
 
-async def _env_card(ctx: Any, env: dict[str, Any]) -> dict[str, Any]:
+def _env_shared(ctx: Any, env_ids: list[Any]) -> dict[str, Any]:
+    """The per-request data every card shares, read ONCE (Việc 8): the active
+    session counts, the task counts and the task-attributed spend (all-time +
+    current UTC month) for all environments together. The card loop used to
+    re-open the scheduler store, re-list every task and re-read the whole spend
+    journal twice for EACH environment. Best-effort per part, like the card:
+    a part that cannot be read stays None (its fields stay null, never a
+    fabricated zero); an unreadable journal makes only the costs None."""
+    from .app import env_costs_usd
+
+    shared: dict[str, Any] = {"session_counts": None, "task_counts": None, "costs": None}
+    try:
+        store_cm = _scheduler_store(ctx)
+    except Exception:
+        return shared
+    with store_cm as store:
+        try:
+            counts = {str(env_id): 0 for env_id in env_ids}
+            for row in store.list_chat_sessions(status="active"):
+                env_id = row.get("environment_id")
+                if env_id in counts:
+                    counts[env_id] += 1
+            shared["session_counts"] = counts
+        except Exception:
+            pass
+        try:
+            tasks = store.list_tasks()
+        except Exception:
+            return shared
+        task_counts = {str(env_id): 0 for env_id in env_ids}
+        for task in tasks:
+            env_id = task.get("environment_id")
+            if env_id in task_counts:
+                task_counts[env_id] += 1
+        shared["task_counts"] = task_counts
+        # The card's "Chi tháng này" reads spend_month_usd: the same
+        # task-attributed spend, restricted to the current UTC month.
+        # cost_usd stays the all-time lower bound for any other consumer.
+        shared["costs"] = env_costs_usd(ctx.journal(), tasks,
+                                        [str(env_id) for env_id in env_ids], now=ctx.clock())
+    return shared
+
+
+def _codemap_card_fields(ctx: Any, env_id: Any) -> tuple[Any, Any]:
+    """(node_count, codemap_built_at) for one card, synchronous (runs in a thread).
+
+    GAP 4 — "Số node" của thẻ: cùng một graph.json mà tab Ngữ cảnh đọc
+    (env_store.codemap_node_count), nên số trên thẻ và số trong context không
+    bao giờ lệch nhau; thẻ không còn phải GET /context thêm một lần cho mỗi
+    môi trường. None khi chưa có graph — "chưa có số liệu", không bịa 0; một
+    graph hỏng cũng chỉ để None chứ không làm rớt cả danh sách.
+
+    SYN: "Codemap cập nhật DD/MM" ở chân thẻ — cùng nguồn built_at mà tab Ngữ
+    cảnh đọc (env_context.codemap_status: meta built_at, rồi graph mtime). Chỉ
+    có ngày khi graph đọc được (node_count không None) — graph hỏng thì None
+    như codemap_status (failed + built_at None), không lấy mtime của file hỏng
+    làm ngày cập nhật."""
+    try:
+        node_count = env_store.codemap_node_count(ctx.state_dir, env_id)
+    except Exception:
+        return None, None
+    built_at = None
+    try:
+        if node_count is not None:
+            meta = env_context.read_codemap_meta(ctx.state_dir, env_id)
+            built_at = meta.get("built_at")
+            if built_at is None:
+                graph_path = env_context.codemap_dir(ctx.state_dir, env_id) / "graphify-out" / "graph.json"
+                if graph_path.is_file():
+                    built_at = graph_path.stat().st_mtime
+    except Exception:
+        built_at = None
+    return node_count, built_at
+
+
+async def _env_card(ctx: Any, env: dict[str, Any],
+                    shared: Any = None) -> dict[str, Any]:
     """One environment's card: identity + live repo state + counts. Every source is
-    best-effort (a missing repo, a store without the registry, or a lesson lookup that
-    fails leaves that field null instead of failing the whole list). Cost counts only
+    best-effort (a missing repo, a store without the registry, a missing or
+    unreadable codemap graph, or a lesson lookup that fails leaves that field
+    null instead of failing the whole list). Cost counts only
     task-attributed spend (see ``env_cost_usd`` in ``app.py``); chat/pod/bench spend is
     excluded, so the number is a lower bound, never a fabrication. A count that stays
     ``None`` means the scheduler store was unavailable — "chưa có dữ liệu thật" —
-    not zero."""
-    from .app import env_cost_usd
+    not zero. ``node_count`` is the codemap node count from the same graph.json
+    the Context tab reads, so the card and the tab can never disagree.
 
+    Việc 8: the independent sources (repo git state, lesson count, codemap)
+    are fetched concurrently instead of one after another, and the counts /
+    costs come from ``shared`` — read once per request by ``_env_shared`` —
+    instead of a fresh store + journal scan per card. No result cache: branch,
+    head and clean/dirty change with any commit or file edit, so a TTL cache
+    would show a stale repository state on the page whose job is showing it."""
     card: dict[str, Any] = {**env, "branch": None, "head": None, "clean": None,
                             "last_sync": None, "session_count": None, "task_count": None,
                             "cost_usd": None, "spend_month_usd": None,
-                            "lesson_count": None, "recent_commits": [],
-                            "has_pat": False, "managed_clone": False}
+                            "lesson_count": None, "node_count": None, "recent_commits": [],
+                            "has_pat": False, "managed_clone": False, "codemap_built_at": None}
     if env["id"] != "default":
         card["has_pat"] = _pat_path(ctx, env["id"]).is_file()
     if env["path"]:
         card["managed_clone"] = env_store.managed_clone_parent(ctx.state_dir, env["path"]) is not None
+
+    async def repo_fields() -> None:
+        if not env["path"]:
+            return
         try:
             status = await ctx.ops().repo_status(env["path"])
             card["branch"] = status.get("branch")
@@ -234,27 +341,32 @@ async def _env_card(ctx: Any, env: dict[str, Any]) -> dict[str, Any]:
             card["last_sync"] = env_store.fetch_head_mtime(env["path"])
         except Exception:
             pass
+
+    async def lesson_fields() -> None:
+        if not env["path"]:
+            return
         try:
             lessons = (await ctx.ops().memory_show(env["path"])).get("lessons")
             card["lesson_count"] = len(lessons) if isinstance(lessons, list) else None
         except Exception:
             pass
-    try:
-        with _scheduler_store(ctx) as store:
-            card["session_count"] = len(store.list_chat_sessions(status="active",
-                                                                 environment_id=env["id"]))
-            tasks = store.list_tasks()
-            card["task_count"] = len([t for t in tasks
-                                      if t.get("environment_id") == env["id"]])
-            card["cost_usd"] = env_cost_usd(ctx.journal(), tasks, str(env["id"]))
-            # The card's "Chi tháng này" reads spend_month_usd: the same
-            # task-attributed spend, restricted to the current UTC month
-            # (env_cost_usd month_only). cost_usd stays the all-time
-            # lower bound for any other consumer.
-            card["spend_month_usd"] = env_cost_usd(ctx.journal(), tasks, str(env["id"]),
-                                                    month_only=True, now=ctx.clock())
-    except Exception:
-        pass
+
+    async def codemap_fields() -> None:
+        card["node_count"], card["codemap_built_at"] = await asyncio.to_thread(
+            _codemap_card_fields, ctx, env["id"])
+
+    await asyncio.gather(repo_fields(), lesson_fields(), codemap_fields())
+    if isinstance(shared, asyncio.Task):
+        shared = await shared
+    if shared is None:
+        shared = await asyncio.to_thread(_env_shared, ctx, [env["id"]])
+    env_id = str(env["id"])
+    if shared["session_counts"] is not None:
+        card["session_count"] = shared["session_counts"].get(env_id, 0)
+    if shared["task_counts"] is not None:
+        card["task_count"] = shared["task_counts"].get(env_id, 0)
+    if shared["costs"] is not None:
+        card["cost_usd"], card["spend_month_usd"] = shared["costs"].get(env_id, (0.0, 0.0))
     return card
 
 
@@ -286,13 +398,17 @@ async def _clone_environment(ctx: Any, name: str, url: str, branch: str | None,
     repo_id = int(row["id"])
     dest = Path(row["path"])
     pat_path = _pat_path(ctx, str(repo_id))
-    dest.parent.mkdir(parents=True, exist_ok=True)
     try:
+        # Inside the try: a mkdir failure must discard the pending row
+        # too, not leave it pending forever with no folder behind it.
+        dest.parent.mkdir(parents=True, exist_ok=True)
         if pat is not None:
             wk.write_secret(pat_path, pat, sealer=ctx.sealer)
             await asyncio.to_thread(clone_with_pat, url, str(dest), pat_path, sealer=ctx.sealer)
         else:
-            _plain_clone(url, dest)
+            # A clone can take seconds: never on the event loop (Việc 8),
+            # like clone_with_pat above and the sync path below.
+            await asyncio.to_thread(_plain_clone, url, dest)
     except Exception as exc:
         env_store.discard_pending_environment(ctx.store, repo_id)
         shutil.rmtree(dest.parent, ignore_errors=True)
@@ -304,8 +420,9 @@ async def _clone_environment(ctx: Any, name: str, url: str, branch: str | None,
             raise HTTPException(400, str(exc)) from exc
         raise
     if branch is not None:
-        done = subprocess.run(["git", "-C", str(dest), "checkout", branch, "--"],
-                              capture_output=True, text=True)
+        done = await asyncio.to_thread(subprocess.run,
+                                       ["git", "-C", str(dest), "checkout", branch, "--"],
+                                       capture_output=True, text=True)
         if done.returncode != 0:
             env_store.discard_pending_environment(ctx.store, repo_id)
             shutil.rmtree(dest.parent, ignore_errors=True)
@@ -315,7 +432,16 @@ async def _clone_environment(ctx: Any, name: str, url: str, branch: str | None,
                 pass
             raise HTTPException(400, f"không checkout được branch {branch}: "
                                      + (done.stderr or done.stdout).strip()[-200:])
-    env_store.mark_environment_ready(ctx.store, repo_id)
+    if not env_store.mark_environment_ready(ctx.store, repo_id):
+        # The pending row vanished mid-clone (deleted underneath us): the
+        # clone on disk belongs to no environment now — remove it and the
+        # PAT instead of reporting a create that does not exist.
+        shutil.rmtree(dest.parent, ignore_errors=True)
+        try:
+            pat_path.unlink()
+        except OSError:
+            pass
+        raise HTTPException(409, "môi trường đã bị xóa trong lúc clone")
     return {"id": str(repo_id), "path": str(dest), "cloned": True}
 
 
@@ -332,7 +458,16 @@ def create_router(ctx: Any, auth: Any, audit: Any) -> APIRouter:
     @router.get("/api/environments")
     async def environments(request: Request):
         auth(request)
-        return {"environments": [await _env_card(ctx, env) for env in _env_rows(ctx)]}
+        # Việc 8: one shared read (store + journal) for every card, then the
+        # cards themselves concurrently — the sequential list comprehension
+        # paid each repository's git spawns one environment after another.
+        rows = await asyncio.to_thread(_env_rows, ctx)
+        # The shared store/journal read overlaps the cards' git work; each
+        # card awaits it only when assigning its counts.
+        shared = asyncio.create_task(
+            asyncio.to_thread(_env_shared, ctx, [row["id"] for row in rows]))
+        return {"environments": await asyncio.gather(
+            *[_env_card(ctx, env, shared) for env in rows])}
 
     @router.get("/api/environments/{env_id}")
     async def environment(env_id: str, request: Request):
@@ -342,9 +477,11 @@ def create_router(ctx: Any, auth: Any, audit: Any) -> APIRouter:
     @router.post("/api/environments")
     async def add_environment(body: EnvIn, request: Request):
         session = auth(request)
-        if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", body.name):
-            raise HTTPException(400, "tên môi trường chỉ gồm chữ, số, '.', '_', '-'")
-        name, url = body.name.strip(), (body.url or "").strip()
+        try:
+            name = env_store.validate_environment_name(body.name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        url = (body.url or "").strip()
         path = (body.path or "").strip()
         branch = (body.branch or "").strip() or None
         pat = (body.pat or "").strip() or None
@@ -363,6 +500,18 @@ def create_router(ctx: Any, auth: Any, audit: Any) -> APIRouter:
             return report
         if not path:
             raise HTTPException(400, "cần path của repo đã có hoặc URL để clone")
+        if url:
+            # The stored URL is shown on the card and used to re-clone on
+            # sync: it must pass the same gate as a clone URL — a URL with
+            # an embedded credential would otherwise be stored and echoed.
+            try:
+                url = env_store.validate_clone_url(url)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        try:
+            env_store.ensure_environment_name_free(ctx.store, name)
+        except IntegrityError:
+            raise HTTPException(409, "tên môi trường đã tồn tại") from None
         await ctx.ops().repo_status(path)          # inside the allowed folders, a Git repo with a commit
         resolved = str(Path(path).expanduser().resolve())
         try:

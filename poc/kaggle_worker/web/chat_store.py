@@ -29,8 +29,13 @@ báo cáo đều nguyên vẹn)::
 Hiện trạng được GIỮ NGUYÊN (không thay đổi ở đây, chỉ đọc để kiểm chứng):
 
 - Session sống trong ``chat_sessions`` (``kite_session_id``, ``environment_id``,
-  ``kind``, ``status``); archive/delete chỉ đổi ``status`` thành
-  ``archived``/``deleted``, không bao giờ xóa row; session gắn env lúc tạo,
+  ``kind``, ``status``); archive chỉ đổi ``status`` thành ``archived`` (row
+  giữ lại), còn delete là XÓA CỨNG từ 3d (``store.delete_chat_session`` xóa
+  row + moves + ``session_copies`` + hai bảng của module này trong một
+  transaction, task giữ row nhưng gỡ ``chat_session_id``; phiên còn task
+  QUEUED/LEASED bị chặn 409; thư mục phiên + bản sao repo do route DELETE
+  trong ``app.py`` xóa; row ``deleted`` chỉ còn ở DB cũ trước 3d); session
+  gắn env lúc tạo,
   chỉ Default được chuyển một chiều sang env repo (xem ``record_session_move``
   trong ``store.py`` và route ``/api/chat/sessions/.../move`` trong ``app.py``).
 - Task gắn ``environment_id`` + ``chat_session_id`` + ``main_repo`` (bảng

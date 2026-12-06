@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 
 from .launcher import MAX_FAILURES
@@ -52,9 +53,18 @@ class Switches:
             entry["auto"] = bool(auto)
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            temp = self.path.with_name(self.path.name + ".tmp")
-            temp.write_text(json.dumps(self.values, indent=1), encoding="utf-8")
-            os.replace(temp, self.path)
+            # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted
+            # "<name>.tmp" symlink is never written through.
+            fd, temp_name = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.",
+                                             suffix=".tmp")
+            temp = Path(temp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(json.dumps(self.values, indent=1))
+                os.replace(temp, self.path)
+            except BaseException:
+                temp.unlink(missing_ok=True)
+                raise
         return {"on": self.on(worker), "auto": self.auto(worker)}
 
     def report(self, workers) -> dict[str, dict[str, bool]]:

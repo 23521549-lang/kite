@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable
 
-from sqlalchemy import (Boolean, Column, Float, Integer, MetaData, String, Table, Text, create_engine, delete,
-                        event, func, insert, select, text, update)
+from sqlalchemy import (Boolean, Column, Float, Integer, MetaData, String, Table, Text, UniqueConstraint,
+                        case, create_engine, delete, event, func, insert, select, text, update)
 
 SCHEMA_VERSION = 2
 metadata = MetaData()
@@ -48,6 +49,13 @@ recovery_codes = Table(
     Column("code_hash", String(64), nullable=False),     # security.recovery_digest of the code
     Column("created_at", Float, nullable=False),
     Column("used_at", Float),                            # set once, when the code logs its owner in
+    # One row per (account, code): a duplicated digest would let one code
+    # sign in twice, breaking the one-time promise. Fresh databases get the
+    # constraint from create_all; databases that predate it get the same
+    # guarantee from the idempotent ensure-step in Store.migrate (schema
+    # version 3 already belongs to environments_store, so this is not a
+    # numbered migration — see _ensure_recovery_unique).
+    UniqueConstraint("user_id", "code_hash", name="uq_recovery_codes_user_code_hash"),
 )
 login_attempts = Table(
     "login_attempts", metadata,
@@ -93,6 +101,39 @@ def _migrate_v2_add_repo_description(conn) -> None:
 MIGRATIONS: list[Callable[[Any], None]] = [_migrate_v2_add_repo_description]
 
 
+def _ensure_recovery_unique(conn) -> None:
+    """Give ``recovery_codes`` its UNIQUE(user_id, code_hash) guarantee on a
+    database that predates the constraint in the table definition.
+
+    This is an idempotent ensure-step, not a numbered migration: schema
+    version 3 already belongs to ``environments_store`` (its module
+    docstring warns the two must be reconciled before db.py gains a v3 of
+    its own), so a versioned step here would be skipped on every database
+    environments already stamped 3. Running on every ``migrate()`` — the
+    same pattern environments uses — keeps the guarantee on old and new
+    databases alike. Duplicate digests (only reachable by writing the
+    table directly; production sets are de-duplicated at generation) are
+    collapsed first, keeping a spent row over an unspent one so a code
+    that was already used stays used."""
+    rows = conn.execute(select(recovery_codes.c.id, recovery_codes.c.user_id,
+                               recovery_codes.c.code_hash, recovery_codes.c.used_at)
+                        .order_by(recovery_codes.c.id)).all()
+    groups: dict[tuple[int, str], list] = {}
+    for row in rows:
+        groups.setdefault((row.user_id, row.code_hash), []).append(row)
+    drop: list[int] = []
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        spent = [row for row in group if row.used_at is not None]
+        keep = spent[0] if spent else group[0]
+        drop.extend(row.id for row in group if row.id != keep.id)
+    if drop:
+        conn.execute(delete(recovery_codes).where(recovery_codes.c.id.in_(drop)))
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_recovery_codes_user_code_hash "
+                      "ON recovery_codes (user_id, code_hash)"))
+
+
 @dataclass(frozen=True)
 class User:
     id: int
@@ -105,7 +146,40 @@ class User:
     locked_until: float
 
 
+def _sqlite_file(url: str) -> Path | None:
+    """The file behind a sqlite URL (None for :memory:/non-sqlite)."""
+    if not url.startswith("sqlite:///"):
+        return None
+    raw = url[len("sqlite:///"):].split("?", 1)[0]
+    if not raw or raw == ":memory:":
+        return None
+    return Path("/" + raw) if url.startswith("sqlite:////") else Path(raw)
+
+
+def _tighten_sqlite_files(db_file: Path | None) -> None:
+    """The web DB holds password hashes, sealed TOTP secrets, session
+    digests and the audit log: keep the file (and its WAL sidecars, which
+    carry the same rows) owner-only."""
+    if db_file is None:
+        return
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.chmod(Path(f"{db_file}{suffix}"), 0o600)
+        except OSError:
+            pass
+
+
 def connect(url: str):
+    db_file = _sqlite_file(url)
+    if db_file is not None:
+        # Create/tighten before SQLite opens it, so the file is never
+        # loose for a window (SQLite would otherwise use the umask).
+        try:
+            fd = os.open(db_file, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+        except OSError:
+            pass  # an unwritable path fails properly at first use, as before
     engine = create_engine(url, future=True, pool_pre_ping=True)
     if url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
@@ -114,6 +188,7 @@ def connect(url: str):
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
+            _tighten_sqlite_files(db_file)
     return engine
 
 
@@ -137,6 +212,7 @@ class Store:
                 return SCHEMA_VERSION
             for step in MIGRATIONS[version - 1:]:     # future schema changes
                 step(conn)
+            _ensure_recovery_unique(conn)
             if version != SCHEMA_VERSION:
                 conn.execute(update(schema_version).values(version=SCHEMA_VERSION))
         return SCHEMA_VERSION
@@ -170,6 +246,54 @@ class Store:
         with self.engine.begin() as conn:
             conn.execute(update(users).where(users.c.id == user_id).values(**values))
 
+    def claim_totp_counter(self, user_id: int, counter: int) -> bool:
+        """Spend one TOTP counter: True only for the first caller to claim it.
+
+        One atomic UPDATE guarded on ``totp_last < counter`` — never
+        verify-then-write from a snapshot: two sign-ins racing with the same
+        code both verify against the old ``totp_last``, and only the claim
+        decides which one the code belongs to. The loser is a replay."""
+        with self.engine.begin() as conn:
+            claimed = conn.execute(update(users).where(
+                (users.c.id == user_id) & (users.c.totp_last < counter)).values(totp_last=counter))
+            return claimed.rowcount == 1
+
+    def register_failure(self, user_id: int, *, now: float, lock_after: int,
+                         lock_seconds: float) -> bool:
+        """One more wrong try against the account, counted atomically.
+
+        The increment and the lock decision happen inside one UPDATE, so
+        parallel guesses cannot lose each other's increments the way a
+        read-modify-write from a stale snapshot does (twelve simultaneous
+        wrong passwords once left ``failed`` at 1 and the account unlocked).
+        A lock that has already expired starts the count from zero. True
+        when this try locks the account; the caller audits the lock."""
+        expired = (users.c.locked_until > 0) & (users.c.locked_until <= now)
+        new_failed = case((expired, 1), else_=users.c.failed + 1)
+        new_locked_until = case((new_failed >= lock_after, now + lock_seconds),
+                                (expired, 0.0), else_=users.c.locked_until)
+        with self.engine.begin() as conn:
+            conn.execute(update(users).where(users.c.id == user_id)
+                         .values(failed=new_failed, locked_until=new_locked_until))
+            row = conn.execute(select(users.c.failed).where(users.c.id == user_id)).first()
+            return row is not None and row.failed >= lock_after
+
+    def promote_totp_pending(self, user_id: int, pending_sealed: str, counter: int) -> bool:
+        """Make the pending TOTP secret the live one, but only if it is still
+        the pending secret the caller verified a code against. The compare
+        runs inside the UPDATE, so a cancel (or a fresh begin) landing between
+        the caller's read and this write wins: the row no longer matches,
+        nothing is stored, and the caller must refuse the confirmation
+        instead of promoting a key its owner already cancelled. Returns True
+        when the promotion happened."""
+        with self.engine.begin() as conn:
+            result = conn.execute(
+                update(users)
+                .where(users.c.id == user_id, users.c.totp_pending == pending_sealed)
+                .values(totp_secret=pending_sealed, totp_pending=None, totp_last=counter,
+                        failed=0, locked_until=0.0))
+            return result.rowcount == 1
+
     # ------------------------------------------------------------------ sessions
     def add_session(self, sid: str, user_id: int, csrf: str, ip: str, agent: str) -> None:
         now = self.clock()
@@ -197,27 +321,37 @@ class Store:
 
     # ------------------------------------------------------------------ recovery codes
     def replace_recovery_codes(self, user_id: int, code_hashes: list[str]) -> None:
-        """A fresh set replaces the old one whole (a new 2FA key retires the previous codes)."""
+        """A fresh set replaces the old one whole (a new 2FA key retires the previous codes).
+
+        Duplicate digests in the input collapse to one row (the table's
+        UNIQUE(user_id, code_hash) would refuse them anyway, and one code
+        must never sign in twice); an empty set simply clears the old one."""
         now = self.clock()
+        unique = list(dict.fromkeys(code_hashes))
         with self.engine.begin() as conn:
             conn.execute(delete(recovery_codes).where(recovery_codes.c.user_id == user_id))
-            conn.execute(insert(recovery_codes),
-                         [{"user_id": user_id, "code_hash": h, "created_at": now, "used_at": None}
-                          for h in code_hashes])
+            if unique:
+                conn.execute(insert(recovery_codes),
+                             [{"user_id": user_id, "code_hash": h, "created_at": now, "used_at": None}
+                              for h in unique])
 
     def use_recovery_code(self, user_id: int, code_hash: str) -> bool:
-        """Spend one code: True only the first time its digest is presented (the update is guarded on
-        ``used_at IS NULL``, so two simultaneous tries cannot both get in)."""
+        """Spend one code: True only the first time its digest is presented.
+
+        One atomic UPDATE keyed on (user_id, code_hash, used_at IS NULL) —
+        never SELECT-then-UPDATE by row id: on SQLite a whole-set replace
+        (DELETE + INSERT) reuses row ids, so an id captured before the
+        replace can land on a brand-new code, letting the retired code in
+        and burning a fresh one. Keyed on the digest, a spend racing a
+        replace either lands on the old set before it is deleted or
+        matches nothing in the new set. Exactly one updated row is a
+        spend; the UNIQUE(user_id, code_hash) constraint keeps it that
+        way."""
         with self.engine.begin() as conn:
-            row = conn.execute(select(recovery_codes.c.id).where(
-                (recovery_codes.c.user_id == user_id) & (recovery_codes.c.code_hash == code_hash)
-                & recovery_codes.c.used_at.is_(None))).first()
-            if row is None:
-                return False
             spent = conn.execute(update(recovery_codes).where(
-                (recovery_codes.c.id == row[0]) & recovery_codes.c.used_at.is_(None)
-            ).values(used_at=self.clock()))
-            return spent.rowcount > 0
+                (recovery_codes.c.user_id == user_id) & (recovery_codes.c.code_hash == code_hash)
+                & recovery_codes.c.used_at.is_(None)).values(used_at=self.clock()))
+            return spent.rowcount == 1
 
     def recovery_codes_left(self, user_id: int) -> int:
         with self.engine.connect() as conn:

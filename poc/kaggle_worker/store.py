@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import fcntl
 import json
 import math
 from pathlib import Path
@@ -24,6 +25,17 @@ class StoreError(RuntimeError):
 
 class LeaseError(StoreError):
     """A lease is missing, expired, or does not match the operation."""
+
+
+class ChatSessionBusyError(StoreError):
+    """A chat session still has QUEUED/LEASED tasks, so it cannot be deleted."""
+
+    def __init__(self, kite_session_id: str, busy_tasks: int) -> None:
+        super().__init__(
+            f"chat session {kite_session_id} còn {busy_tasks} task đang chạy "
+            "(QUEUED/LEASED) — chờ task xong rồi xóa")
+        self.kite_session_id = kite_session_id
+        self.busy_tasks = busy_tasks
 
 
 @dataclass(frozen=True)
@@ -48,6 +60,7 @@ class SchedulerStore(Protocol):
     def reserve_for_task(self, task_id: str, idempotency_key: str, now: float,
                          lease_seconds: int, max_observation_age_seconds: int) -> RouteReservation | None: ...
     def heartbeat(self, lease_id: str, now: float, lease_seconds: int) -> TaskLease: ...
+    def active_lease_for_task(self, task_id: str, now: float) -> str | None: ...
     def complete(self, lease_id: str, result: WorkerResult, now: float) -> None: ...
     def fail(self, lease_id: str, error: str, retryable: bool, now: float) -> None: ...
     def cancel(self, task_id: str, now: float) -> None: ...
@@ -74,9 +87,10 @@ class SQLiteSchedulerStore:
         self._initialize_schema()
 
     def _initialize_schema(self) -> None:
-        with self._lock:
-            self._connection.executescript(
-                """
+        # (name, statement) pairs: the names double as the completeness
+        # checklist for the fast path below, so the two cannot drift apart.
+        table_statements = (
+            ("owners", """
                 CREATE TABLE IF NOT EXISTS owners (
                     owner_id TEXT PRIMARY KEY,
                     owner_authorized INTEGER NOT NULL CHECK (owner_authorized IN (0, 1)),
@@ -84,7 +98,9 @@ class SQLiteSchedulerStore:
                     max_concurrent_sessions INTEGER NOT NULL CHECK (max_concurrent_sessions > 0),
                     quota_remaining_seconds INTEGER CHECK (quota_remaining_seconds IS NULL OR quota_remaining_seconds >= 0),
                     quota_observed_at REAL NOT NULL
-                );
+                )
+            """),
+            ("workers", """
                 CREATE TABLE IF NOT EXISTS workers (
                     worker_id TEXT PRIMARY KEY,
                     owner_id TEXT NOT NULL REFERENCES owners(owner_id),
@@ -95,7 +111,9 @@ class SQLiteSchedulerStore:
                     provider_ready INTEGER NOT NULL CHECK (provider_ready IN (0, 1)),
                     status_observed_at REAL NOT NULL,
                     max_concurrency INTEGER NOT NULL CHECK (max_concurrency > 0)
-                );
+                )
+            """),
+            ("tasks", """
                 CREATE TABLE IF NOT EXISTS tasks (
                     task_id TEXT PRIMARY KEY,
                     role TEXT NOT NULL,
@@ -109,7 +127,9 @@ class SQLiteSchedulerStore:
                     state TEXT NOT NULL DEFAULT 'QUEUED',
                     attempts INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT
-                );
+                )
+            """),
+            ("leases", """
                 CREATE TABLE IF NOT EXISTS leases (
                     lease_id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL REFERENCES tasks(task_id),
@@ -123,11 +143,9 @@ class SQLiteSchedulerStore:
                     result_json TEXT,
                     error TEXT,
                     retryable INTEGER
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS one_active_lease_per_task
-                    ON leases(task_id) WHERE status = 'ACTIVE';
-                CREATE INDEX IF NOT EXISTS leases_by_owner_status ON leases(owner_id, status);
-                CREATE INDEX IF NOT EXISTS tasks_by_state_priority ON tasks(state, priority DESC, created_at, task_id);
+                )
+            """),
+            ("chat_sessions", """
                 CREATE TABLE IF NOT EXISTS chat_sessions (
                     kite_session_id TEXT PRIMARY KEY,
                     opencode_session_id TEXT,
@@ -137,7 +155,9 @@ class SQLiteSchedulerStore:
                     status TEXT NOT NULL DEFAULT 'active',
                     created_at INTEGER,
                     updated_at INTEGER
-                );
+                )
+            """),
+            ("chat_session_moves", """
                 CREATE TABLE IF NOT EXISTS chat_session_moves (
                     id INTEGER PRIMARY KEY,
                     session_id TEXT NOT NULL,
@@ -146,7 +166,9 @@ class SQLiteSchedulerStore:
                     moved_at INTEGER NOT NULL,
                     trigger TEXT NOT NULL CHECK (trigger IN ('picker', 'task')),
                     note TEXT
-                );
+                )
+            """),
+            ("session_copies", """
                 CREATE TABLE IF NOT EXISTS session_copies (
                     session_id TEXT PRIMARY KEY,
                     env_id TEXT NOT NULL,
@@ -154,59 +176,163 @@ class SQLiteSchedulerStore:
                     base_head TEXT,
                     created_at INTEGER,
                     state TEXT NOT NULL DEFAULT 'active'
-                );
-                """
-            )
-            # Prototype databases may predate result/error/retry metadata.
-            # Keep EBS-backed restarts compatible without rebuilding lease rows.
-            lease_columns = {
-                row["name"]
-                for row in self._connection.execute("PRAGMA table_info(leases)").fetchall()
-            }
-            migrations = {
-                "result_json": "TEXT",
-                "error": "TEXT",
-                "retryable": "INTEGER",
-                "idempotency_key": "TEXT",
-                "model_id": "TEXT",
-                "route_reason": "TEXT",
-            }
-            for name, column_type in migrations.items():
-                if name not in lease_columns:
-                    self._connection.execute(
-                        f"ALTER TABLE leases ADD COLUMN {name} {column_type}"
-                    )
-            self._connection.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS leases_by_idempotency_key "
-                "ON leases(idempotency_key) WHERE idempotency_key IS NOT NULL"
-            )
-            # Dispatcher columns (task type, capabilities, loaded/cached models).
-            for table, columns in {
-                "workers": {
-                    "capabilities_json": "TEXT NOT NULL DEFAULT '[]'",
-                    "loaded_model": "TEXT",
-                    "cached_models_json": "TEXT NOT NULL DEFAULT '[]'",
-                },
-                "tasks": {
-                    "task_type": "TEXT NOT NULL DEFAULT 'coding'",
-                    "required_capabilities_json": "TEXT NOT NULL DEFAULT '[]'",
-                    # Gói 2: trace nguồn gốc của task (NULL = "unknown origin", không đoán ngược).
-                    "chat_session_id": "TEXT",
-                    "environment_id": "TEXT",
-                    "main_repo": "TEXT",
-                    # Gói 2: lỗi áp ghi bền vững vào bản ghi task (nút chạy lại đọc từ đây).
-                    "last_apply_error": "TEXT",
-                },
-            }.items():
-                existing = {
-                    row["name"]
-                    for row in self._connection.execute(f"PRAGMA table_info({table})").fetchall()
-                }
-                for name, column_type in columns.items():
-                    if name not in existing:
+                )
+            """),
+        )
+        index_statements = (
+            ("one_active_lease_per_task", """
+                CREATE UNIQUE INDEX IF NOT EXISTS one_active_lease_per_task
+                    ON leases(task_id) WHERE status = 'ACTIVE'
+            """),
+            ("leases_by_owner_status",
+             "CREATE INDEX IF NOT EXISTS leases_by_owner_status ON leases(owner_id, status)"),
+            ("tasks_by_state_priority",
+             "CREATE INDEX IF NOT EXISTS tasks_by_state_priority ON tasks(state, priority DESC, created_at, task_id)"),
+        )
+        # Prototype databases may predate result/error/retry metadata.
+        # Keep EBS-backed restarts compatible without rebuilding lease rows.
+        lease_migrations = {
+            "result_json": "TEXT",
+            "error": "TEXT",
+            "retryable": "INTEGER",
+            "idempotency_key": "TEXT",
+            "model_id": "TEXT",
+            "route_reason": "TEXT",
+        }
+        # Dispatcher columns (task type, capabilities, loaded/cached models).
+        dispatcher_migrations = {
+            "workers": {
+                "capabilities_json": "TEXT NOT NULL DEFAULT '[]'",
+                "loaded_model": "TEXT",
+                "cached_models_json": "TEXT NOT NULL DEFAULT '[]'",
+            },
+            "tasks": {
+                "task_type": "TEXT NOT NULL DEFAULT 'coding'",
+                "required_capabilities_json": "TEXT NOT NULL DEFAULT '[]'",
+                # Gói 2: trace nguồn gốc của task (NULL = "unknown origin", không đoán ngược).
+                "chat_session_id": "TEXT",
+                "environment_id": "TEXT",
+                "main_repo": "TEXT",
+                # Gói 2: lỗi áp ghi bền vững vào bản ghi task (nút chạy lại đọc từ đây).
+                "last_apply_error": "TEXT",
+            },
+        }
+        with self._lock:
+            # Every process that opens the store (web, workflow worker,
+            # gateway) runs this, possibly at the same moment on the same
+            # file at machine restart. BEGIN IMMEDIATE takes SQLite's
+            # cross-process write lock up front, so the whole init — table
+            # creation plus the PRAGMA-read + ALTER migrations — is
+            # atomic: a second process waits, then sees the finished
+            # schema instead of racing to add the same column and dying
+            # with "duplicate column name". The retry loop covers a lock
+            # holder starved of CPU past busy_timeout (10s): init is
+            # idempotent, so re-running it until the deadline is safe,
+            # while failing the open would take the service down.
+            deadline = time.monotonic() + 120.0
+            while True:
+                try:
+                    self._connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        if self._schema_is_complete(
+                            table_statements, index_statements,
+                            lease_migrations, dispatcher_migrations,
+                        ):
+                            # Another process already migrated this file:
+                            # release the lock immediately instead of
+                            # re-running every statement behind it.
+                            self._connection.commit()
+                            return
+                        for _, statement in table_statements + index_statements:
+                            self._connection.execute(statement)
+                        for name, column_type in lease_migrations.items():
+                            self._add_column_if_missing("leases", name, column_type)
                         self._connection.execute(
-                            f"ALTER TABLE {table} ADD COLUMN {name} {column_type}"
+                            "CREATE UNIQUE INDEX IF NOT EXISTS leases_by_idempotency_key "
+                            "ON leases(idempotency_key) WHERE idempotency_key IS NOT NULL"
                         )
+                        for table, columns in dispatcher_migrations.items():
+                            for name, column_type in columns.items():
+                                self._add_column_if_missing(table, name, column_type)
+                    except BaseException:
+                        self._connection.rollback()
+                        raise
+                    self._connection.commit()
+                    return
+                except sqlite3.OperationalError as error:
+                    if "locked" not in str(error) or time.monotonic() >= deadline:
+                        raise
+                    if self._connection.in_transaction:
+                        self._connection.rollback()
+                    time.sleep(0.05)
+
+    def _schema_is_complete(
+        self,
+        table_statements: tuple[tuple[str, str], ...],
+        index_statements: tuple[tuple[str, str], ...],
+        lease_migrations: dict[str, str],
+        dispatcher_migrations: dict[str, dict[str, str]],
+    ) -> bool:
+        """True when every table, index, and migration column already
+        exists. The expected names come from the same statement/migration
+        definitions the full init executes, plus the idempotency index
+        created after the lease migrations."""
+        existing = {
+            row["name"]
+            for row in self._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
+            ).fetchall()
+        }
+        expected = (
+            {name for name, _ in table_statements}
+            | {name for name, _ in index_statements}
+            | {"leases_by_idempotency_key"}
+        )
+        if not expected <= existing:
+            return False
+        for table, migrations in (
+            ("leases", lease_migrations), *dispatcher_migrations.items()
+        ):
+            columns = {
+                row["name"]
+                for row in self._connection.execute(
+                    f"PRAGMA table_info({table})").fetchall()
+            }
+            if not set(migrations) <= columns:
+                return False
+        return True
+
+    def _add_column_if_missing(self, table: str, name: str, column_type: str) -> None:
+        """Add ``name`` to ``table`` unless it already exists.
+
+        Called inside _initialize_schema's BEGIN IMMEDIATE transaction, so
+        no other process can interleave between the PRAGMA read and the
+        ALTER. The duplicate-column guard is belt and braces for a writer
+        that does not take that lock (e.g. an older binary still running
+        during an upgrade): if the column appeared anyway, the schema is
+        already in the desired state and init continues; any other
+        OperationalError is a real failure and propagates. ``table``,
+        ``name``, and ``column_type`` are internal constants only."""
+        columns = {
+            row["name"]
+            for row in self._connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if name in columns:
+            return
+        try:
+            self._connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN {name} {column_type}"
+            )
+        except sqlite3.OperationalError as error:
+            if "duplicate column name" not in str(error):
+                raise
+            columns = {
+                row["name"]
+                for row in self._connection.execute(
+                    f"PRAGMA table_info({table})").fetchall()
+            }
+            if name not in columns:
+                raise
 
     def __enter__(self) -> SQLiteSchedulerStore:
         return self
@@ -484,8 +610,10 @@ class SQLiteSchedulerStore:
         return [self._task_from_row(row) for row in rows]
 
     # ------------------------------------------------------------------ chat sessions (Gói 2)
-    # A registry row is never deleted: archive/delete only change `status`, so the
-    # Environment -> Session -> Task trace stays readable after a session is gone.
+    # Archive only changes `status` (the row stays, so the trace stays readable);
+    # delete is a hard delete (3d): the row and every row that exists only for
+    # this session are removed, while tasks keep their rows with the session
+    # link cleared. Rows soft-deleted before 3d keep status `deleted`.
     SESSION_KINDS = ("chat", "review", "secretary")
     SESSION_STATUSES = ("active", "archived", "deleted")
     MOVE_TRIGGERS = ("picker", "task")
@@ -561,8 +689,17 @@ class SQLiteSchedulerStore:
                 params.append(environment_id)
             if clauses:
                 query += " WHERE " + " AND ".join(clauses)
-            rows = self._connection.execute(query + " ORDER BY created_at, kite_session_id",
-                                            params).fetchall()
+            # Newest first (the Chat history order): updated_at desc, then
+            # created_at desc, then insertion order (rowid desc). The two
+            # timestamps are INTEGER seconds, so sessions created and mapped
+            # within one second tie on both; rowid is the only tie-break
+            # that still puts the later-inserted session first. The web UI
+            # re-sorts by updated desc with a created desc tie-break and a
+            # stable sort, so this order is its final tie-break too.
+            rows = self._connection.execute(
+                query + " ORDER BY COALESCE(updated_at, 0) DESC,"
+                " COALESCE(created_at, 0) DESC, rowid DESC",
+                params).fetchall()
         return [self._chat_session_from_row(row) for row in rows]
 
     def set_chat_session_status(self, kite_session_id: str, status: str) -> dict[str, object]:
@@ -578,6 +715,41 @@ class SQLiteSchedulerStore:
         session = self.get_chat_session(kite_session_id)
         assert session is not None
         return session
+
+    def set_chat_session_opencode_id(self, kite_session_id: str, opencode_session_id: str) -> dict[str, object]:
+        """Record the real OpenCode session id for a Kite session (lane chat-f1f2, F1).
+
+        A Kite session starts with ``opencode_session_id`` NULL, and the Chat tab can only
+        talk to OpenCode with a real ``ses_...`` id: the Kite uuid is rejected by OpenCode
+        with 400 'Expected a string starting with "ses"', and a bare ``ses_<uuid>`` that was
+        never created gets 404. The newest mapping wins (a fresh OpenCode session replaces
+        the previous one)."""
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM chat_sessions WHERE kite_session_id = ?",
+                             (self._require_session_id(kite_session_id),)).fetchone()
+            if row is None:
+                raise StoreError(f"chat session {kite_session_id} does not exist")
+            db.execute("UPDATE chat_sessions SET opencode_session_id = ?, updated_at = ? "
+                       "WHERE kite_session_id = ?",
+                       (self._require_session_id(opencode_session_id, "opencode_session_id"),
+                        int(time.time()), kite_session_id))
+        session = self.get_chat_session(kite_session_id)
+        assert session is not None
+        return session
+
+    def clear_chat_session_opencode_id(self, opencode_session_id: str) -> int:
+        """Drop the OpenCode mapping from every Kite row holding ``opencode_session_id``
+        (lane s3b-fix). Called after the OpenCode session was deleted (or found already
+        gone): without this the Kite row keeps a dangling id and the Chat tab keeps
+        offering to delete an OpenCode session that no longer exists. Returns how many
+        rows were cleared; 0 is fine (a legacy OpenCode-only session has no Kite row)."""
+        with self._transaction() as db:
+            cursor = db.execute(
+                "UPDATE chat_sessions SET opencode_session_id = NULL, updated_at = ? "
+                "WHERE opencode_session_id = ?",
+                (int(time.time()),
+                 self._require_session_id(opencode_session_id, "opencode_session_id")))
+            return cursor.rowcount
 
     def set_session_environment(self, kite_session_id: str, environment_id: str) -> dict[str, object]:
         environment_id = self._require_session_id(environment_id, "environment_id")
@@ -626,6 +798,77 @@ class SQLiteSchedulerStore:
         return [{"id": row["id"], "session_id": row["session_id"], "from_env": row["from_env"],
                  "to_env": row["to_env"], "moved_at": row["moved_at"],
                  "trigger": row["trigger"], "note": row["note"]} for row in rows]
+
+    @staticmethod
+    def _session_busy_task_count(db: sqlite3.Connection, kite_session_id: str) -> int:
+        """Tasks of this session still in flight (QUEUED/LEASED — the same busy
+        states the environment delete guard uses). A pre-Gói-2 ``tasks`` table
+        without ``chat_session_id`` has no session tasks by definition."""
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "chat_session_id" not in columns:
+            return 0
+        row = db.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE chat_session_id = ? AND state IN (?, ?)",
+            (kite_session_id, TaskState.QUEUED.value, TaskState.LEASED.value),
+        ).fetchone()
+        return int(row["n"])
+
+    def session_busy_task_count(self, kite_session_id: str) -> int:
+        """How many of this session's tasks are still QUEUED/LEASED (0 when the
+        session has none). Read-only pre-check for the delete guard; the
+        delete itself re-checks inside its transaction."""
+        with self._lock:
+            if self._connection is None:
+                raise StoreError("scheduler store is closed")
+            return self._session_busy_task_count(
+                self._connection, self._require_session_id(kite_session_id))
+
+    def delete_chat_session(self, kite_session_id: str) -> dict[str, object]:
+        """Hard-delete a chat session (3d), in one transaction.
+
+        Removes the ``chat_sessions`` row plus every row that exists only for
+        this session: ``chat_session_moves``, the ``session_copies`` registry
+        row, and — when the ChatStore tables exist in this database —
+        ``chat_session_lead`` and ``chat_context_snapshots``. Tasks are NOT
+        deleted: their rows, states, and payloads stay, with
+        ``chat_session_id`` cleared to NULL so no task points at a session
+        that no longer exists. A session with QUEUED/LEASED tasks refuses
+        with :class:`ChatSessionBusyError` and nothing is removed. Files on
+        disk (the session directory, the repo copy) are the caller's job.
+        Returns ``{"kite_session_id", "tasks_unlinked"}``.
+        """
+        kite_session_id = self._require_session_id(kite_session_id)
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM chat_sessions WHERE kite_session_id = ?",
+                             (kite_session_id,)).fetchone()
+            if row is None:
+                raise StoreError(f"chat session {kite_session_id} does not exist")
+            busy = self._session_busy_task_count(db, kite_session_id)
+            if busy:
+                raise ChatSessionBusyError(kite_session_id, busy)
+            tasks_unlinked = 0
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "chat_session_id" in columns:
+                cursor = db.execute(
+                    "UPDATE tasks SET chat_session_id = NULL WHERE chat_session_id = ?",
+                    (kite_session_id,))
+                tasks_unlinked = cursor.rowcount
+            db.execute("DELETE FROM chat_session_moves WHERE session_id = ?",
+                       (kite_session_id,))
+            tables = {r["name"] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            if "session_copies" in tables:
+                db.execute("DELETE FROM session_copies WHERE session_id = ?",
+                           (kite_session_id,))
+            if "chat_session_lead" in tables:
+                db.execute("DELETE FROM chat_session_lead WHERE kite_session_id = ?",
+                           (kite_session_id,))
+            if "chat_context_snapshots" in tables:
+                db.execute("DELETE FROM chat_context_snapshots WHERE kite_session_id = ?",
+                           (kite_session_id,))
+            db.execute("DELETE FROM chat_sessions WHERE kite_session_id = ?",
+                       (kite_session_id,))
+        return {"kite_session_id": kite_session_id, "tasks_unlinked": tasks_unlinked}
 
     @staticmethod
     def _routing_request(task: sqlite3.Row) -> RoutingRequest:
@@ -711,11 +954,51 @@ class SQLiteSchedulerStore:
                 (row["task_id"],),
             )
 
+    @contextmanager
+    def _bench_gate(self) -> Iterator[bool]:
+        """Q10 exclusivity at lease time: yield False while a bench run
+        holds ``bench.lock`` (flock LOCK_EX), else hold LOCK_SH for the
+        caller's lease transaction and yield True.
+
+        The shared lock is what makes the bench/lease race airtight:
+        ``bench_start`` takes LOCK_EX before spawning and re-checks
+        LEASED tasks right after; a lease transaction holding LOCK_SH
+        across its commit either finishes before the bench takes the
+        lock (the re-check sees it) or cannot start until the bench
+        releases it. The lock file lives next to the scheduler DB
+        (``<state>/bench.lock``, the same file ``bench.acquire_lock``
+        holds)."""
+        from .bench import LOCK_NAME
+
+        path = self.path.parent / LOCK_NAME
+        try:
+            handle = open(path, "a+", encoding="utf-8")
+        except OSError:
+            yield False  # cannot prove the bench is idle: pause leasing
+            return
+        try:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                yield False  # LOCK_EX held (BlockingIOError) or lock unreadable
+                return
+            yield True
+        finally:
+            handle.close()
+
     def claim_next(self, worker_id: str, now: float, lease_seconds: int,
                    max_observation_age_seconds: int) -> TaskLease | None:
         self._validate_time(now, "now")
         self._validate_positive_seconds(lease_seconds, "lease_seconds")
         self._validate_positive_seconds(max_observation_age_seconds, "max_observation_age_seconds")
+        with self._bench_gate() as bench_free:
+            if not bench_free:
+                return None  # a bench run holds the GPU: the task stays QUEUED
+            return self._claim_next_locked(worker_id, now, lease_seconds,
+                                           max_observation_age_seconds)
+
+    def _claim_next_locked(self, worker_id: str, now: float, lease_seconds: int,
+                           max_observation_age_seconds: int) -> TaskLease | None:
         with self._transaction() as db:
             self._expire_due_leases(db, now)
             worker_row = db.execute("SELECT * FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
@@ -840,7 +1123,25 @@ class SQLiteSchedulerStore:
         self._validate_positive_seconds(lease_seconds, "lease_seconds")
         self._validate_positive_seconds(max_observation_age_seconds, "max_observation_age_seconds")
         task_id, idempotency_key = task_id.strip(), idempotency_key.strip()
+        # Q10: hold the bench shared lock across the reservation
+        # transaction. Recovering an existing ACTIVE lease stays allowed
+        # during a bench run (that lease predates the run); creating a
+        # NEW lease waits until the bench releases the GPU.
+        with self._bench_gate() as bench_free:
+            return self._reserve_for_task_locked(
+                task_id, idempotency_key, now, lease_seconds,
+                max_observation_age_seconds, bench_free=bench_free)
 
+    def _reserve_for_task_locked(
+        self,
+        task_id: str,
+        idempotency_key: str,
+        now: float,
+        lease_seconds: int,
+        max_observation_age_seconds: int,
+        *,
+        bench_free: bool,
+    ) -> RouteReservation | None:
         with self._transaction() as db:
             self._expire_due_leases(db, now)
             task = db.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -865,6 +1166,8 @@ class SQLiteSchedulerStore:
                 return self._route_reservation_from_row(db, existing)
             if task["state"] != TaskState.QUEUED.value:
                 return None
+            if not bench_free:
+                return None  # a bench run holds the GPU: reserve after it finishes
 
             worker_rows = db.execute("SELECT * FROM workers ORDER BY worker_id").fetchall()
             workers: list[WorkerProfile] = []
@@ -958,6 +1261,15 @@ class SQLiteSchedulerStore:
         if expired:
             raise LeaseError(f"lease {lease_id} expired")
         return result
+
+    def active_lease_for_task(self, task_id: str, now: float) -> str | None:
+        """The task's live lease id, or None when it has none (expired counts as none)."""
+        self._validate_time(now, "now")
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT lease_id FROM leases WHERE task_id=? AND status='ACTIVE' AND expires_at>?",
+                (task_id, now)).fetchone()
+            return str(row["lease_id"]) if row is not None else None
 
     def cancel(self, task_id: str, now: float) -> None:
         self._validate_time(now, "now")

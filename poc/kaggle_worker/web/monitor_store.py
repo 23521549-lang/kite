@@ -14,7 +14,9 @@ the sources other modules already own and never writes back into them:
   this module never re-enters a price, a cap or a quota.
 
 Own state lives in one new SQLite file, ``<state_dir>/monitor/monitor.sqlite3`` (WAL mode,
-0600 by ``sqlite3`` default umask — same pattern as ``SpendStore``):
+created with the process umask — 0640 under the deployment umask 027, same pattern as
+``SpendStore``; it stores health / threshold / alert rows only, never secrets, so no
+stricter mode is needed):
 
 - ``health_checks`` — one row per probe: service, epoch ``ts``, ``ok``, ``latency_ms``,
   ``status`` (``ok`` / ``cảnh báo`` / ``lỗi`` — the words ``doctor`` returns), ``detail``.
@@ -43,8 +45,11 @@ How each number is computed (the same formulas ``web/monitor.py`` already report
   Cost is 0 USD — quota hours, not money. A record without a usable timestamp is counted,
   never silently dropped (same rule as ``monitor._kaggle_used_seconds``).
 - RunPod: ``hours_month = sum(hours)`` over journal ``spend`` records with ``kind == "pod"``
-  in the current UTC month; ``cost_month_usd`` is the settled USD from ``spend.sqlite3``
-  for that worker in the same month; ``hours * price_hour`` is shown alongside as an
+  at/after the UTC month start (same rule as ``monitor._runpod_hours_month``: the
+  journal read's ``since`` filter drops a record without a usable timestamp, which
+  defaults to ``ts`` 0 there — unlike the Kaggle rule, a dateless pod record is NOT
+  counted); ``cost_month_usd`` is the settled USD from ``spend.sqlite3`` for that
+  worker in the same month; ``hours * price_hour`` is shown alongside as an
   estimate. Hours accrued since the last flush are in neither source yet (``pods._accrue``).
 
 Apply / rollback (idempotent):
@@ -69,6 +74,7 @@ decide which services exist, or store secrets / tokens / prompts.
 
 from __future__ import annotations
 
+import calendar
 import math
 import sqlite3
 import threading
@@ -100,6 +106,25 @@ METRICS = WORKER_METRICS + SERVICE_METRICS
 def monitor_db_path(state_dir: str | Path) -> Path:
     """``<state_dir>/monitor/monitor.sqlite3`` — next to, never inside, the spend ledger."""
     return Path(state_dir) / "monitor" / "monitor.sqlite3"
+
+
+# Việc 8: one MonitorStore per state dir per process. Constructing the store
+# runs the schema DDL + a commit; doing that on every monitor-page poll cost
+# hundreds of milliseconds under load. The store is internally locked and
+# safe to share across threads; callers must not close the shared instance.
+_STORE_CACHE: dict[str, MonitorStore] = {}
+_STORE_CACHE_LOCK = threading.Lock()
+
+
+def monitor_store_for(state_dir: str | Path) -> MonitorStore:
+    """The shared MonitorStore for ``state_dir`` (created on first use)."""
+    path = monitor_db_path(state_dir)
+    with _STORE_CACHE_LOCK:
+        store = _STORE_CACHE.get(str(path))
+        if store is None:
+            store = MonitorStore(path)
+            _STORE_CACHE[str(path)] = store
+        return store
 
 
 def _day(ts: float) -> str:
@@ -177,6 +202,10 @@ def kaggle_usage(records: Iterable[dict], worker: str, quota_gpu_seconds: int,
 
     Same rule as ``monitor._kaggle_used_seconds``: only records with a numeric ``ts`` older
     than the window are left out; a record without a usable timestamp is counted.
+    A record whose ``run_s`` is not a number (string, bool, list, dict — a corrupt
+    journal line) is skipped, not added: adding it would raise ``TypeError`` and take
+    the whole page down. Same guard as ``monitor._kaggle_used_seconds`` and
+    ``overview_store._kaggle_used_seconds``.
     """
     since = now - KAGGLE_WINDOW_SECONDS
     used = 0.0
@@ -184,9 +213,14 @@ def kaggle_usage(records: Iterable[dict], worker: str, quota_gpu_seconds: int,
         if r.get("worker") != worker:
             continue
         ts = r.get("ts")
-        if isinstance(ts, (int, float)) and ts < since:
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+                and (not math.isfinite(ts) or ts < since):
             continue
-        used += r.get("run_s") or 0
+        run_s = r.get("run_s")
+        if isinstance(run_s, bool) or not isinstance(run_s, (int, float)) \
+                or not math.isfinite(run_s):
+            continue
+        used += run_s
     used = round(float(used), 1)
     quota = int(quota_gpu_seconds)
     return {"quota_gpu_seconds": quota, "used_gpu_seconds": used,
@@ -200,19 +234,24 @@ def runpod_cost(journal_spend: Iterable[dict], spend_records: Iterable[dict], wo
     """RunPod cost for one worker: hours this UTC month + settled USD.
 
     ``running_hours_month`` sums ``hours`` over journal ``spend`` records with
-    ``kind == "pod"`` in the current UTC month; ``cost_month_usd`` sums the settled USD
-    from ``spend.sqlite3`` rows for the worker in the same month (authoritative);
-    ``estimated_usd`` is ``hours * price_hour`` (``None`` without a price). Hours accrued
-    since the last flush are in neither source yet — ``pods._accrue`` flushes on stop or
-    on its flush interval, so a running pod reads low until the next flush.
+    ``kind == "pod"`` at/after the UTC month start — the same rule as
+    ``monitor._runpod_hours_month`` (``journal.read("spend", month_start)``): a record
+    without a usable timestamp defaults to ``ts`` 0 in that filter and is dropped,
+    never counted. ``cost_month_usd`` sums the settled USD from ``spend.sqlite3``
+    rows for the worker in the same month (authoritative); ``estimated_usd`` is
+    ``hours * price_hour`` (``None`` without a price). Hours accrued since the last
+    flush are in neither source yet — ``pods._accrue`` flushes on stop or on its
+    flush interval, so a running pod reads low until the next flush.
     """
-    month_key = _month(now)
+    current = time.gmtime(now)
+    month_start = float(calendar.timegm(
+        (current.tm_year, current.tm_mon, 1, 0, 0, 0, 0, 0, 0)))
     hours = 0.0
     for r in journal_spend:
         if r.get("kind") != "pod" or r.get("worker") != worker:
             continue
         ts = r.get("ts")
-        if isinstance(ts, (int, float)) and _month(ts) != month_key:
+        if not isinstance(ts, (int, float)) or ts < month_start:
             continue
         hours += float(r.get("hours") or 0)
     hours = round(hours, 4)
@@ -350,7 +389,7 @@ class MonitorStore:
             self._prune_health_locked(service, ts)
             return True
 
-    def _prune_health_locked(self, service: str, now: float) -> None:
+    def _prune_health_locked(self, service: str, now: float, *, commit: bool = True) -> None:
         """Keep a service's history bounded: drop rows older than 30 days, then the oldest
         past 10 000 rows. Runs inside the write lock, after an insert."""
         self._db.execute(
@@ -360,7 +399,8 @@ class MonitorStore:
             "DELETE FROM health_checks WHERE service = ? AND id NOT IN "
             "(SELECT id FROM health_checks WHERE service = ? ORDER BY ts DESC LIMIT ?)",
             (service, service, MAX_HEALTH_ROWS_PER_SERVICE))
-        self._db.commit()
+        if commit:
+            self._db.commit()
 
     @staticmethod
     def _health_row(row: tuple) -> dict[str, Any]:
@@ -396,22 +436,106 @@ class MonitorStore:
                 "(SELECT MAX(id) FROM health_checks GROUP BY service)").fetchall()
         return [self._health_row(r) for r in rows]
 
+    @staticmethod
+    def _summary_row(service: str, checks: int, ok: int, avg_latency: float | None,
+                     max_latency: float | None, last_ts: float | None,
+                     last_ok: int | None) -> dict[str, Any]:
+        return {"service": service, "checks": checks, "ok": ok, "failed": checks - ok,
+                "uptime_pct": round(ok / checks * 100, 1) if checks else None,
+                "avg_latency_ms": round(avg_latency, 1) if avg_latency is not None else None,
+                "max_latency_ms": max_latency,
+                "last_ts": last_ts,
+                "last_ok": bool(last_ok) if last_ok is not None else None}
+
     def health_summary(self, service: str, *, since: float | None = None) -> dict[str, Any]:
         """Uptime + latency over a service's probes (``since`` bounds the window).
 
         ``uptime_pct`` is ``ok / checks * 100`` (one decimal, ``None`` with no probes);
         ``avg_latency_ms`` / ``max_latency_ms`` cover only probes that carried a timing.
-        """
-        rows = self.health_history(service, since=since, limit=MAX_HEALTH_ROWS_PER_SERVICE)
-        checks = len(rows)
-        ok = sum(1 for r in rows if r["ok"])
-        latencies = [r["latency_ms"] for r in rows if r["latency_ms"] is not None]
-        return {"service": service, "checks": checks, "ok": ok, "failed": checks - ok,
-                "uptime_pct": round(ok / checks * 100, 1) if checks else None,
-                "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
-                "max_latency_ms": max(latencies) if latencies else None,
-                "last_ts": rows[-1]["ts"] if rows else None,
-                "last_ok": rows[-1]["ok"] if rows else None}
+
+        Việc 8: aggregated in SQL instead of loading up to 10 000 rows into
+        Python per service per monitor-page poll (the prune on insert keeps
+        at most MAX_HEALTH_ROWS_PER_SERVICE rows, so the aggregate covers
+        exactly the rows the old code averaged). ``UNIQUE(service, ts)``
+        makes the newest row unambiguous."""
+        where = "service = ?" + (" AND ts >= ?" if since is not None else "")
+        params: tuple = (service,) if since is None else (service, float(since))
+        with self._lock:
+            checks, ok, avg_latency, max_latency, last_ts = self._db.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(ok), 0), AVG(latency_ms),"
+                f" MAX(latency_ms), MAX(ts) FROM health_checks WHERE {where}",
+                params).fetchone()
+            last_ok = None
+            if checks:
+                row = self._db.execute(
+                    f"SELECT ok FROM health_checks WHERE {where} ORDER BY ts DESC LIMIT 1",
+                    params).fetchone()
+                last_ok = row[0] if row else None
+        return self._summary_row(service, checks, ok, avg_latency, max_latency,
+                                 last_ts, last_ok)
+
+    def health_summaries(self) -> dict[str, dict[str, Any]]:
+        """``health_summary`` for every service in two queries (Việc 8: the
+        monitor page asked once per service — 11 round-trips of up to
+        10 000 rows each, on every poll)."""
+        with self._lock:
+            aggregates = self._db.execute(
+                "SELECT service, COUNT(*), COALESCE(SUM(ok), 0), AVG(latency_ms),"
+                " MAX(latency_ms), MAX(ts) FROM health_checks GROUP BY service").fetchall()
+            last_oks = dict(self._db.execute(
+                "SELECT service, ok FROM health_checks WHERE (service, ts) IN"
+                " (SELECT service, MAX(ts) FROM health_checks GROUP BY service)").fetchall())
+        return {service: self._summary_row(service, checks, ok, avg_latency,
+                                            max_latency, last_ts, last_oks.get(service))
+                for service, checks, ok, avg_latency, max_latency, last_ts in aggregates}
+
+    def record_health_many(self, entries: list[dict[str, Any]]) -> list[bool]:
+        """``record_health`` for a whole probe round in one transaction.
+
+        Same per-entry validation and dedup (``INSERT OR IGNORE`` on
+        ``(service, ts)``), same prune per inserted service — but one commit
+        instead of two per service (Việc 8: a monitor-page poll paid ~22
+        fsync commits recording its own probes). An entry that fails
+        validation is skipped (``False``), never aborting the round."""
+        prepared: list[tuple[str, float, int, float | None, str, str | None]] = []
+        results: list[bool] = []
+        for entry in entries:
+            service = (entry.get("service") or "").strip()
+            latency_ms = entry.get("latency_ms")
+            ok = bool(entry.get("ok"))
+            if not service or (latency_ms is not None and (
+                    isinstance(latency_ms, bool)
+                    or not isinstance(latency_ms, (int, float))
+                    or not math.isfinite(latency_ms) or latency_ms < 0)):
+                results.append(False)
+                continue
+            prepared.append((service, self.clock(), 1 if ok else 0,
+                             None if latency_ms is None else float(latency_ms),
+                             entry.get("status") or ("ok" if ok else "lỗi"),
+                             entry.get("detail")))
+            results.append(True)  # provisional; cleared below when ignored
+        if not prepared:
+            return results
+        inserted: list[str] = []
+        index = 0
+        with self._lock:
+            for position, entry in enumerate(entries):
+                if not results[position]:
+                    continue
+                service, ts, ok_int, latency, status, detail = prepared[index]
+                index += 1
+                cur = self._db.execute(
+                    "INSERT OR IGNORE INTO health_checks"
+                    " (service, ts, ok, latency_ms, status, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                    (service, ts, ok_int, latency, status, detail))
+                if cur.rowcount == 0:
+                    results[position] = False
+                else:
+                    inserted.append(service)
+            for service in dict.fromkeys(inserted):
+                self._prune_health_locked(service, self.clock(), commit=False)
+            self._db.commit()
+        return results
 
     # ------------------------------------------------------------------ thresholds
     def set_threshold(self, scope: str, target: str, metric: str, threshold: float, *,

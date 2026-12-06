@@ -77,7 +77,10 @@ def issue_task_codes(state_dir: Path, task_id: str, *, clock=time.time) -> dict:
 
     patch_path = Path(state_dir) / "tasks" / task_slug(task_id) / "result.patch"
     if not patch_path.is_file() or patch_path.stat().st_size == 0:
-        raise ConfirmError(f"task {task_id} chưa có patch kết quả ở {patch_path}")
+        # No filesystem path in the message: it reaches the web as a 409
+        # body, and the state layout is not the caller's business (A7).
+        # The CLI still shows patch_file on success, where it belongs.
+        raise ConfirmError(f"task {task_id} chưa có patch kết quả")
     patch = patch_path.read_bytes()
     digest = patch_sha256(patch)
     lines = patch.decode("utf-8", errors="replace").splitlines()

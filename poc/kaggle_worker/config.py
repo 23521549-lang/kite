@@ -117,7 +117,8 @@ def _validate_pod(raw: Any, where: str, secrets: dict) -> PodConfig:
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise ConfigError(f"{where}.port must be between 1 and 65535")
     price = pod.get("price_hour")
-    if price is not None and (isinstance(price, bool) or not isinstance(price, (int, float)) or price < 0):
+    if price is not None and (isinstance(price, bool) or not isinstance(price, (int, float))
+                              or price != price or price in (float("inf"), float("-inf")) or price < 0):
         raise ConfigError(f"{where}.price_hour must be a non-negative number of USD")
     idle = pod.get("idle_minutes", 30)
     if not isinstance(idle, int) or isinstance(idle, bool) or not 5 <= idle <= 720:
@@ -158,9 +159,23 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
     url = urlparse(base_url) if isinstance(base_url, str) else None
     if url is None or url.scheme not in ("https", "http") or not url.hostname:
         raise ConfigError(f"{where}.base_url must be an http(s) URL")
+    if url.username or url.password:
+        raise ConfigError(f"{where}.base_url must not carry a username or password "
+                          "(the address is shown in worker rows; store the key as secrets.api_key)")
+    if url.query or url.fragment:
+        raise ConfigError(f"{where}.base_url must not carry a query string or fragment "
+                          "(a key smuggled there would sit in the config in plaintext; "
+                          "store the key as secrets.api_key)")
     if url.scheme == "http" and not _PRIVATE_HOST.match(url.hostname):
         raise ConfigError(f"{where}.base_url must use https outside this machine and private networks "
                           "(the API key would travel in clear text)")
+    if kind == "anthropic":
+        # The relay appends /v1/messages itself (relay.py), so a base copied
+        # with its /v1 suffix would call /v1/v1/messages: store the bare base.
+        trimmed = base_url.rstrip("/")
+        while trimmed.endswith("/v1"):
+            trimmed = trimmed[:-3]
+        base_url = trimmed
     if kind == "anthropic" and not secrets.get("api_key"):
         raise ConfigError(f"{where}: Anthropic needs secrets.api_key")
     if pod is not None and not secrets.get("api_key"):
@@ -194,7 +209,11 @@ def _validate_relay(raw: Any, where: str, secrets: dict, models: tuple[str, ...]
         if value is None:
             numbers[key] = None
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        # NaN/inf slip past `value < 0` (both comparisons are False): a NaN cap
+        # would never trip and a NaN price would poison the spend ledger, so
+        # finiteness is part of "a non-negative number" here (cf. _number).
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value \
+                or value in (float("inf"), float("-inf")) or value < 0:
             raise ConfigError(f"{where}: {key} must be a non-negative number")
         numbers[key] = float(value)
     if set(price) - {"input", "output", "cached", "cache_write"} or set(caps) - {"daily_usd", "monthly_usd"}:
@@ -508,6 +527,11 @@ def validate_config(raw: Any, *, known_adapters: set[str] | None = None) -> Kite
     checkout, harness_cli = harness.get("checkout"), harness.get("cli")
     if not all(isinstance(v, str) and v.strip() for v in (endpoint, queue, executable, host, checkout, harness_cli)):
         raise ConfigError("Temporal, OpenCode and Harness² paths/endpoints must be non-empty strings")
+    if "@" in endpoint or "://" in endpoint:
+        raise ConfigError("temporal.endpoint must be a host:port address without credentials "
+                          "(a userinfo part would store a password in the config)")
+    if "@" in host or "://" in host:
+        raise ConfigError("opencode.server.host must be a host name or address without credentials")
     if not isinstance(port, int) or not 1 <= port <= 65535:
         raise ConfigError("opencode.server.port must be between 1 and 65535")
     lead_shell = opencode.get("lead_shell", "deny")
@@ -541,7 +565,8 @@ def validate_config(raw: Any, *, known_adapters: set[str] | None = None) -> Kite
             raise ConfigError(f"providers[{i}].capabilities contains malformed values")
         quota = _mapping(p.get("quota"), f"providers[{i}].quota")
         seconds, concurrency = quota.get("gpu_seconds"), quota.get("concurrency")
-        if not isinstance(seconds, int) or seconds < 0 or not isinstance(concurrency, int) or concurrency < 1:
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 0 \
+                or isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
             raise ConfigError(f"providers[{i}].quota values are invalid")
         secrets = _mapping(p.get("secrets", {}), f"providers[{i}].secrets")
         for key, ref in secrets.items():
@@ -626,7 +651,7 @@ def _validate_notify(raw: Any) -> NotifyConfig:
                             or not (_ENV_REF.fullmatch(ref) or (ref.startswith("file:") and len(ref) > 5))):
         raise ConfigError("notify.ntfy must be an env:NAME or file:PATH reference to the topic URL")
     pct = _number(notify.get("near_cap_pct", 80), "notify.near_cap_pct")
-    if not 0 < pct <= 100:
+    if not 0 <= pct <= 100:
         raise ConfigError("notify.near_cap_pct must be between 0 and 100")
     return NotifyConfig(ntfy=ref, near_cap_pct=pct)
 
@@ -704,8 +729,14 @@ def _validate_gateway(raw: Any) -> GatewayConfig:
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise ConfigError("gateway.port must be between 1 and 65535")
     public_url = gw.get("public_url")
-    if public_url is not None and (not isinstance(public_url, str) or not public_url.startswith("https://")):
-        raise ConfigError("gateway.public_url must be an https:// URL")
+    if public_url is not None:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(public_url) if isinstance(public_url, str) else None
+        if parsed is None or parsed.scheme != "https" or not parsed.hostname \
+                or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ConfigError("gateway.public_url must be an https:// URL without credentials, "
+                              "a query string or a fragment (it is shown in worker rows and backups)")
     aliases: dict[str, dict[str, Any]] = {}
     for name, spec in _mapping(gw.get("aliases", {}), "gateway.aliases").items():
         if not isinstance(name, str) or not _MODEL.fullmatch(name):
@@ -717,6 +748,13 @@ def _validate_gateway(raw: Any) -> GatewayConfig:
         params = _mapping(spec.get("params", {}), f"gateway.aliases.{name}.params")
         if {"model", "messages", "stream"} & set(params):
             raise ConfigError(f"gateway.aliases.{name}.params cannot override model, messages or stream")
+        secret_params = {str(k).lower().replace("-", "").replace("_", "") for k in params} & {
+            "apikey", "xapikey", "authorization", "auth", "token", "accesstoken", "refreshtoken",
+            "secret", "clientsecret", "password", "passwd", "bearer", "credential", "credentials"}
+        if secret_params:
+            raise ConfigError(f"gateway.aliases.{name}.params must not carry credential fields "
+                              f"({', '.join(sorted(secret_params))}): params are stored in the config "
+                              "and shown in backups; the key belongs in secrets.api_key")
         aliases[name] = {"model": base, "params": dict(params)}
     model_context: dict[str, int] = {}
     for name, tokens in _mapping(gw.get("model_context", {}), "gateway.model_context").items():
@@ -844,15 +882,51 @@ def _bounded_fix_rounds(value: Any) -> int:
     return rounds
 
 
+def _read_secret_file(path: Path) -> str:
+    """The text of a ``file:`` secret, resolved safely.
+
+    A symlink inside a ``secrets/`` folder must stay inside that folder: a
+    link planted (or restored from a tarball) pointing at, say, an SSH key
+    would otherwise have that key read out and sent to a provider as an API
+    key. Links elsewhere (an owner's own key file, a Docker secret mount)
+    resolve to their target, which must be a regular file. A loose file
+    (group/other bits) owned by this user is tightened to 0600 on read —
+    the same rule the Sealer applies to its key file."""
+    import stat as _stat
+
+    try:
+        link_stat = path.lstat()
+    except OSError as exc:
+        raise ConfigError(f"cannot read secret file {path}") from exc
+    target = path
+    if _stat.S_ISLNK(link_stat.st_mode):
+        target = path.resolve()
+        if path.parent.name == "secrets" and target.parent != path.parent.resolve():
+            raise ConfigError(f"secret file {path} is a symlink out of the secrets folder; "
+                              "replace it with the real 0600 file")
+    try:
+        target_stat = target.stat()
+    except OSError as exc:
+        raise ConfigError(f"cannot read secret file {path}") from exc
+    if not _stat.S_ISREG(target_stat.st_mode):
+        raise ConfigError(f"secret file {path} is not a regular file")
+    if target_stat.st_mode & 0o077 and target_stat.st_uid == os.geteuid():
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass  # a file we cannot chmod (odd mount) still reads; doctor reports loose modes
+    try:
+        return target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read secret file {path}") from exc
+
+
 def resolve_secret(reference: str) -> str:
     """Read an ``env:NAME`` or ``file:PATH`` secret reference. Never log the result."""
     if reference.startswith("env:"):
         value = os.environ.get(reference[4:], "")
     elif reference.startswith("file:"):
-        try:
-            value = Path(reference[5:]).read_text(encoding="utf-8")
-        except OSError as exc:
-            raise ConfigError(f"cannot read secret file {reference[5:]}") from exc
+        value = _read_secret_file(Path(reference[5:]))
         value = value.strip()
         if value.startswith("kite-sealed:v1:"):
             # The web layer seals provider secret files at rest under the web key, which lives
@@ -881,12 +955,23 @@ def gateway_workers(config: KiteConfig) -> list:
     from .gateway import WorkerAuth
     from .relay import internal_token
 
-    return [
-        WorkerAuth(p.effective_worker_id,
-                   resolve_secret(p.secrets["worker_token"]) if p.adapter == "pull" else internal_token(),
-                   p.model_ids)
-        for p in config.providers if p.adapter in ("pull", "relay") and p.enabled
-    ]
+    workers = []
+    seen_tokens: dict[str, str] = {}
+    for p in config.providers:
+        if p.adapter not in ("pull", "relay") or not p.enabled:
+            continue
+        if p.adapter == "pull":
+            token = resolve_secret(p.secrets["worker_token"])
+            if len(token) < 24:
+                raise ConfigError(f"{p.effective_worker_id}: worker token must be at least 24 characters")
+            if token in seen_tokens:
+                raise ConfigError(f"{p.effective_worker_id}: worker token duplicates "
+                                  f"{seen_tokens[token]}; each worker needs its own token")
+            seen_tokens[token] = p.effective_worker_id
+        else:
+            token = internal_token()
+        workers.append(WorkerAuth(p.effective_worker_id, token, p.model_ids))
+    return workers
 
 
 def gateway_models(config: KiteConfig) -> list[str]:
@@ -989,17 +1074,36 @@ def sync_config_to_store(config: KiteConfig, store: Any, *, now: float) -> list[
 
 
 def load_config(path: Path) -> KiteConfig:
+    # Every read/parse failure becomes a ConfigError whose text is safe to
+    # show in an HTTP response: no file path, no file snippet (a YAML error
+    # quotes the offending lines, which may sit next to a secret reference).
+    # An unwrapped yaml.YAMLError / UnicodeDecodeError used to escape as a
+    # 500 on every endpoint that reads the config (A8, Pha 4).
     try:
         content = path.read_text(encoding="utf-8")
-        if path.suffix.lower() == ".json":
+    except OSError as exc:
+        raise ConfigError(f"cannot read config: {exc.strerror or type(exc).__name__}") from exc
+    except UnicodeDecodeError:
+        raise ConfigError("cannot read config: file is not valid UTF-8 text") from None
+    if path.suffix.lower() == ".json":
+        try:
             raw = json.loads(content)
-        else:
+        except json.JSONDecodeError as exc:
+            raise ConfigError(
+                f"cannot read config: JSON error at line {exc.lineno} column {exc.colno}: {exc.msg}"
+            ) from exc
+    else:
+        try:
             import yaml
+        except ImportError as exc:
+            raise ConfigError("YAML support requires PyYAML; use JSON or install project test dependencies") from exc
+        try:
             raw = yaml.safe_load(content)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"cannot read config: {exc}") from exc
-    except ImportError as exc:
-        raise ConfigError("YAML support requires PyYAML; use JSON or install project test dependencies") from exc
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            where = f" at line {mark.line + 1} column {mark.column + 1}" if mark is not None else ""
+            problem = getattr(exc, "problem", None) or "invalid YAML"
+            raise ConfigError(f"cannot read config: YAML error{where}: {problem}") from exc
     cfg = validate_config(raw)
     return KiteConfig(**{**cfg.__dict__, "source_path": path.resolve()})
 

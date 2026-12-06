@@ -213,6 +213,9 @@ class SandboxRun:
     full_test_runs: int = 0
     stuck_stops: int = 0          # agent steps Kite stopped because they repeated themselves
     tests_edited: list[str] = field(default_factory=list)   # existing test files the agent changed
+    added_tests: list[str] = field(default_factory=list)    # test files the agent added
+    appended_tests: list[str] = field(default_factory=list)  # existing test files with only new test functions appended
+    test_verify_exit_code: int | None = None    # pristine re-run (base tests, no agent test files); None: not needed
     check_command: str = ""
     check_exit_code: int | None = None    # None: no check ran (none declared, nothing to check)
     check_seconds: float = 0.0
@@ -237,9 +240,13 @@ class SandboxRun:
     @property
     def verified(self) -> bool:
         """Setup (if any) worked, the agent finished (or was stopped in a loop after its fix was in)
-        and changed something, Kite's tests passed and so did the check (if any)."""
+        and changed something, Kite's tests passed and so did the check (if any). A patch that
+        edits existing tests or test infrastructure is never verified (the owner reviews those
+        changes), and when agent test files could have forged the pass, the pristine re-run
+        (base tests only) must pass too."""
         return (self.setup_exit_code in (None, 0) and self.agent_status in ("ok", "stuck")
-                and self.test_exit_code == 0 and self.check_exit_code in (None, 0) and bool(self.changed_files))
+                and self.test_exit_code == 0 and self.check_exit_code in (None, 0) and bool(self.changed_files)
+                and not self.tests_edited and self.test_verify_exit_code in (None, 0))
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -264,11 +271,95 @@ def _tail(text, limit: int = TAIL_CHARS) -> str:
     return clean_output(text)[-limit:]
 
 
+GIT_HARDENING = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat")
+
+
 def _git(repo: Path, *args: str, check: bool = True) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    # The clone's .git is agent-writable: never let its config pick code for the host to run
+    # (fsmonitor, hooks). sanitize_clone_git strips the rest before write operations.
+    result = subprocess.run(["git", *GIT_HARDENING, "-C", str(repo), *args], capture_output=True, text=True)
     if check and result.returncode != 0:
         raise SandboxError(f"git {' '.join(args)} failed: {result.stderr.strip()[:500]}")
     return result.stdout.strip()
+
+
+def sanitize_clone_git(workspace: Path) -> None:
+    """Make the sandbox clone's .git safe for host-side git again.
+
+    The agent (or a repository's setup step) runs with /work writable, so it can plant
+    hooks, filter/textconv drivers, an fsmonitor, a core.worktree redirect, alternates or
+    skip-worktree bits in the clone's .git — and every host-side git command Kite runs on
+    the clone afterwards (add, diff, checkout, commit) would execute or obey them on the
+    host, outside the sandbox. This strips the clone back to what git clone wrote: hooks
+    emptied, config reduced to a whitelist, alternates/attributes dropped, the exclude
+    file reset to Kite's junk patterns, skip-worktree bits cleared. A .git that is a
+    symlink (or whose objects/refs/info/hooks are) is refused outright: host git must
+    never operate on another repository through the clone.
+    """
+    workspace = Path(workspace)
+    git_dir = workspace / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        raise SandboxError(f"{workspace}: the sandbox clone's .git is not a plain directory; refusing host git")
+    for name in ("objects", "objects/info", "refs", "info", "hooks", "HEAD"):
+        if (git_dir / name).is_symlink():
+            raise SandboxError(f"{workspace}: the sandbox clone's .git/{name} is a symlink; refusing host git")
+    if (git_dir / "commondir").exists():
+        raise SandboxError(f"{workspace}: the sandbox clone's .git/commondir redirects git elsewhere; refusing")
+    hooks = git_dir / "hooks"
+    if hooks.is_dir():
+        for entry in hooks.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+    keep = {"core": {"repositoryformatversion", "filemode", "bare", "logallrefupdates"},
+            "extensions": {"objectformat"}}
+    config_path = git_dir / "config"
+    if config_path.is_symlink():
+        config_path.unlink()          # never write through a planted link
+    try:
+        raw = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raw = ""
+    out: list[str] = []
+    current = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            match = re.match(r"\[\s*([A-Za-z0-9.-]+)", stripped)
+            current = match.group(1).lower() if match else ""
+            if current in keep:
+                out.append(line)
+            continue
+        if current in keep and "=" in stripped and stripped.split("=", 1)[0].strip().lower() in keep[current]:
+            out.append(line)
+    if not any(line.strip().lower().startswith("[core]") for line in out):
+        out = ["[core]", "\trepositoryformatversion = 0", "\tbare = false"]
+    config_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    (git_dir / "config.worktree").unlink(missing_ok=True)
+    (git_dir / "objects" / "info" / "alternates").unlink(missing_ok=True)
+    (git_dir / "info" / "attributes").unlink(missing_ok=True)
+    exclude = git_dir / "info" / "exclude"
+    if exclude.is_symlink():
+        exclude.unlink()
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("\n# Kite sandbox: build/test artefacts are not part of the patch\n"
+                       + "\n".join(JUNK_PATTERNS) + "\n", encoding="utf-8")
+    index = git_dir / "index"
+    if index.is_symlink():
+        index.unlink()
+        subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "add", "-A"],
+                       capture_output=True, text=True)
+        return
+    listed = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "ls-files", "-t"],
+                            capture_output=True, text=True)
+    flagged = [line[2:] for line in listed.stdout.splitlines() if line[:1] in ("S", "h", "s")]
+    if flagged:
+        # Two calls: one invocation carrying both --no-skip-worktree and
+        # --no-assume-unchanged leaves the skip-worktree bit set (git quirk).
+        for flag in ("--no-skip-worktree", "--no-assume-unchanged"):
+            subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "update-index",
+                            flag, "--", *flagged], capture_output=True, text=True)
 
 
 def workspace_size(workspace: Path) -> int:
@@ -318,7 +409,7 @@ def proxy_env(proxy_url: str, gateway_url: str) -> list[tuple[str, str]]:
 
 def docker_run_args(settings: SandboxSettings, *, name: str, workspace: Path, network: str,
                     config_file: Path | None = None, deps: Path | None = None,
-                    extra_env=()) -> list[str]:
+                    extra_env=(), deps_readonly: bool = False) -> list[str]:
     """``docker run`` prefix for a hardened, throw-away sandbox container (image name last)."""
     args = [
         *settings.docker_command, "run", "--rm", "--name", name,
@@ -331,8 +422,11 @@ def docker_run_args(settings: SandboxSettings, *, name: str, workspace: Path, ne
         "-v", f"{Path(workspace).resolve()}:/work", "-w", "/work",
     ]
     if deps is not None:
-        # A link into the shared dependency cache is mounted read-only: no task may change it.
-        args += ["-v", f"{Path(deps).resolve()}:/deps" + (":ro" if Path(deps).is_symlink() else "")]
+        # Only the setup step writes /deps. Agent and test containers get it read-only: an agent
+        # that could write there could poison the very tests that judge it (sitecustomize, a
+        # patched pytest). A link into the shared dependency cache is always read-only.
+        readonly = deps_readonly or Path(deps).is_symlink()
+        args += ["-v", f"{Path(deps).resolve()}:/deps" + (":ro" if readonly else "")]
         for key, value in DEPS_ENV:
             args += ["-e", f"{key}={value}"]
     for key, value in extra_env:
@@ -524,7 +618,9 @@ def suggest_repo_config(files: list[str], pyproject: str = "", aws: bool = False
                           key=lambda f: (f.count("/"), f))[:4]
     setup = ""
     if requirements:
-        setup = "pip install -q " + " ".join(f"-r {f}" for f in requirements)
+        # File names come from the repository: quote them, or a name like
+        # "requirements;evil.txt" would inject a second setup command.
+        setup = "pip install -q " + " ".join(f"-r {shlex.quote(f)}" for f in requirements)
     elif "pyproject.toml" in files or "setup.py" in files:
         extra = re.search(r"^\s*(test|tests|dev)\s*=", pyproject, re.M)
         setup = f"pip install -q -e '.[{extra.group(1)}]'" if extra else "pip install -q -e ."
@@ -545,7 +641,8 @@ def suggest_repo_config(files: list[str], pyproject: str = "", aws: bool = False
     if setup:
         lines.append(f"setup: {setup}")
     if nested:
-        lines += [f"test: PYTHONPATH=. {env}python -m pytest -q {' '.join(sorted(folders)[:6])}",
+        lines += [f"test: PYTHONPATH=. {env}python -m pytest -q "
+                  f"{' '.join(shlex.quote(f) for f in sorted(folders)[:6])}",
                   f"quick_test: PYTHONPATH=. {env}python -m pytest -q {{tests}}"]
     elif env:
         lines += [f"test: {env}python -m pytest -q", f"quick_test: {env}python -m pytest -q {{tests}}"]
@@ -608,12 +705,14 @@ def review_prompt(goal: str, test_command: str, impact: str = "", quick: str = "
 
 def snapshot_tree(workspace: Path) -> str:
     """Git tree of the whole workspace right now (new files included), to compare or restore later."""
+    sanitize_clone_git(Path(workspace))
     _git(workspace, "add", "-A")
     return _git(workspace, "write-tree")
 
 
 def restore_tree(workspace: Path, tree: str) -> None:
     """Put the workspace back exactly as it was at ``snapshot_tree`` (drops files created since)."""
+    sanitize_clone_git(Path(workspace))
     _git(workspace, "read-tree", "-u", "--reset", tree)
     _git(workspace, "clean", "-fdq")
 
@@ -1202,6 +1301,29 @@ def fast_path(workspace: Path, goal: str, graph: codemap.CodeGraph | None, ask: 
         code, output, _ = run_tests(label)
         check_code, check_output, _ = run_check(label) if code == 0 else (None, "", "")
         if code == 0 and check_code in (None, 0):
+            # A candidate that adds test files — or appends test functions that
+            # monkeypatch module state — could forge this pass: re-run the
+            # repository's tests with the base tests only.
+            added = [path for path in added_test_files(workspace, fast.before) if path != repro_file]
+            appended = appended_test_files(workspace, fast.before)
+            if added or appended:
+                kept_tree = snapshot_tree(workspace)
+                for path in added:
+                    (workspace / path).unlink(missing_ok=True)
+                if repro_file:
+                    # The reproduction test is model-written too: the pristine run
+                    # must pass on the repository's own tests alone.
+                    (workspace / repro_file).unlink(missing_ok=True)
+                if appended:
+                    restore_base_files(workspace, fast.before, appended)
+                verify_code, verify_output, _ = run_tests(f"{label}-verify")
+                if verify_code != 0:
+                    restore_tree(workspace, fast.before)
+                    return ("tests_failed",
+                            verify_output + "\n[kite] bản sửa nhanh qua test nhờ file test tự thêm "
+                            f"({', '.join([*added, *appended])}); chạy lại với test gốc thì lỗi\n",
+                            None, "")
+                restore_tree(workspace, kept_tree)
             return "passed", output, check_code, check_output
         split = disputed(fast, label, output) if code != 0 else None
         if split is None and code != 0 and result.repro == "reproduced" and old_failures(output, repro_file):
@@ -1592,37 +1714,253 @@ def patch_size(patch: str) -> tuple[int, int]:
             sum(1 for line in lines if line.startswith("-") and not line.startswith("---")))
 
 
+def validate_patch_file(workspace: Path, patch: Path) -> str:
+    """Why ``patch`` must not be applied to ``workspace`` ("" when it is safe to try).
+
+    git apply already refuses ``../`` paths, but a patch can also create a symlink and
+    then write through it, or point a symlink outside the repository for later tools to
+    follow. Both are refused here, before git sees the patch: every path must stay
+    inside the repository, symlink targets must resolve inside it, and no file may be
+    written through a symlinked directory (created by the patch or already in the tree).
+    """
+    workspace = Path(workspace)
+    try:
+        text = Path(patch).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"cannot read patch: {exc}"
+    paths: list[str] = []
+    symlinks: dict[str, str] = {}
+    current = ""
+    new_symlink = False
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            current = line.rsplit(" b/", 1)[-1].strip()
+            paths.append(current)
+            new_symlink = False
+        elif line.startswith("new file mode 120000") or line.startswith("new mode 120000"):
+            new_symlink = True
+        elif new_symlink and line.startswith("+") and not line.startswith("+++"):
+            symlinks[current] = line[1:].strip()
+            new_symlink = False
+    root = workspace.resolve()
+    for path in paths:
+        pure = PurePosixPath(path)
+        if pure.is_absolute() or ".." in pure.parts or not pure.parts or pure.parts[0] == ".git":
+            return f"patch path {path!r} is not inside the repository"
+        for depth in range(1, len(pure.parts)):
+            leading = "/".join(pure.parts[:depth])
+            if leading in symlinks or (workspace / leading).is_symlink():
+                return f"patch writes {path!r} through the symlink {leading!r}"
+    for link, target in symlinks.items():
+        if PurePosixPath(target).is_absolute():
+            return f"patch symlink {link!r} points outside the repository ({target!r})"
+        resolved = (root / Path(link).parent / target).resolve()
+        if resolved != root and root not in resolved.parents:
+            return f"patch symlink {link!r} points outside the repository ({target!r})"
+    return ""
+
+
 def apply_patch_file(workspace: Path, patch: Path) -> str:
     """``git apply`` a patch to the working tree (not committed); "" when it applied, else why not."""
     if not Path(patch).is_file():
         return f"{patch} does not exist"
-    result = subprocess.run(["git", "-C", str(workspace), "apply", "--whitespace=nowarn", str(patch)],
-                            capture_output=True, text=True)
+    sanitize_clone_git(Path(workspace))
+    problem = validate_patch_file(Path(workspace), Path(patch))
+    if problem:
+        return problem
+    result = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "apply",
+                             "--whitespace=nowarn", str(patch)], capture_output=True, text=True)
     return "" if result.returncode == 0 else (result.stderr.strip() or "git apply failed")[-500:]
 
 
+TEST_INFRA_NAMES = {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml",
+                    "sitecustomize.py", "usercustomize.py",
+                    # Files that steer what "the tests" even are: Kite's own repo
+                    # config (test/check commands) and common test runners.
+                    ".kite.yml", "Makefile", "makefile", "noxfile.py", "justfile",
+                    "Taskfile.yml", "Taskfile.yaml"}
+
+
+def _is_test_infra(path: str) -> bool:
+    """Files that steer the test runner itself: a change there can skip or forge any test.
+
+    Also counts: a new top-level module at the repository root whose name shadows a
+    stdlib or pytest module (``pytest.py``, ``json.py``...). The test container runs
+    ``python -m pytest`` with the workspace as cwd, so such a file is imported
+    instead of the real module and the agent's code becomes the test runner."""
+    pure = PurePosixPath(path)
+    if pure.name in TEST_INFRA_NAMES:
+        return True
+    if len(pure.parts) == 1 and pure.suffix == ".py":
+        import sys
+
+        return pure.stem in sys.stdlib_module_names or pure.stem in ("pytest", "pluggy", "py", "_pytest")
+    return False
+
+
+def _test_relevant(path: str) -> bool:
+    return (codemap.is_test_path(path) or _is_test_infra(path)
+            or PurePosixPath(path).name == "package.json")
+
+
+def _package_scripts_changed(workspace: Path, base: str, old: str, new: str) -> bool:
+    """True when package.json's ``scripts`` differ from ``base`` (or cannot be compared)."""
+    import json as _json
+
+    shown = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "show", f"{base}:{old}"],
+                           capture_output=True, text=True)
+    try:
+        before = _json.loads(shown.stdout).get("scripts") if shown.returncode == 0 else None
+        after = _json.loads((workspace / new).read_text(encoding="utf-8")).get("scripts")
+    except (ValueError, OSError, AttributeError):
+        return True
+    return before != after
+
+
+def _rename_paths(raw: str) -> tuple[str, str]:
+    """(old, new) for a numstat path field, plain or rename (``a => b``, ``dir/{a => b}/x``)."""
+    if " => " not in raw:
+        return raw, raw
+    if "{" in raw and "}" in raw:
+        head, rest = raw.split("{", 1)
+        inner, tail = rest.split("}", 1)
+        old, new = inner.split(" => ", 1)
+        return head + old + tail, head + new + tail
+    old, new = raw.split(" => ", 1)
+    return old, new
+
+
+def _only_new_test_functions(base_text: str, new_text: str) -> bool:
+    """True when ``new_text`` only adds undecorated ``test_*`` functions to ``base_text``:
+    every base top-level node survives unchanged and in order, and every added node is a
+    new test function whose name the base file does not already define. Add-only edits
+    that redefine a test, skip a module, or return early from an existing test fail this
+    (step 2 of the full-test day: appending test functions to an existing file is fine)."""
+    import ast
+
+    try:
+        base_tree = ast.parse(base_text)
+        new_tree = ast.parse(new_text)
+    except SyntaxError:
+        return False
+    base_dumps = [ast.dump(node) for node in base_tree.body]
+    base_names = {node.name for node in base_tree.body
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    index = 0
+    for node in new_tree.body:
+        if index < len(base_dumps) and ast.dump(node) == base_dumps[index]:
+            index += 1
+            continue
+        if not isinstance(node, ast.FunctionDef) or node.decorator_list:
+            return False
+        if not node.name.startswith("test_") or node.name in base_names:
+            return False
+    return index == len(base_dumps)
+
+
 def edited_tests(workspace: Path, base: str, files: Sequence[str] | None = None) -> list[str]:
-    """Test files that existed at ``base`` and were changed or deleted since (``base`` a commit or a
-    tree; the working tree is compared). Adding tests is fine, also to an existing test file: a file
-    whose diff only adds lines is not edited (step 2 of the full-test day: "add tests for this" put new
-    test functions into services/agent/tests/test_cli.py, and the fast path threw the fix away twice).
-    ``conftest.py`` counts whenever it changes: a few added lines there can skip any test."""
+    """Existing tests or test infrastructure the patch changed (``base`` a commit or a tree).
+
+    Counts: an existing test file changed or deleted (add-only changes count too, unless
+    they only append new ``test_*`` functions — see ``_only_new_test_functions``), a test
+    file renamed away, and any change to test infrastructure (conftest.py, pytest.ini,
+    pyproject.toml, sitecustomize.py, ...), including newly added infrastructure files.
+    Untracked files count: everything is staged first. Genuinely new test files are not
+    "edited" — ``added_test_files`` reports them for the pristine verification re-run.
+    """
     workspace = Path(workspace)
-    edited = []
-    for row in _git(workspace, "diff", "--numstat", "-M", base, "--", *(files or []), check=False).splitlines():
+    sanitize_clone_git(workspace)
+    _git(workspace, "add", "-A")
+    edited: set[str] = set()
+    scope = ("--", *(files or []))
+    for line in _git(workspace, "diff", "--cached", "--name-status", "-M", base, *scope,
+                     check=False).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0].startswith("R") and _test_relevant(parts[1]):
+            edited.add(parts[1])
+        elif len(parts) == 2 and parts[0] == "D" and _test_relevant(parts[1]):
+            edited.add(parts[1])
+    for row in _git(workspace, "diff", "--cached", "--numstat", "-M", base, *scope,
+                    check=False).splitlines():
         parts = row.split("\t")
         if len(parts) != 3:
             continue
-        added, removed, path = parts
-        path = path.split(" => ")[-1].rstrip("}") if " => " in path else path
-        if not codemap.is_test_path(path) and PurePosixPath(path).name != "conftest.py":
+        _added, removed, raw = parts
+        old, new = _rename_paths(raw)
+        if not (_test_relevant(old) or _test_relevant(new)) or old in edited:
             continue
-        existed = subprocess.run(["git", "-C", str(workspace), "cat-file", "-e", f"{base}:{path}"],
-                                 capture_output=True).returncode == 0
-        if existed and (removed != "0" or PurePosixPath(path).name == "conftest.py"
-                        or not (workspace / path).is_file()):
-            edited.append(path)
+        existed = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "cat-file", "-e",
+                                  f"{base}:{old}"], capture_output=True).returncode == 0
+        if PurePosixPath(new).name == "package.json" or PurePosixPath(old).name == "package.json":
+            # Only the scripts steer the tests; a dependency change is ordinary work.
+            if not existed or _package_scripts_changed(workspace, base, old, new):
+                edited.add(old if existed else new)
+            continue
+        if _is_test_infra(old) or _is_test_infra(new):
+            edited.add(old if existed else new)
+            continue
+        if not existed:
+            continue
+        if not (workspace / new).is_file() or removed != "0":
+            edited.add(old)
+            continue
+        if not new.endswith(".py"):
+            edited.add(old)
+            continue
+        shown = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "show", f"{base}:{old}"],
+                               capture_output=True, text=True)
+        try:
+            new_text = (workspace / new).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            edited.add(old)
+            continue
+        if shown.returncode != 0 or not _only_new_test_functions(shown.stdout, new_text):
+            edited.add(old)
     return sorted(edited)
+
+
+def added_test_files(workspace: Path, base: str) -> list[str]:
+    """Test or test-infrastructure files the patch adds (not in ``base``)."""
+    workspace = Path(workspace)
+    sanitize_clone_git(workspace)
+    _git(workspace, "add", "-A")
+    added = _git(workspace, "diff", "--cached", "--name-only", "--diff-filter=A", base,
+                 check=False).splitlines()
+    return sorted(path for path in added if path and _test_relevant(path) and (workspace / path).is_file())
+
+
+def appended_test_files(workspace: Path, base: str) -> list[str]:
+    """Existing test files the patch only appends new ``test_*`` functions to.
+
+    Not "edited" (appending tests is a legitimate task), but an appended test can
+    still forge a pass by monkeypatching module state for later tests, so the
+    pristine verification re-run restores these files too and lets its verdict
+    decide."""
+    workspace = Path(workspace)
+    sanitize_clone_git(workspace)
+    _git(workspace, "add", "-A")
+    appended = []
+    for row in _git(workspace, "diff", "--cached", "--numstat", "-M", base, check=False).splitlines():
+        parts = row.split("\t")
+        if len(parts) != 3:
+            continue
+        added, removed, raw = parts
+        old, new = _rename_paths(raw)
+        if old != new or not _test_relevant(new) or _is_test_infra(new) or not new.endswith(".py"):
+            continue
+        if removed != "0" or added in ("0", "-") or not (workspace / new).is_file():
+            continue
+        shown = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "show", f"{base}:{old}"],
+                               capture_output=True, text=True)
+        if shown.returncode != 0:
+            continue
+        try:
+            new_text = (workspace / new).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if _only_new_test_functions(shown.stdout, new_text):
+            appended.append(new)
+    return sorted(appended)
 
 
 SCRATCH_FILE = re.compile(
@@ -1635,6 +1973,7 @@ CHECK_UNAVAILABLE = (126, 127)     # the check's tool is not installed or not ru
 def changed_files(workspace: Path, base: str) -> list[str]:
     """Files added or modified since ``base`` that exist now (new, untracked files included)."""
     workspace = Path(workspace)
+    sanitize_clone_git(workspace)
     tracked = _git(workspace, "diff", "--name-only", "--diff-filter=AMR", base, check=False).splitlines()
     new = _git(workspace, "ls-files", "--others", "--exclude-standard", check=False).splitlines()
     return [path for path in dict.fromkeys(tracked + new)
@@ -2062,11 +2401,7 @@ def prepare_clone(repo: Path, workspace: Path, *, head: str | None = None,
     _git(workspace, "checkout", "--quiet", "--detach", head)
     # No remote inside the sandbox: nothing to push to, and no path back to the original repo.
     _git(workspace, "remote", "remove", "origin")
-    exclude = workspace / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
-    with exclude.open("a", encoding="utf-8") as stream:
-        stream.write("\n# Kite sandbox: build/test artefacts are not part of the patch\n")
-        stream.write("\n".join(JUNK_PATTERNS) + "\n")
+    sanitize_clone_git(workspace)       # also writes the junk-pattern exclude file
     return head
 
 
@@ -2116,6 +2451,7 @@ def link_deps(deps: Path, cached: Path) -> None:
 
 def workspace_state(workspace: Path) -> str:
     """Everything in the clone except Python bytecode, ignored files included (to see if setup wrote there)."""
+    sanitize_clone_git(Path(workspace))
     lines = _git(Path(workspace), "status", "--porcelain", "--ignored", "--untracked-files=all", check=False)
     return "\n".join(line for line in lines.splitlines()
                      if "__pycache__/" not in line and not line.endswith((".pyc", ".pytest_cache/")))
@@ -2175,6 +2511,7 @@ def prune_deps(cache_root: Path, keep: int = DEPS_CACHE_KEEP, idle_seconds: floa
 
 def commit_setup_changes(workspace: Path) -> str:
     """Commit whatever the setup step created so the agent's patch excludes it; return HEAD."""
+    sanitize_clone_git(Path(workspace))
     if _git(workspace, "status", "--porcelain"):
         _git(workspace, "add", "-A")
         _git(workspace, "-c", "user.name=Kite sandbox", "-c", "user.email=kite@sandbox.invalid",
@@ -2184,10 +2521,37 @@ def commit_setup_changes(workspace: Path) -> str:
 
 def restore_base_files(workspace: Path, base: str, files: Sequence[str]) -> None:
     """Put ``files`` back to their content at ``base`` in the working tree (and the index), undoing
-    whatever the tree currently does to them — including a deletion. Used by the backend's final
-    verification: tests the patch edited are restored so the verdict runs on pristine tests."""
+    whatever the tree currently does to them — including a deletion. Files the patch added
+    (absent at ``base``) are removed instead, and a rename target of a restored file goes too.
+    Used by the final verification: tests the patch edited are restored and test files it
+    added are dropped, so the verdict runs on pristine tests. Added test/infrastructure
+    files are dropped even when unlisted (a rename whose content changed too much for
+    rename detection still loses its target this way)."""
+    workspace = Path(workspace)
+    sanitize_clone_git(workspace)
     if files:
-        _git(Path(workspace), "checkout", base, "--", *files)
+        _git(workspace, "add", "-A")
+        renames = {}
+        for line in _git(workspace, "diff", "--cached", "--name-status", "-M", base, check=False).splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3 and parts[0].startswith("R"):
+                renames[parts[1]] = parts[2]
+        for added in _git(workspace, "diff", "--cached", "--name-only", "--diff-filter=A", base,
+                          check=False).splitlines():
+            if added and _test_relevant(added):
+                (workspace / added).unlink(missing_ok=True)
+        restore = []
+        for name in files:
+            if name in renames:
+                (workspace / renames[name]).unlink(missing_ok=True)
+            existed = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "cat-file", "-e",
+                                      f"{base}:{name}"], capture_output=True).returncode == 0
+            if existed:
+                restore.append(name)
+            else:
+                (workspace / name).unlink(missing_ok=True)
+        if restore:
+            _git(workspace, "checkout", base, "--", *restore)
     for name in files:
         # The edited file's bytecode can still look current (Python checks size and mtime to the
         # second: "== 3" made "== 2" and put back within a second): drop it so the re-run compiles
@@ -2200,10 +2564,11 @@ def restore_base_files(workspace: Path, base: str, files: Sequence[str]) -> None
 
 def collect_patch(workspace: Path, base: str, patch_path: Path) -> list[str]:
     """Write every change since ``base`` (including new files) as a patch; return file names."""
+    sanitize_clone_git(Path(workspace))
     _git(workspace, "add", "-A")
     changed = [line for line in _git(workspace, "diff", "--cached", "--name-only", base).splitlines() if line]
-    patch = subprocess.run(["git", "-C", str(workspace), "diff", "--cached", "--binary", base],
-                           capture_output=True, text=True)
+    patch = subprocess.run(["git", *GIT_HARDENING, "-C", str(workspace), "diff", "--cached",
+                            "--binary", "--no-textconv", base], capture_output=True, text=True)
     if patch.returncode != 0:
         raise SandboxError(f"git diff failed: {patch.stderr.strip()[:500]}")
     patch_path.write_text(patch.stdout, encoding="utf-8")
@@ -2312,6 +2677,7 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         raise SandboxError(f"model {model} is not served by the gateway ({', '.join(models)})")
     if not goal.strip():
         raise SandboxError("goal must not be empty")
+    ensure_network(settings, runner)      # the agent network must be --internal, verified before any container
     root = Path(state_dir) / task_id
     workspace = root / "work"
     base_head = prepare_clone(Path(repo), workspace)
@@ -2401,7 +2767,7 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
             started = time.monotonic()
             code, output = _run_step(
                 settings, runner, name=name, timeout=settings.test_timeout_seconds,
-                args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps)
+                args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps, deps_readonly=True)
                 + ["sh", "-c", quick])
             run.quick_test_runs += 1
             run.quick_test_seconds = round(run.quick_test_seconds + time.monotonic() - started, 1)
@@ -2413,7 +2779,7 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         started = time.monotonic()
         code, output = _run_step(
             settings, runner, name=name, timeout=settings.test_timeout_seconds,
-            args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps)
+            args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps, deps_readonly=True)
             + ["sh", "-c", run.test_command])
         run.full_test_runs += 1
         run.test_seconds = round(run.test_seconds + time.monotonic() - started, 1)
@@ -2435,7 +2801,7 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         started = time.monotonic()
         code, output = _run_step(
             settings, runner, name=name, timeout=settings.test_timeout_seconds,
-            args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps)
+            args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps, deps_readonly=True)
             + ["sh", "-c", command])
         run.check_runs += 1
         run.check_seconds = round(run.check_seconds + time.monotonic() - started, 1)
@@ -2450,7 +2816,7 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         name = container_name(kind, task_id)
         code, output = _run_step(
             settings, runner, name=name, timeout=settings.test_timeout_seconds,
-            args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps)
+            args=docker_run_args(settings, name=name, workspace=workspace, network="none", deps=deps, deps_readonly=True)
             + ["sh", "-c", command])
         test_log.append(f"===== {kind} exit={code} =====\n{output}")
         return code, output
@@ -2497,7 +2863,7 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         run.agent_exit_code, output = _run_step(
             settings, runner, name=name, timeout=settings.agent_timeout_seconds, watch=watch,
             args=docker_run_args(settings, name=name, workspace=workspace, network=settings.network,
-                                 config_file=config_file, deps=deps, extra_env=proxy_extra)
+                                 config_file=config_file, deps=deps, extra_env=proxy_extra, deps_readonly=True)
             + ["opencode", "run", "-m", f"kite/{model}", prompt])
         run.agent_status = AGENT_STATUS.get(run.agent_exit_code, "failed")
         if run.agent_status == "stuck":
@@ -2569,7 +2935,7 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
             review_code, output = _run_step(
                 settings, runner, name=name, timeout=settings.agent_timeout_seconds, watch=StuckWatch(),
                 args=docker_run_args(settings, name=name, workspace=workspace, network=settings.network,
-                                     config_file=config_file, deps=deps, extra_env=proxy_extra)
+                                     config_file=config_file, deps=deps, extra_env=proxy_extra, deps_readonly=True)
                 + ["opencode", "run", "-m", f"kite/{model}",
                    review_prompt(goal, run.test_command,
                                  codemap.impact(graph, workspace, run.patch_base) if graph is not None else "",
@@ -2602,11 +2968,24 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
     run.tests_edited = edited_tests(workspace, run.patch_base)
     if run.tests_edited:
         log(f"[{task_id}] lưu ý: agent đã sửa test có sẵn: {', '.join(run.tests_edited)}")
+    run.added_tests = added_test_files(workspace, run.patch_base)
+    run.appended_tests = appended_test_files(workspace, run.patch_base)
     run.scratch_files = scratch_files(workspace, run.patch_base)
     if run.scratch_files:
         log(f"[{task_id}] lưu ý: có file trông như file thử: {', '.join(run.scratch_files)}")
     run.changed_files = collect_patch(workspace, run.patch_base, patch_path)
     run.patch_path = str(patch_path)
+    if (run.tests_edited or run.added_tests or run.appended_tests) and run.test_command:
+        # The verdict must not rest on tests the agent touched: restore the base tests, drop
+        # the agent's test files, and re-run the repository's tests pristine. The patch is
+        # already collected, so review still sees every change.
+        restore_base_files(workspace, run.patch_base,
+                           [*run.tests_edited, *run.added_tests, *run.appended_tests])
+        verify_code, verify_output, _ = run_tests("verify")
+        run.test_verify_exit_code = verify_code
+        run.test_exit_code, run.test_output_tail = verify_code, _tail(verify_output)
+        with (root / "test.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"\n===== verify exit={verify_code} =====\n{verify_output}")
     run.patch_added, run.patch_removed = patch_size(patch_path.read_text(encoding="utf-8"))
     return _write_result(root, run)
 

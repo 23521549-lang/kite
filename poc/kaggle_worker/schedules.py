@@ -244,11 +244,32 @@ class ScheduleStore:
 
     @staticmethod
     def _schedule_from_row(row: sqlite3.Row) -> Schedule:
+        # Hàng bị sửa tay thành JSON hỏng (weekdays không phải danh sách số
+        # 1..7, task_ids không phải danh sách chuỗi) suy giảm thành rỗng
+        # thay vì TypeError/ValueError làm hỏng cả danh sách lịch (A6/D16).
+        def _ints(raw: object) -> tuple[int, ...]:
+            try:
+                value = json.loads(raw or "[]")  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return ()
+            if not isinstance(value, list):
+                return ()
+            return tuple(sorted({d for d in value if type(d) is int and d in WEEKDAYS}))
+
+        def _strs(raw: object) -> tuple[str, ...]:
+            try:
+                value = json.loads(raw or "[]")  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return ()
+            if not isinstance(value, list):
+                return ()
+            return tuple(v for v in value if isinstance(v, str))
+
         return Schedule(
             id=row["id"], plan_path=row["plan_path"], kind=row["kind"],
-            run_at=row["run_at"], weekdays=tuple(json.loads(row["weekdays"] or "[]")),
+            run_at=row["run_at"], weekdays=_ints(row["weekdays"]),
             next_run=row["next_run"], last_run=row["last_run"],
-            last_run_task_ids=tuple(json.loads(row["last_run_task_ids"] or "[]")),
+            last_run_task_ids=_strs(row["last_run_task_ids"]),
             status=row["status"], created_at=row["created_at"],
         )
 
@@ -281,6 +302,9 @@ class ScheduleStore:
         now = self.clock() if now is None else now
         weekdays = tuple(weekdays)
         self._validate(plan_path=plan_path, kind=kind, run_at=run_at, weekdays=weekdays)
+        # weekdays là một tập thứ trong tuần: chuẩn hóa duy nhất + tăng dần
+        # để [1, 1, 3] không lưu thành lịch có thứ trùng (A6/D10).
+        weekdays = tuple(sorted(set(weekdays)))
         next_run = compute_next_run(kind, run_at, weekdays, now)
         status = "expired" if next_run is None else "enabled"
         schedule = Schedule(
@@ -362,6 +386,7 @@ class ScheduleStore:
                 tuple(int(day) for day in changes["weekdays"])  # type: ignore[arg-type]
                 if "weekdays" in changes else current.weekdays
             )
+            weekdays = tuple(sorted(set(weekdays)))  # tập thứ: duy nhất, tăng dần (A6/D10)
             status = str(changes["status"]) if "status" in changes else current.status
             if "status" in changes and status not in ("enabled", "disabled"):
                 raise ValueError("status can only be set to 'enabled' or 'disabled'")

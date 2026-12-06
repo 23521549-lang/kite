@@ -124,7 +124,7 @@ def request_rebuild(state_dir: str | Path, env_id: str, repo_path: str | None, *
     if not repo_path:
         raise ValueError("môi trường Default không gắn repo nên không có bản đồ code")
     if codemap_mod.graphify_cli() is None:
-        raise ValueError("chưa cài graphify — cài thêm bằng `pip install -e \".[codemap]\"` "
+        raise ValueError("chưa cài graphify — cài thêm gói còn thiếu trên máy Kite "
                          "rồi tạo lại bản đồ code")
     out_dir = codemap_dir(state_dir, env_id)
     lock_path, token = _acquire_lock(out_dir)
@@ -147,8 +147,8 @@ def request_rebuild(state_dir: str | Path, env_id: str, repo_path: str | None, *
             pass
         _release_lock(out_dir, token=token)
         raise ValueError(
-            f"không tìm thấy config.yaml/config.json trong {state_dir}: "
-            "job tạo bản đồ không biết state nào để dùng")
+            "không tìm thấy cấu hình của Kite nên job tạo bản đồ "
+            "không biết state nào để dùng")
     command = list(kite_command) if kite_command is not None else _kite_command(config)
     args = [*command, "codemap", "build", env_id, "--lock-token", token]
     try:
@@ -162,7 +162,8 @@ def request_rebuild(state_dir: str | Path, env_id: str, repo_path: str | None, *
         except Exception:
             pass
         _release_lock(out_dir, token=token)
-        raise ValueError(f"không khởi động được job tạo bản đồ: {exc}") from exc
+        raise ValueError(
+            f"không khởi động được job tạo bản đồ ({type(exc).__name__}) — thử lại sau") from exc
     # The lock now belongs to the child: re-record it under the child's pid so
     # a stale check sees the real worker, while the token stays the same.
     try:

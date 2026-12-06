@@ -7,12 +7,15 @@ Mọi số ở đây đều tính từ dữ liệu thật Kite đã lưu, không
   Ngày/tháng theo UTC, giống ``SpendLedger`` (``relay.py`` ``_day``/``_month``
   dùng ``gmtime``): "hôm nay" là ngày UTC hiện tại, "tháng này" là tháng UTC
   hiện tại. Một dòng chi chỉ tính khi ``worker`` là chuỗi và ``usd``/``ts``
-  là số — cùng luật lọc ``SpendLedger.__init__`` dùng. Khi file
-  ``spend.sqlite3`` CHƯA có (gateway chưa chạy lần nào với ``SpendStore``),
-  đọc các dòng ``spend`` trong journal làm dự phòng — cùng quy ước
-  ``secretary.py: _spend_rows`` ("SpendStore trước, journal sau"); file đã
-  có thì chỉ đọc file, không cộng thêm journal (tránh đếm trùng: gateway đã
-  import journal vào store đúng một lần qua ``import_journal_once``).
+  là số — cùng luật lọc ``SpendLedger.__init__`` dùng. Khi đọc
+  ``spend.sqlite3`` ra rỗng (file chưa có vì gateway chưa chạy lần nào với
+  ``SpendStore``, hoặc file hỏng/không đọc được, hoặc store chưa có dòng
+  nào), đọc các dòng ``spend`` trong journal làm dự phòng — cùng quy ước
+  ``secretary.py: _read_spend_records`` ("SpendStore trước, journal sau");
+  store đã có dòng thì chỉ đọc store, không cộng thêm journal (tránh đếm
+  trùng: gateway đã import journal vào store đúng một lần qua
+  ``import_journal_once``, và journal không còn ai ghi dòng spend mới nên
+  dòng dự phòng không thể trùng với dòng store đã có).
   Mốc giờ xếp chi vào ngày/tháng là ``spend_now`` (mặc định = ``now``):
   router truyền đồng hồ của ``SpendLedger`` vào đây vì sổ chi có đồng hồ
   riêng (``relay.SpendLedger.clock``) — ở production nó cũng là
@@ -33,7 +36,11 @@ Mọi số ở đây đều tính từ dữ liệu thật Kite đã lưu, không
   worker Kaggle trong cửa sổ 7 ngày lăn (``now - 7*86400`` tới ``now``).
   Cùng luật ``web/monitor.py: _kaggle_used_seconds``: chỉ dòng nào có ``ts``
   số và nhỏ hơn đầu cửa sổ mới bị loại; dòng không có ``ts`` dùng được vẫn
-  tính (không lặng lẽ bỏ usage). Đối chiếu với ``quota_gpu_seconds`` trong
+  tính (không lặng lẽ bỏ usage). Khác monitor ở một điểm: dòng có ``run_s``
+  không phải số (chuỗi, bool, list — journal hỏng kiểu) thì store bỏ qua
+  thay vì cộng thẳng như monitor (``run_s or 0`` sẽ vỡ ``TypeError`` và làm
+  sập cả trang Tổng quan); monitor.py giữ nguyên, không sửa ở lane này.
+  Đối chiếu với ``quota_gpu_seconds`` trong
   config của worker đó (mặc định Kaggle 30 giờ/tuần = 108000 giây).
   Đây là "đã dùng" theo nhật ký; kiểm tra quota trên trang Kaggle
   (``ctx.quota()`` qua ``doctor.gpu_quota``) là một nguồn khác, vẫn giữ
@@ -61,6 +68,7 @@ không chạm state demo, không ghi file nào.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from pathlib import Path
@@ -91,22 +99,29 @@ def _pct(spent: float, cap: float | None) -> float | None:
 
 # ------------------------------------------------------------------ spend (spend.sqlite3)
 def _valid_spend_rows(records: Any) -> list[dict[str, Any]]:
-    """Chỉ giữ dòng chi có ``worker`` chuỗi và ``usd``/``ts`` là số.
+    """Chỉ giữ dòng chi có ``worker`` chuỗi và ``usd``/``ts`` là số dùng được.
 
-    Cùng luật lọc ``SpendLedger.__init__`` dùng; dùng chung cho cả dòng đọc
-    từ ``spend.sqlite3`` lẫn dòng dự phòng đọc từ journal.
+    Cùng luật lọc ``SpendLedger`` dùng: số không hữu hạn không phải tiền
+    (NaN/Infinity làm hỏng tổng và JSON), chi âm không phải khoản hoàn
+    (kẹp về 0 như sổ chi), và ``ts`` mà ``gmtime`` không biểu diễn được
+    thì không xếp vào ngày/tháng nào được. Dùng chung cho cả dòng đọc từ
+    ``spend.sqlite3`` lẫn dòng dự phòng đọc từ journal (A8, Pha 4).
     """
     out: list[dict[str, Any]] = []
     for record in records or []:
         if not isinstance(record, dict):
             continue
         worker, usd, ts = record.get("worker"), record.get("usd"), record.get("ts")
-        if (
-            isinstance(worker, str)
-            and isinstance(usd, (int, float))
-            and isinstance(ts, (int, float))
-        ):
-            out.append({"worker": worker, "usd": float(usd), "ts": float(ts)})
+        if not (isinstance(worker, str) and worker
+                and isinstance(usd, (int, float)) and not isinstance(usd, bool)
+                and isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                and math.isfinite(usd) and math.isfinite(ts)):
+            continue
+        try:
+            _day(float(ts))
+        except (OverflowError, ValueError, OSError):
+            continue
+        out.append({"worker": worker, "usd": max(float(usd), 0.0), "ts": float(ts)})
     return out
 
 
@@ -234,15 +249,23 @@ def _kaggle_used_seconds(journal: Any, worker_id: str, since: float) -> float:
 
     Cộng ``run_s`` của dòng gateway có ``worker`` đúng id; chỉ dòng có ``ts``
     số và nhỏ hơn ``since`` mới bị loại, dòng không có ``ts`` vẫn tính.
+    Dòng có ``run_s`` không phải số thì bỏ qua (không cộng, không vỡ):
+    khác ``monitor._kaggle_used_seconds`` ở đúng điểm này — monitor cộng
+    thẳng ``run_s or 0`` nên một dòng ``run_s`` chuỗi sẽ ``TypeError``.
     """
     total = 0.0
     for record in journal.read("gateway"):
         if record.get("worker") != worker_id:
             continue
         ts = record.get("ts")
-        if isinstance(ts, (int, float)) and ts < since:
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+                and (not math.isfinite(ts) or ts < since):
             continue
-        total += record.get("run_s") or 0
+        run_s = record.get("run_s")
+        if isinstance(run_s, bool) or not isinstance(run_s, (int, float)) \
+                or not math.isfinite(run_s):
+            continue
+        total += run_s
     return round(total, 1)
 
 
@@ -293,19 +316,33 @@ def recent_events(journal: Any, limit: int = MAX_EVENTS) -> list[dict[str, Any]]
     """
     if journal is None:
         return []
+    # limit kẹp 1..50 ngay tại store: ``[-0:]`` là toàn bộ danh sách, nên
+    # limit 0/âm ở bất kỳ caller nào cũng trả không giới hạn (A8).
+    limit = max(1, min(int(limit), 50)) if isinstance(limit, (int, float)) \
+        and not isinstance(limit, bool) and math.isfinite(limit) else MAX_EVENTS
     records = journal.read("gateway")[-limit:]
+
+    def _num(value: Any) -> float | None:
+        return (float(value) if isinstance(value, (int, float))
+                and not isinstance(value, bool) and math.isfinite(value) else None)
+
+    def _text(value: Any) -> str | None:
+        return value if isinstance(value, str) else None
+
     events: list[dict[str, Any]] = []
     for record in reversed(records):
+        if not isinstance(record, dict):
+            continue
         events.append(
             {
-                "ts": record.get("ts"),
-                "at": record.get("at"),
-                "worker": record.get("worker"),
-                "model": record.get("model"),
-                "tag": record.get("tag"),
-                "outcome": record.get("outcome"),
-                "run_s": record.get("run_s"),
-                "queue_s": record.get("queue_s"),
+                "ts": _num(record.get("ts")),
+                "at": _text(record.get("at")),
+                "worker": _text(record.get("worker")),
+                "model": _text(record.get("model")),
+                "tag": _text(record.get("tag")),
+                "outcome": _text(record.get("outcome")),
+                "run_s": _num(record.get("run_s")),
+                "queue_s": _num(record.get("queue_s")),
                 "error": str(record.get("error") or "")[:300] or None,
             }
         )
@@ -313,13 +350,29 @@ def recent_events(journal: Any, limit: int = MAX_EVENTS) -> list[dict[str, Any]]
 
 
 # ------------------------------------------------------------------ office 3D (gateway /status)
+def _job_count(value: Any) -> int:
+    """Một số đếm job từ gateway: số thật (kể cả chuỗi số) giữ nguyên, giá
+    trị hỏng (chuỗi chữ, list, bool, vô hạn) thành 0 — ``int("abc")`` ném
+    ValueError thành 500 ở /api/overview/summary (U5 Pha 4)."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value)) if value == value and value not in (float("inf"), float("-inf")) else 0
+    if isinstance(value, str):
+        try:
+            return max(0, int(float(value)))
+        except ValueError:
+            return 0
+    return 0
+
+
 def office_state(gateway_status: dict[str, Any] | None) -> dict[str, Any]:
     """Trạng thái văn phòng 3D từ ``/status`` của gateway (dict đã lấy sẵn).
 
     ``gateway_status`` None = gateway không trả lời: ``gateway_up`` False,
     không worker nào, hàng đợi 0 (không đoán số).
     """
-    if not gateway_status:
+    if not isinstance(gateway_status, dict) or not gateway_status:
         return {
             "gateway_up": False,
             "workers": [],
@@ -331,10 +384,13 @@ def office_state(gateway_status: dict[str, Any] | None) -> dict[str, Any]:
                 "queued_jobs": 0,
             },
         }
-    queued = int(gateway_status.get("queued_jobs") or 0)
-    running_jobs = int(gateway_status.get("running_jobs") or 0)
+    queued = _job_count(gateway_status.get("queued_jobs"))
+    running_jobs = _job_count(gateway_status.get("running_jobs"))
     workers: list[dict[str, Any]] = []
-    for seen in gateway_status.get("workers") or []:
+    raw_workers = gateway_status.get("workers")
+    for seen in raw_workers if isinstance(raw_workers, list) else []:
+        if not isinstance(seen, dict):
+            continue
         alive, busy = bool(seen.get("alive")), bool(seen.get("busy"))
         draining = bool(seen.get("draining"))
         state = (
@@ -352,7 +408,7 @@ def office_state(gateway_status: dict[str, Any] | None) -> dict[str, Any]:
                 "state": state,
                 "alive": alive,
                 "busy": busy,
-                "running": int(seen.get("running") or 0),
+                "running": _job_count(seen.get("running")),
                 "slots": seen.get("slots"),
                 "loaded_model": seen.get("loaded_model"),
                 "draining": draining,
@@ -401,21 +457,22 @@ def build_overview_state(
     lại được. ``config`` None thì không có hãng lẫn quota Kaggle (các mục đó
     rỗng), các số còn lại vẫn tính được. ``spend_now`` là mốc giờ xếp chi
     vào ngày/tháng UTC (mặc định = ``now``); router truyền đồng hồ của
-    ``SpendLedger`` vào đây. Khi file ``spend.sqlite3`` chưa có, các dòng
-    ``spend`` trong journal được dùng làm dự phòng (xem đầu module); file
-    đã có thì chỉ đọc file.
+    ``SpendLedger`` vào đây. Khi ``spend.sqlite3`` đọc ra rỗng (chưa có
+    file, file hỏng, hoặc store chưa có dòng nào), các dòng ``spend`` trong
+    journal được dùng làm dự phòng (xem đầu module); store đã có dòng thì
+    chỉ đọc store.
     """
     moment = time.time() if now is None else now
     spend_moment = moment if spend_now is None else spend_now
     rows = read_spend_rows(spend_path)
-    if not rows and journal is not None and not Path(spend_path).is_file():
+    if not rows and journal is not None:
         try:
             rows = _valid_spend_rows(journal.read("spend"))
         except Exception:
             rows = []
     brand_of = brands_from_config(config) if config is not None else {}
     return {
-        "gateway_up": gateway_status is not None,
+        "gateway_up": isinstance(gateway_status, dict),
         "spend": spend_totals(rows, spend_moment),
         "spend_by_brand": spend_by_brand(rows, brand_of, spend_moment),
         "tasks": task_counts(

@@ -181,14 +181,19 @@ def token_digest(token: str) -> str:
     chieu ``Authorization: Bearer``."""
     if not isinstance(token, str) or not token:
         raise WorkersStoreError("token phai la chuoi khong rong")
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+    # surrogatepass: a client token carrying a lone surrogate (JSON
+    # "\ud800") digests to a value that matches nothing minted, instead
+    # of raising UnicodeEncodeError. Minted tokens are ASCII, so their
+    # digests are unchanged.
+    return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def verify_worker_token(token: Any, digest: str) -> bool:
     """So khop token voi digest bang ``hmac.compare_digest`` (chong timing)."""
     if not isinstance(token, str) or not token or not isinstance(digest, str):
         return False
-    return hmac.compare_digest(token_digest(token), digest)
+    return hmac.compare_digest(token_digest(token).encode("utf-8", "surrogatepass"),
+                               digest.encode("utf-8", "surrogatepass"))
 
 
 def token_file_name(worker_id: str) -> str:

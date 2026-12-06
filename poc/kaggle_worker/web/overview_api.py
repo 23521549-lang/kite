@@ -14,9 +14,10 @@ being recomputed here. The response SHAPES are unchanged from the first version
 of this router, so the page and its tests keep working:
 
 - ``GET /api/overview/cards`` — the four stat cards: tasks running, tasks
-  awaiting approval, spend today, spend this month.
+  queued, tasks awaiting approval, spend today, spend this month.
 - ``GET /api/overview/spend-by-brand`` — this month's spend grouped by brand
-  (``workers.brand_for`` + the spend ledger, UTC month like ``relay``).
+  (``workers.brand_for`` + the spend ledger, UTC month like ``relay``),
+  each row also carrying ``today_usd`` from the store.
 - ``GET /api/overview/gpu-quota`` — Kaggle GPU quota: seconds used in the
   rolling 7-day window (``gateway.jsonl`` ``run_s``) against the configured
   total, plus the Kaggle CLI check (``ctx.quota()``) verbatim when the web was
@@ -42,7 +43,11 @@ store verbatim (the store stays the standard; these are the router's contract):
   real ``KiteOps.list_tasks`` reads the ``SQLiteSchedulerStore`` the store's
   patch scan reads (``mcp_server.py: KiteOps._store``). The store's own
   ``tasks.running`` (from the store file) is still computed, but the card
-  follows ``/api/overview`` so the two can never disagree.
+  follows ``/api/overview`` so the two can never disagree. The queued count
+  comes from the same ops list (``QUEUED``), so it can never disagree with
+  the activity feed either — the gateway's ``queued_jobs`` is a different
+  number (jobs waiting at the gateway, not scheduler tasks) and stays in
+  the office queue, not here.
 - Spend is bucketed into day/month by the SPEND LEDGER's clock
   (``SpendLedger.clock``), not the app clock: the old code read
   ``ledger.spent()``, which uses the ledger clock. In production both clocks
@@ -77,6 +82,7 @@ routers. Where a real source is missing the field is ``None`` with a
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import Counter
 from pathlib import Path
@@ -93,14 +99,18 @@ from .overview_store import recent_events as _store_recent_events
 # (``quota.gpu_seconds``); the window the page shows is the rolling 7 days.
 GPU_QUOTA_WINDOW_SECONDS = 7 * 86400
 RUNNING_STATES = ("LEASED", "RUNNING")     # QUEUED waits; only these two run
+QUEUED_STATES = ("QUEUED",)                # tasks waiting to be leased
 MAX_EVENTS = 14
 
 
 async def _gateway_status_async(ctx: Any) -> dict | None:
     try:
-        return await ctx.gateway("GET", "/status", None)
+        status = await ctx.gateway("GET", "/status", None)
     except Exception:
         return None
+    # A garbled non-dict body is "gateway down", not a status the summary
+    # route may subscript (U5 Pha 4; same rule as app.gateway_status).
+    return status if isinstance(status, dict) else None
 
 
 def _ledger(ctx: Any) -> Any:
@@ -166,15 +176,21 @@ def _scheduler_store(ctx: Any) -> _StoreAdapter:
         return _StoreAdapter([])
 
 
-def _state(ctx: Any, status: dict | None) -> dict:
+_LEDGER_UNSET = object()
+
+
+def _state(ctx: Any, status: dict | None, ledger: Any = _LEDGER_UNSET) -> dict:
     """One ``build_overview_state()`` call: the single source for every endpoint below.
 
     ``now`` is the app clock (``ctx.clock()`` — the Kaggle window and the patch
     scan follow it, as before). Spend is bucketed by the spend ledger's own
     clock (``SpendLedger.clock``); in production it is the same ``time.time``.
-    """
+    Synchronous (journal/store scans): callers run it in a thread (Việc 8).
+    ``ledger`` may be passed precomputed so one request reads the spend
+    journal once instead of once per consumer."""
     config = _config(ctx)
-    ledger = _ledger(ctx)
+    if ledger is _LEDGER_UNSET:
+        ledger = _ledger(ctx)
     try:
         journal = ctx.journal()
     except Exception:
@@ -210,10 +226,14 @@ async def _cards(ctx: Any, tasks: list[dict] | None = None, state: dict | None =
     if tasks is None:
         tasks = await _tasks(ctx)
     if state is None:
-        state = _state(ctx, None)
+        state = await asyncio.to_thread(_state, ctx, None)
     pending = state["tasks"]["awaiting_approval"]
+    # Only dict rows are tasks (U5 Pha 4): a garbled entry must not crash
+    # the cards count on ``t.get``.
+    rows = [t for t in tasks if isinstance(t, dict)]
     return {
-        "running_tasks": sum(1 for t in tasks if t.get("state") in RUNNING_STATES),
+        "running_tasks": sum(1 for t in rows if t.get("state") in RUNNING_STATES),
+        "queued_tasks": sum(1 for t in rows if t.get("state") in QUEUED_STATES),
         "pending_approval": pending,
         "spend_today_usd": state["spend"]["today_usd"],
         "spend_month_usd": state["spend"]["month_usd"],
@@ -224,24 +244,27 @@ async def _cards(ctx: Any, tasks: list[dict] | None = None, state: dict | None =
 
 # ------------------------------------------------------------------ spend by brand, this month
 def _spend_by_brand(ctx: Any, config: Any, state: dict) -> list[dict]:
-    """This month's USD per brand, highest spend first — the store's rows in the
-    old shape ``{brand, month_usd, workers}`` (workers from config; a brand the
-    store reports for a worker deleted from config, "Đã xóa", has no workers).
+    """This month's USD per brand, highest spend first — the store's rows in
+    the shape ``{brand, today_usd, month_usd, workers}`` (``today_usd`` is the
+    store's per-brand today figure, not recomputed here; workers from config;
+    a brand the store reports for a worker deleted from config, "Đã xóa",
+    has no workers).
 
     The old shape lists EVERY configured brand, zeros included; the store only
     lists brands with spend > 0 — so configured brands the store leaves out
-    are padded here with ``month_usd`` 0.0 at the end, in brand order.
+    are padded here with ``month_usd`` 0.0 (and ``today_usd`` 0.0) at the end,
+    in brand order.
     """
     brand_workers: dict[str, list[str]] = {}
     for provider in (getattr(config, "providers", None) or []):
         brand_workers.setdefault(wk.brand_for(provider), []).append(provider.effective_worker_id)
-    rows = [{"brand": row["brand"], "month_usd": row["month_usd"],
+    rows = [{"brand": row["brand"], "today_usd": row["today_usd"], "month_usd": row["month_usd"],
              "workers": sorted(brand_workers.get(row["brand"], []))}
             for row in state["spend_by_brand"]]
     seen = {row["brand"] for row in rows}
     for brand in sorted(brand_workers):
         if brand not in seen:
-            rows.append({"brand": brand, "month_usd": 0.0,
+            rows.append({"brand": brand, "today_usd": 0.0, "month_usd": 0.0,
                          "workers": sorted(brand_workers[brand])})
     return rows
 
@@ -260,13 +283,17 @@ async def _gpu_quota(ctx: Any, config: Any, state: dict | None = None) -> dict:
     Without a Kaggle provider there is no quota to show.
     """
     kaggle_cli = None
+    state_task = (asyncio.create_task(asyncio.to_thread(_state, ctx, None))
+                  if state is None else None)
     if getattr(ctx, "quota", None) is not None:
         try:
-            kaggle_cli = await ctx.quota()
+            from .monitor import finite_json
+
+            kaggle_cli = finite_json(await ctx.quota())
         except Exception:
             kaggle_cli = None
-    if state is None:
-        state = _state(ctx, None)
+    if state_task is not None:
+        state = await state_task
     gpu = state["kaggle_gpu"]
     workers = gpu["workers"]
     total = gpu["total_quota_gpu_seconds"]
@@ -369,32 +396,76 @@ def create_router(ctx: Any, auth: Callable[[Request], Any], audit: Any = None) -
     router = APIRouter()
 
     async def _gather() -> tuple[dict | None, list[dict]]:
-        return await _gateway_status_async(ctx), await _tasks(ctx)
+        # Việc 8: gateway status and the task list are independent.
+        return await asyncio.gather(_gateway_status_async(ctx), _tasks(ctx))
+
+    # Việc 8: the Overview burst (cards + spend-by-brand + gpu-quota) each
+    # computed the same overview state — three journal/store scans racing
+    # for the same CPU. One shared computation serves the burst, with
+    # stale-while-revalidate on top: once a state exists, requests return
+    # it immediately and a background task refreshes it when it is 2s old
+    # (the page polls every 10s, so figures converge within one poll).
+    # Waiting for the recompute instead made the burst's latency the
+    # recompute's scheduling latency: the scan itself is ~10ms of CPU, but
+    # measured 1.7s while the browser was building the 3D office on the
+    # same 1.5-CPU VM (perf-verify, Việc 8). The first call after startup
+    # still computes synchronously — there is no stale state to serve.
+    _shared: dict[str, Any] = {"at": 0.0, "task": None, "state": None, "ledger": None}
+
+    async def _shared_state() -> tuple[dict, Any]:
+        async def compute() -> tuple[dict, Any]:
+            try:
+                ledger = await asyncio.to_thread(_ledger, ctx)
+                state = await asyncio.to_thread(_state, ctx, None, ledger)
+            except Exception:
+                if _shared["state"] is None:
+                    raise
+                # Keep serving the last good state; stamp it so a failing
+                # refresh retries at most every 2s instead of every request.
+                _shared["at"] = time.monotonic()
+                return _shared["state"], _shared["ledger"]
+            _shared.update(state=state, ledger=ledger, at=time.monotonic())
+            return state, ledger
+
+        task = _shared["task"]
+        if _shared["state"] is not None:
+            if (task is None or task.done()) and time.monotonic() - _shared["at"] >= 2.0:
+                _shared["task"] = asyncio.create_task(compute())
+            return _shared["state"], _shared["ledger"]
+        if task is not None and not task.done():
+            return await task
+        task = asyncio.create_task(compute())
+        _shared["task"] = task
+        return await task
 
     @router.get("/api/overview/cards")
     async def cards(request: Request):
         auth(request)
-        return await _cards(ctx)
+        state, _ledger_value = await _shared_state()
+        return await _cards(ctx, None, state)
 
     @router.get("/api/overview/spend-by-brand")
     async def spend_by_brand(request: Request):
         auth(request)
         config = _config(ctx)
-        state = _state(ctx, None)
+        # One ledger read serves both the state and the note (Việc 8: the
+        # handler used to build the ledger twice, on the event loop).
+        state, ledger = await _shared_state()
         return {"brands": _spend_by_brand(ctx, config, state),
-                "note": None if config is not None and _ledger(ctx) is not None
+                "note": None if config is not None and ledger is not None
                         else "chưa có dữ liệu thật: không đọc được cấu hình hoặc sổ chi"}
 
     @router.get("/api/overview/gpu-quota")
     async def gpu_quota(request: Request):
         auth(request)
-        return await _gpu_quota(ctx, _config(ctx))
+        state, _ledger_value = await _shared_state()
+        return await _gpu_quota(ctx, _config(ctx), state)
 
     @router.get("/api/overview/activity")
     async def activity(request: Request):
         auth(request)
         _status, tasks = await _gather()
-        return {"activity": _activity(ctx, tasks)}
+        return {"activity": await asyncio.to_thread(_activity, ctx, tasks)}
 
     @router.get("/api/overview/recent-tasks")
     async def recent_tasks(request: Request, limit: int = 10):
@@ -404,27 +475,32 @@ def create_router(ctx: Any, auth: Callable[[Request], Any], audit: Any = None) -
     @router.get("/api/overview/recent-events")
     async def recent_events(request: Request, limit: int = MAX_EVENTS):
         auth(request)
-        return {"events": _recent_events(ctx, limit)}
+        return {"events": await asyncio.to_thread(_recent_events, ctx, limit)}
 
     @router.get("/api/overview/office")
     async def office(request: Request):
         auth(request)
         status, tasks = await _gather()
-        return _office(ctx, status, tasks)
+        return await asyncio.to_thread(_office, ctx, status, tasks)
 
     @router.get("/api/overview/summary")
     async def summary(request: Request):
         auth(request)
         status, tasks = await _gather()
         config = _config(ctx)
-        state = _state(ctx, status)
+        state = await asyncio.to_thread(_state, ctx, status)
+        # _office/_activity read task traces and documents: in threads, and
+        # concurrently with the quota call inside _gpu_quota.
+        office_task = asyncio.create_task(asyncio.to_thread(_office, ctx, status, tasks, state))
+        activity_task = asyncio.create_task(asyncio.to_thread(_activity, ctx, tasks))
+        gpu_quota = await _gpu_quota(ctx, config, state)
         return {"gateway_up": status is not None,
                 "cards": await _cards(ctx, tasks, state),
                 "spend_by_brand": _spend_by_brand(ctx, config, state),
-                "gpu_quota": await _gpu_quota(ctx, config, state),
-                "activity": _activity(ctx, tasks),
+                "gpu_quota": gpu_quota,
+                "activity": await activity_task,
                 "recent_tasks": tasks[:10],
                 "recent_events": state["events"],
-                "office": _office(ctx, status, tasks, state)}
+                "office": await office_task}
 
     return router

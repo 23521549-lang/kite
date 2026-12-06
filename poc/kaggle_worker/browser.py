@@ -34,10 +34,12 @@ import os
 from pathlib import Path
 import re
 import secrets as token_secrets
+import shutil
 import sys
+import tempfile
 import time
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 VIEWPORT = (1280, 800)
 KAGGLE_HOSTS = ("kaggle.com",)
@@ -56,6 +58,11 @@ def allowed_url(url: str) -> bool:
     if parts.scheme == "about":
         return url == "about:blank"
     if parts.scheme != "https" or not host:
+        return False
+    if parts.username is not None or parts.password is not None:
+        # No Kaggle/Google page needs credentials in its address; userinfo
+        # only ever confuses which host is meant and would ride into the
+        # status the page shows and the log line a failed goto writes.
         return False
     return any(host == h or host.endswith("." + h) for h in KAGGLE_HOSTS) or host in SIGN_IN_HOSTS
 
@@ -94,13 +101,21 @@ def set_auto_click(state_dir: Path, worker: str, on: bool) -> None:
 
 
 def _write_private(path: Path, data: bytes) -> None:
+    if path.parent.is_symlink():
+        raise OSError(f"{path.parent} is a symlink; refusing to write private files through it")
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    temp = path.with_name(path.name + ".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
-    os.replace(temp, path)
+    # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted "<name>.tmp"
+    # symlink is never written through and writers never share a temp.
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 # ---------------------------------------------------------------- the saved session
@@ -112,12 +127,18 @@ class Vault:
         self.error: str | None = None
 
     def _key(self, create: bool) -> bytes | None:
-        try:
-            key = base64.b64decode(self.key_file.read_text(encoding="ascii").strip())
-            if len(key) == 32:
-                return key
-        except (OSError, ValueError):
-            pass
+        # A symlinked key file is never used: it would decrypt the saved
+        # session under a key somebody else chose (and chmod its target).
+        # It counts as damaged — sign in again under a fresh key.
+        if not self.key_file.is_symlink():
+            try:
+                key = base64.b64decode(self.key_file.read_text(encoding="ascii").strip())
+                if len(key) == 32:
+                    if os.stat(self.key_file).st_mode & 0o077:
+                        os.chmod(self.key_file, 0o600)  # a loose key file (copied in by hand) is tightened on use
+                    return key
+            except (OSError, ValueError):
+                pass
         if not create:
             return None
         key = token_secrets.token_bytes(32)          # none yet, or damaged: a new key (sign in again)
@@ -135,11 +156,15 @@ class Vault:
     def save(self, state: dict) -> bool:
         aes = self._aes(self._key(create=True) or b"")
         if aes is None:
-            self.error = "thiếu gói cryptography: phiên đăng nhập không được lưu (pip install -e .[browser])"
+            self.error = "thiếu gói cryptography nên phiên đăng nhập không được lưu — cài thêm gói còn thiếu trên máy Kite rồi thử lại"
             return False
         nonce = token_secrets.token_bytes(12)
         blob = aes.encrypt(nonce, json.dumps(state).encode("utf-8"), b"kite-browser")
         _write_private(self.data_file, nonce + blob)
+        # A session just saved cleanly supersedes any earlier load failure:
+        # the status must not keep reporting a damaged session the owner
+        # has already replaced by signing in again.
+        self.error = None
         return True
 
     def load(self) -> dict | None:
@@ -158,7 +183,10 @@ class Vault:
         except Exception:                      # another key, a damaged file: start signed out
             self.error = "không đọc được phiên đăng nhập đã lưu; đăng nhập lại"
             return None
-        return state if isinstance(state, dict) else None
+        if isinstance(state, dict):
+            self.error = None                  # the saved session read cleanly again
+            return state
+        return None
 
     def forget(self) -> None:
         self.data_file.unlink(missing_ok=True)
@@ -185,27 +213,406 @@ class Viewer:
             for kind in ("note", "status", "frame"):
                 message = self.pending.pop(kind, None)
                 if message is not None:
-                    await self.send(message)
+                    try:
+                        await self.send(message)
+                    except Exception:          # the socket is gone: end quietly
+                        return                 # (remove_viewer drops this viewer)
 
 
-async def launch_chromium(headless: bool = True):
-    """Start Playwright and Chromium (the full build in new headless mode when it is installed)."""
+BROWSER_EXECUTABLE_ENV = "KITE_BROWSER_EXECUTABLE"
+
+
+def browser_executable() -> str:
+    """The Chromium binary named by ``KITE_BROWSER_EXECUTABLE`` ("" when unset).
+
+    Unset keeps Playwright's own Chromium (the Docker image installs it at build
+    time). Set it where Playwright's download is unavailable but a Chromium is
+    already on the machine, e.g. ``/opt/hatch/bin/hatch-chromium-sandbox``.
+    A usable value wins absolutely; a missing or unusable one falls through
+    to the fallback chain in ``resolve_browser_executable``.
+    """
+    return os.environ.get(BROWSER_EXECUTABLE_ENV, "").strip()
+
+
+def _executable_file(path: str | Path) -> bool:
+    return bool(path) and Path(path).is_file() and os.access(path, os.X_OK)
+
+
+def browser_executable_ready() -> bool:
+    """True when ``KITE_BROWSER_EXECUTABLE`` names a file that can be executed."""
+    return _executable_file(browser_executable())
+
+
+def _version_key(name: str) -> tuple[tuple[int, ...], str]:
+    """Numeric-aware sort key for a versioned directory name (newest last)."""
+    return tuple(int(n) for n in re.findall(r"\d+", name)), name
+
+
+def _home() -> Path | None:
+    """The home directory, or None when it cannot be determined (no HOME, no
+    passwd entry): discovery then relies on explicit env roots and PATH
+    instead of crashing the launch."""
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
+def _playwright_browsers_roots() -> list[Path]:
+    raw = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if raw:
+        # "0" keeps browsers inside the Playwright package (see
+        # _playwright_chromium_executable); any other value replaces the
+        # default cache, exactly as Playwright itself resolves it.
+        return [] if raw == "0" else [Path(raw)]
+    home = _home()
+    if home is None:
+        return []
+    if sys.platform == "darwin":
+        return [home / "Library" / "Caches" / "ms-playwright"]
+    if sys.platform.startswith("win"):
+        return [home / "AppData" / "Local" / "ms-playwright"]
+    return [home / ".cache" / "ms-playwright"]
+
+
+_PLAYWRIGHT_CHROMIUM_GLOBS = (
+    "chromium-*/chrome-linux*/chrome",
+    "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+    "chromium-*/chrome-win*/chrome.exe",
+    "chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell*",
+    "chromium_headless_shell-*/chrome-*/headless_shell*",
+    "chromium-*/chrome-*/headless_shell*",
+)
+
+
+def _playwright_chromium_executable() -> str:
+    """Playwright's bundled Chromium binary on disk ("" when not installed).
+
+    Only an executable binary counts: a ``chromium-*`` directory left by a
+    half-finished ``playwright install`` is not a Chromium. The full build
+    is preferred over the headless shell, newest revision first — the same
+    order ``launch_chromium`` asks Playwright for (channel, then default).
+    ``PLAYWRIGHT_BROWSERS_PATH=0`` keeps browsers inside the Playwright
+    package, where only Playwright knows the layout: the sentinel
+    ``playwright-package`` tells the resolver to trust Playwright's launch.
+    """
+    if os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip() == "0":
+        return "playwright-package"
+    found: list[Path] = []
+    for root in _playwright_browsers_roots():
+        for pattern in _PLAYWRIGHT_CHROMIUM_GLOBS:
+            try:
+                found.extend(root.glob(pattern))
+            except OSError:
+                continue
+    usable = [path for path in found if _executable_file(path)]
+    if not usable:
+        return ""
+
+    def revision(path: Path) -> tuple[tuple[int, ...], str]:
+        for part in path.parts:
+            if part.startswith("chromium"):
+                return _version_key(part)
+        return ((), "")
+
+    usable.sort(key=revision, reverse=True)
+    usable.sort(key=lambda path: "headless" in path.name)   # full build before headless shell
+    return str(usable[0])
+
+
+def _puppeteer_chromium_executable() -> str:
+    """The newest puppeteer Chrome in the standard cache ("" when none).
+
+    ``~/.cache/puppeteer/chrome/<version>/chrome-linux64/chrome`` (or under
+    ``PUPPETEER_CACHE_DIR`` when set), newest version directory first, and
+    only when the binary is executable.
+    """
+    raw = os.environ.get("PUPPETEER_CACHE_DIR", "").strip()
+    if raw:
+        root = Path(raw)
+    else:
+        home = _home()
+        if home is None:
+            return ""
+        root = home / ".cache" / "puppeteer"
+    try:
+        candidates = list(root.glob("chrome/*/chrome-linux64/chrome"))
+    except OSError:
+        return ""
+    usable = [path for path in candidates if _executable_file(path)]
+    if not usable:
+        return ""
+    usable.sort(key=lambda path: _version_key(path.parent.parent.name), reverse=True)
+    return str(usable[0])
+
+
+_PATH_CHROMIUM_NAMES = ("chromium", "chromium-browser", "google-chrome")
+
+
+def _path_chromium_executable() -> str:
+    """A Chromium installed on PATH ("" when none), in the listed order."""
+    for name in _PATH_CHROMIUM_NAMES:
+        found = shutil.which(name)
+        if found and _executable_file(found):
+            return found
+    return ""
+
+
+def resolve_browser_executable() -> tuple[str, str]:
+    """The Chromium ``launch_chromium`` will use: ``(executable_path, source)``.
+
+    ``source`` is ``env`` (a usable ``KITE_BROWSER_EXECUTABLE``),
+    ``playwright`` (Playwright's own Chromium is installed; the path is ""
+    because Playwright launches it itself), ``puppeteer`` or ``path`` (a
+    fallback binary), or ``none`` (nothing usable anywhere). A usable env
+    binary wins absolutely. An env naming a missing or non-executable file
+    — or no env at all — falls through to Playwright's Chromium, then the
+    puppeteer cache, then PATH, instead of failing the launch while a
+    working Chromium sits on the machine (04/12: the web started without
+    the env, Playwright's headless shell was absent, a puppeteer Chrome was
+    present and unused). Only paths that exist and are executable are ever
+    returned.
+    """
+    env = browser_executable()
+    if env and _executable_file(env):
+        return env, "env"
+    if _playwright_chromium_executable():
+        return "", "playwright"
+    puppeteer = _puppeteer_chromium_executable()
+    if puppeteer:
+        return puppeteer, "puppeteer"
+    on_path = _path_chromium_executable()
+    if on_path:
+        return on_path, "path"
+    return "", "none"
+
+
+def _log_browser_choice(source: str, path: str) -> None:
+    """Log which Chromium the launch picked (paths only, nothing sensitive)."""
+    env = browser_executable()
+    if env and source != "env":
+        print(f"kite browser: KITE_BROWSER_EXECUTABLE={env} không thực thi được; "
+              "thử Chromium dự phòng", file=sys.stderr)
+    if source == "env":
+        detail = f"KITE_BROWSER_EXECUTABLE={path}"
+    elif source == "playwright":
+        found = _playwright_chromium_executable()
+        detail = (f"Chromium của Playwright ({found})"
+                  if found and found != "playwright-package" else "Chromium của Playwright")
+    elif source == "puppeteer":
+        detail = f"Chromium dự phòng puppeteer: {path}"
+    elif source == "path":
+        detail = f"Chromium dự phòng trên PATH: {path}"
+    else:
+        detail = ("không tìm thấy Chromium dự phòng (Playwright/puppeteer/PATH); "
+                  "thử Chromium mặc định của Playwright")
+    print(f"kite browser: {detail}", file=sys.stderr)
+
+
+_PROXY_ENV_NAMES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+_NO_PROXY_ENV_NAMES = ("NO_PROXY", "no_proxy")
+
+
+def browser_proxy() -> dict | None:
+    """The Playwright proxy for Chromium from the environment (None when unset).
+
+    Machines whose only egress is an HTTP proxy (``curl`` works, a direct
+    Chromium connection fails) need the browser told about it: Playwright
+    does not read proxy variables itself. Read at launch time, in order
+    ``HTTPS_PROXY``/``https_proxy`` then ``HTTP_PROXY``/``http_proxy`` (a
+    blank value counts as unset); ``NO_PROXY``/``no_proxy`` becomes the
+    Playwright ``bypass`` list. Credentials in the proxy URL are split into
+    ``username``/``password`` (percent-decoded) so ``server`` never carries
+    them and no log line built from ``server`` can leak them.
+    """
+    raw = ""
+    for name in _PROXY_ENV_NAMES:
+        value = os.environ.get(name, "").strip()
+        if value:
+            raw = value
+            break
+    if not raw:
+        return None
+    candidate = raw if "://" in raw else f"http://{raw}"
+    try:
+        parts = urlsplit(candidate)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        # A malformed proxy (e.g. a non-numeric or out-of-range port): hand
+        # it to Playwright so the launch fails loudly instead of silently
+        # going direct — but with any credentials stripped first, so the
+        # ``server`` handed over (and anything built from it) never carries
+        # them even on this path.
+        return {"server": _CREDENTIAL_IN_URL.sub("://", candidate)}
+    if not hostname:
+        return {"server": _CREDENTIAL_IN_URL.sub("://", candidate)}
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    # ``port is not None``, not truthiness: port 0 is invalid for a proxy and
+    # must fail loudly as written, never silently become the default port.
+    server = f"{(parts.scheme or 'http').lower()}://{host}:{port}" if port is not None else \
+        f"{(parts.scheme or 'http').lower()}://{host}"
+    proxy: dict[str, str] = {"server": server}
+    if parts.username:
+        proxy["username"] = unquote(parts.username)
+    if parts.password:
+        proxy["password"] = unquote(parts.password)
+    for name in _NO_PROXY_ENV_NAMES:
+        bypass = os.environ.get(name, "").strip()
+        if bypass:
+            proxy["bypass"] = bypass
+            break
+    return proxy
+
+
+LAUNCH_TIMEOUT_SECONDS = 90.0
+# A cold start (Playwright driver + Chromium + fontconfig/NSS not yet in the
+# page cache, e.g. the first open after the machine restarts) measured
+# 31-39 s on a weak machine — past a 30 s budget. 90 s leaves real headroom
+# over that, and ensure() retries a timed-out launch once (the retry runs
+# with a warm cache); a binary that truly hangs still fails, bounded, after
+# the second attempt.
+LAUNCH_ATTEMPTS = 2
+
+
+async def launch_chromium(headless: bool = True, *, timeout: float = LAUNCH_TIMEOUT_SECONDS):
+    """Start Playwright and Chromium.
+
+    The binary comes from ``resolve_browser_executable``: a usable
+    ``KITE_BROWSER_EXECUTABLE`` wins absolutely; otherwise Playwright's
+    Chromium when installed (the full build in new headless mode, else the
+    headless shell), then the puppeteer cache, then a Chromium on PATH.
+    With nothing usable anywhere the Playwright default launch still runs
+    and fails with the same clear error as before. The choice is logged.
+
+    When the environment names a proxy (see ``browser_proxy``), every launch
+    attempt gets it, so a machine whose egress goes through a proxy can
+    still reach kaggle.com; with no proxy in the environment the launch is
+    exactly as before.
+
+    Every step is bounded by ``timeout``: a binary that hangs instead of
+    starting (a script that sleeps, a wedged driver) must fail with a clear
+    TimeoutError, not hold ``KiteBrowser.ensure``'s lock forever. Playwright's
+    own launch timeout did not rescue a hanging binary within 100 s in the
+    v4 review probe, so the bound is enforced here with ``asyncio.wait_for``;
+    on timeout the driver is stopped, which takes the browser process down
+    with it.
+    """
     from playwright.async_api import async_playwright
 
-    playwright = await async_playwright().start()
-    args = ["--disable-dev-shm-usage"]
+    manager = async_playwright()
     try:
-        browser = await playwright.chromium.launch(headless=headless, channel="chromium", args=args)
+        playwright = await asyncio.wait_for(manager.start(), timeout)
+    except asyncio.TimeoutError:
+        # A cancelled start leaves the driver subprocess ownerless; kill it
+        # so neither the process nor the loop is left wedged on it.
+        await _kill_driver(manager)
+        raise TimeoutError(f"Playwright không khởi động trong {timeout:g} giây") from None
+    except BaseException:
+        await _kill_driver(manager)
+        raise
+    args = ["--disable-dev-shm-usage"]
+
+    async def _launch(**kwargs):
+        try:
+            return await asyncio.wait_for(playwright.chromium.launch(**kwargs), timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"Chromium không khởi động trong {timeout:g} giây") from None
+
+    proxy = browser_proxy()
+    proxy_kwargs = {"proxy": proxy} if proxy else {}
+    try:
+        executable, source = resolve_browser_executable()
+        _log_browser_choice(source, executable)
+        if executable:
+            return playwright, await _launch(
+                headless=headless, executable_path=executable, args=args, **proxy_kwargs)
+        try:
+            browser = await _launch(headless=headless, channel="chromium", args=args, **proxy_kwargs)
+        except Exception:
+            browser = await _launch(headless=headless, args=args, **proxy_kwargs)
     except Exception:
-        browser = await playwright.chromium.launch(headless=headless, args=args)
+        await _stop_playwright(playwright)
+        raise
     return playwright, browser
+
+
+def _driver_process(playwright):
+    """Playwright's driver subprocess, when its internals expose one (else None)."""
+    impl = getattr(playwright, "_impl_obj", playwright)
+    transport = getattr(getattr(impl, "_connection", None), "_transport", None)
+    return getattr(transport, "_proc", None)
+
+
+async def _kill_driver(playwright) -> None:
+    """Kill Playwright's driver subprocess if it is still alive, and reap it."""
+    proc = _driver_process(playwright)
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        proc.kill()
+    except Exception:
+        return
+    wait_task = asyncio.ensure_future(proc.wait())
+    await asyncio.wait({wait_task}, timeout=5)
+
+
+async def _stop_playwright(playwright, timeout: float = 10.0) -> None:
+    """Stop Playwright without ever wedging on it.
+
+    ``playwright.stop()`` must not be cancelled mid-flight: a cancelled stop
+    leaves the driver waiting on the hung browser's pipes indefinitely
+    (measured in the v4-fix probe: loop shutdown stuck >240 s). So the stop
+    is awaited with ``asyncio.wait`` — which never cancels it — and if it
+    still has not finished, the driver process is killed so the stop can
+    complete; only as a last resort is the stop task cancelled, unawaited.
+    """
+    if playwright is None:
+        return
+    try:
+        stop_task = asyncio.ensure_future(playwright.stop())
+    except Exception:
+        return
+    done, _ = await asyncio.wait({stop_task}, timeout=timeout)
+    if not done:
+        await _kill_driver(playwright)
+        done, _ = await asyncio.wait({stop_task}, timeout=5)
+        if not done:
+            stop_task.cancel()
+            return
+    if not stop_task.cancelled():
+        stop_task.exception()  # retrieve, so a failed stop is not "never retrieved"
+
+
+_CREDENTIAL_IN_URL = re.compile(r"://[^/\s]*@")   # to the LAST @ of the authority: userinfo ends there
+
+
+def _log_browser_error(what: str, exc: BaseException) -> None:
+    """The technical detail of a browser failure goes to the Kite machine's log only:
+    the owner sees the short friendly sentence, never a raw Playwright exception.
+
+    URL credentials (a proxy URL echoed by a launch failure) are redacted:
+    the log must never carry a proxy password."""
+    message = f"kite browser: {what}: {type(exc).__name__}: {exc}"
+    print(_CREDENTIAL_IN_URL.sub("://***@", message)[:2000], file=sys.stderr)
+
+
+def friendly_open_error(exc: BaseException) -> str:
+    """A navigation failure in words the owner can act on (the raw exception is logged)."""
+    detail = f"{type(exc).__name__}: {exc}".lower()
+    if "timeout" in detail:
+        return "Không mở được trang — Kaggle phản hồi quá chậm, thử lại sau ít phút"
+    if "net::" in detail or "err_" in detail or "connection" in detail:
+        return "Không mở được trang — kiểm tra kết nối mạng của máy Kite rồi thử lại"
+    return "Không mở được trang — thử lại sau ít phút (chi tiết trong nhật ký máy Kite)"
 
 
 class KiteBrowser:
     def __init__(self, state_dir: Path, *, kernels: dict[str, str] | None = None,
                  start: Callable[[], Awaitable[tuple[Any, Any]]] | None = None,
                  allowed: Callable[[str], bool] = allowed_url, viewport: tuple[int, int] = VIEWPORT,
-                 idle_close_seconds: float = 600.0, clock: Callable[[], float] = time.time) -> None:
+                 idle_close_seconds: float = 600.0, clock: Callable[[], float] = time.time,
+                 launch_timeout_seconds: float = LAUNCH_TIMEOUT_SECONDS) -> None:
         self.state_dir = Path(state_dir)
         self.kernels = dict(kernels or {})          # worker id -> "<user>/<slug>" of its notebook
         self.editor = editor_url                    # kernel -> the notebook editor's address
@@ -214,14 +621,17 @@ class KiteBrowser:
         self.allowed = allowed
         self.viewport = viewport
         self.idle_close_seconds = idle_close_seconds
+        self.launch_timeout_seconds = launch_timeout_seconds
         self.clock = clock
         self.token = token_secrets.token_urlsafe(24)   # the WebSocket needs it: only the page Kite served has it
         self.viewers: set[Viewer] = set()
         self.lock = asyncio.Lock()
+        self._open_lock = asyncio.Lock()   # one navigation at a time (see open)
         self.busy = 0
-        self.background = False        # hidden (not stopped): the idle timer must not close it
+        self._hidden = False           # hide() was called: the idle timer must not close it
         self.last_used = clock()
         self.url, self.title, self.blocked, self.error = "", "", "", ""
+        self._target_url = ""          # the address the owner asked for (shown when the page fails)
         self._pw = self._browser = self.context = self.page = self._cdp = None
         self._casting = False
         self._tasks: set[asyncio.Task] = set()
@@ -231,35 +641,91 @@ class KiteBrowser:
     def is_open(self) -> bool:
         return self.page is not None
 
+    @property
+    def background(self) -> bool:
+        """Running with nobody watching it: Chromium is up and either the window was
+        hidden (``hide``) or no viewer is connected. A viewer coming back
+        (``add_viewer``) makes it False again; a stopped browser is never background."""
+        return self.page is not None and (self._hidden or not self.viewers)
+
     async def ensure(self):
         async with self.lock:
             if self.page is not None:
                 return self.page
-            try:
-                self._pw, self._browser = await self._start()
-            except Exception as exc:
-                self.error = ("không bật được Chromium: " + f"{type(exc).__name__}: {exc}"[:200]
-                              + " (cài: pip install -e .[browser] rồi playwright install --with-deps chromium)")
-                raise RuntimeError(self.error) from exc
+            # Bounded: a hanging launch must release this lock with a clear
+            # error, never wedge ensure()/close() behind it. A launch that
+            # times out is retried once: the first start after the machine
+            # restarts runs with a cold page cache and can exceed the budget
+            # while the retry (warm cache) starts fine. A binary that truly
+            # hangs times out again, so the total wait stays bounded at
+            # LAUNCH_ATTEMPTS x the budget. Only timeouts retry — any other
+            # launch failure fails at once, as before.
+            last_timeout: asyncio.TimeoutError | None = None
+            for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+                try:
+                    self._pw, self._browser = await asyncio.wait_for(
+                        self._start(), timeout=self.launch_timeout_seconds)
+                    break
+                except asyncio.TimeoutError as exc:
+                    last_timeout = exc
+                    _log_browser_error(
+                        f"Chromium launch timed out (attempt {attempt}/{LAUNCH_ATTEMPTS})", exc)
+                except Exception as exc:
+                    _log_browser_error("could not start Chromium (install: pip install -e .[browser] "
+                                       "then playwright install --with-deps chromium; or set "
+                                       "KITE_BROWSER_EXECUTABLE=<path to an existing Chromium>; "
+                                       "fallbacks searched: Playwright Chromium, puppeteer cache, "
+                                       "PATH chromium)", exc)
+                    self.error = ("Không bật được Chromium trên máy Kite — kiểm tra cài đặt trình duyệt "
+                                  "của Kite rồi thử lại (chi tiết trong nhật ký máy Kite)")
+                    raise RuntimeError(self.error) from exc
+            else:
+                self.error = (f"Không bật được Chromium trên máy Kite: đã thử khởi động "
+                              f"{LAUNCH_ATTEMPTS} lần, mỗi lần quá "
+                              f"{self.launch_timeout_seconds:g} giây không khởi động được — "
+                              "kiểm tra cài đặt trình duyệt của Kite rồi thử lại "
+                              "(chi tiết trong nhật ký máy Kite)")
+                raise RuntimeError(self.error) from last_timeout
             width, height = self.viewport
-            self.context = await self._browser.new_context(
-                viewport={"width": width, "height": height}, storage_state=self.vault.load(), locale="en-US",
-                service_workers="block")
-            await self.context.route("**/*", self._guard)
-            self.page = await self.context.new_page()
-            self.page.on("framenavigated", self._navigated)
-            self.page.on("popup", self._popup)
+            try:
+                self.context = await self._browser.new_context(
+                    viewport={"width": width, "height": height}, storage_state=self.vault.load(), locale="en-US",
+                    service_workers="block")
+                await self.context.route("**/*", self._guard)
+                self.page = await self.context.new_page()
+                self.page.on("framenavigated", self._navigated)
+                self.page.on("popup", self._popup)
+                if self.viewers:
+                    await self._cast(True)
+            except Exception as exc:
+                # Chromium started but the browser could not be set up (the
+                # process died at once, a saved session Playwright refuses):
+                # stop the driver instead of leaking it behind a half-set
+                # state, and fail with the same clear sentence as a launch
+                # failure so the next ensure() retries from a clean slate.
+                _log_browser_error("could not set up the browser after launch", exc)
+                await _stop_playwright(self._pw)
+                self._pw = self._browser = self.context = self.page = self._cdp = None
+                self._casting = False
+                self.error = ("Không bật được Chromium trên máy Kite — kiểm tra cài đặt trình duyệt "
+                              "của Kite rồi thử lại (chi tiết trong nhật ký máy Kite)")
+                raise RuntimeError(self.error) from exc
             self.error = ""
-            if self.viewers:
-                await self._cast(True)
+            self._hidden = False       # a fresh browser is shown, not hidden
             return self.page
 
     async def close(self) -> None:
         """Stop the browser for real: save the session, then close Chromium. This is the only
         call that stops it; closing the window calls ``hide`` instead."""
         async with self.lock:
-            self.background = False
+            self._hidden = False
+            # A stopped browser carries no page error: the sign-in card must not
+            # keep showing the last navigation failure after the stop.
+            self.error = self.blocked = ""
+            self._target_url = ""
             if self.page is None:
+                self.url = self.title = ""
+                await self._broadcast_status()
                 return
             await self.save_state()
             await self._cast(False)
@@ -268,10 +734,7 @@ class KiteBrowser:
                     await closing.close()
                 except Exception:
                     pass
-            try:
-                await self._pw.stop()
-            except Exception:
-                pass
+            await _stop_playwright(self._pw)
             self._pw = self._browser = self.context = self.page = self._cdp = None
             self.url = self.title = ""
         await self._broadcast_status()
@@ -281,7 +744,7 @@ class KiteBrowser:
         saved Kaggle session keep running in the background, and the idle timer no longer
         closes it. A later viewer (or ``open``) shows the same page again."""
         async with self.lock:
-            self.background = True
+            self._hidden = True
             if self.page is not None:
                 await self._cast(False)
                 await self.save_state()
@@ -303,7 +766,7 @@ class KiteBrowser:
             try:
                 if self.page is None:
                     continue
-                if not self.viewers and not self.busy and not self.background \
+                if not self.viewers and not self.busy and not self._hidden \
                         and self.clock() - self.last_used >= self.idle_close_seconds:
                     await self.close()
                 else:
@@ -328,6 +791,13 @@ class KiteBrowser:
     def _navigated(self, frame) -> None:
         if self.page is None or frame != self.page.main_frame:
             return
+        if frame.url.startswith(("chrome-error://", "chrome://")):
+            # Chromium's own error page: the address bar keeps the address the
+            # owner asked for, never the browser-internal error URL.
+            self.url = self._target_url or self.url
+            self.title = ""
+            self._spawn(self._broadcast_status())
+            return
         self.url = frame.url
 
         async def refresh() -> None:
@@ -348,7 +818,13 @@ class KiteBrowser:
             except Exception:
                 pass
             if url and url != "about:blank" and self.allowed(url) and self.page is not None:
-                await self.page.goto(url, wait_until="domcontentloaded")
+                self._target_url = url
+                try:
+                    await self.page.goto(url, wait_until="domcontentloaded")
+                except Exception as exc:
+                    _log_browser_error(f"goto {url} failed", exc)
+                    self.error = friendly_open_error(exc)
+                    await self._broadcast_status()
 
         self._spawn(fold())
 
@@ -406,6 +882,7 @@ class KiteBrowser:
         viewer = Viewer(send)
         viewer.task = asyncio.ensure_future(viewer.pump())
         self.viewers.add(viewer)
+        self._hidden = False           # someone is watching again: no longer background
         self.last_used = self.clock()
         viewer.offer("status", json.dumps(self.status(), ensure_ascii=False))
         if self.page is not None:
@@ -422,22 +899,53 @@ class KiteBrowser:
 
     # ------------------------------------------------------------------ actions
     async def open(self, url: str) -> dict[str, Any]:
+        if len(url) > 2000:
+            raise ValueError("địa chỉ quá dài (tối đa 2000 ký tự)")
         if not self.allowed(url):
+            # Record the refusal in status like _guard does for an in-page
+            # blocked navigation: the page reads status.blocked to show
+            # "Đã chặn trang ngoài kaggle.com: …" and to pull its
+            # optimistic tab back to the page still on screen. Raising
+            # alone stranded the tab on the refused address (the keyword
+            # search URL) with no readable reason.
+            self.blocked = url[:200]
+            await self._broadcast_status()
             raise ValueError("trình duyệt Kite chỉ mở trang kaggle.com")
-        page = await self.ensure()
-        self.last_used = self.clock()
-        self.blocked = ""
-        try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=90_000)
-        except Exception as exc:                  # a slow page is still shown; the owner sees it
-            self.error = f"{type(exc).__name__}: {exc}"[:200]
-        await self.save_state()
-        await self._broadcast_status()
-        return self.status()
+        # One navigation at a time: two opens racing on the same page (the
+        # page mounting twice, a double retry) make Chromium interrupt the
+        # first goto, and the loser would leave a navigation error on a
+        # page that loaded fine. Serialized, the second open simply lands
+        # on the same page again.
+        async with self._open_lock:
+            page = await self.ensure()
+            self.last_used = self.clock()
+            self.blocked = ""
+            self.error = ""
+            self._target_url = url
+            self.url = url                 # the address bar shows the target while it loads (and if it fails)
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+            except Exception as exc:                  # a slow page is still shown; the owner sees it
+                _log_browser_error(f"goto {url} failed", exc)
+                # A stop that landed mid-navigation already cleared the
+                # error for the stopped browser; do not resurrect one.
+                if self.page is not None:
+                    self.error = friendly_open_error(exc)
+            else:
+                self.error = ""            # the page loaded: no stale error survives it
+            # An explicit open shows the browser again: a hide that raced
+            # ahead of this open must not leave a watched screen frozen
+            # with the screencast off.
+            self._hidden = False
+            if self.viewers:
+                await self._cast(True)
+            await self.save_state()
+            await self._broadcast_status()
+            return self.status()
 
     async def open_worker(self, worker: str) -> dict[str, Any]:
         if worker not in self.kernels:
-            raise ValueError(f"worker {worker} chưa có notebook (kite worker autostart {worker} --kernel ...)")
+            raise ValueError(f"worker {worker} chưa có notebook — cấu hình tự bật cho worker này ở trang Worker")
         return await self.open(self.editor(self.kernels[worker]))
 
     async def save_version(self, kernel: str, *, step_seconds: float = 60.0) -> dict[str, Any]:
@@ -510,12 +1018,36 @@ class KiteBrowser:
                 if worker in self.kernels:
                     set_auto_click(self.state_dir, worker, bool(message.get("on")))
                     await self._broadcast_status()
+            elif kind == "resize":
+                await self._resize(message.get("h"))
             elif self.page is not None:
                 await self._input(kind, message)
         except ValueError as exc:
             self._note(viewer, str(exc))
         except Exception as exc:
-            self._note(viewer, f"lỗi: {type(exc).__name__}: {exc}"[:300])
+            _log_browser_error(f"command {kind} failed", exc)
+            self._note(viewer, "Có lỗi khi điều khiển trình duyệt Kite — thử lại; "
+                               "chi tiết trong nhật ký máy Kite")
+
+    async def _resize(self, raw_height: Any) -> None:
+        """Fit the remote viewport height to the owner's frame aspect (width
+        stays 1280) so the page fills the frame like the demo, instead of a
+        fixed 1280x800 leaving a black band. Height is clamped; a resize to
+        the current height is a no-op. The screencast restarts so frames
+        carry the new height."""
+        if self.page is None:
+            return
+        if isinstance(raw_height, bool) or not isinstance(raw_height, (int, float)):
+            return
+        height = max(400, min(2000, int(raw_height)))
+        width, current = self.viewport
+        if height == current:
+            return
+        await self.page.set_viewport_size({"width": width, "height": height})
+        self.viewport = (width, height)
+        if self._casting:
+            await self._cast(False)
+            await self._cast(True)
 
     async def _input(self, kind: Any, message: dict) -> None:
         page = self.page
@@ -530,7 +1062,7 @@ class KiteBrowser:
         if kind == "mouse":
             action = message.get("a")
             button = message.get("b") if message.get("b") in BUTTONS else "left"
-            count = int(number("c", 3)) or 1
+            count = max(1, int(number("c", 3)))   # a click count is never negative
             if action == "move":
                 await page.mouse.move(x, y)
             elif action == "down":
@@ -575,7 +1107,11 @@ def add_routes(app, browser: KiteBrowser, local_only: Callable[[Any], None]) -> 
 
     async def socket(request: web.Request) -> web.StreamResponse:
         local_only(request)               # a browser always sends Origin on a WebSocket: other sites fail here
-        if not hmac.compare_digest(request.query.get("k", ""), browser.token):
+        # Compare as bytes: a query value with non-ASCII characters is a
+        # str compare_digest rejects with TypeError — a wrong token is a
+        # 403, never a 500.
+        if not hmac.compare_digest(request.query.get("k", "").encode("utf-8", "surrogatepass"),
+                                   browser.token.encode("utf-8", "surrogatepass")):
             raise web.HTTPForbidden(text="open /kite/browser first")
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1 << 20)
         await ws.prepare(request)
@@ -602,9 +1138,18 @@ def add_routes(app, browser: KiteBrowser, local_only: Callable[[Any], None]) -> 
         local_only(request)
         try:
             body = await request.json() if request.can_read_body else {}
-        except json.JSONDecodeError:
-            body = {}
-        body = body if isinstance(body, dict) else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # A garbled body must not silently open kaggle.com (A4, Pha 4):
+            # every other gateway route answers 400 here, and the web/CLI
+            # callers of this route always send a JSON object (or no body).
+            return web.json_response({"error": "body must be JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        for flag in ("hide", "stop", "close", "forget"):
+            if flag in body and not isinstance(body[flag], bool):
+                # A truthy string ("false") must never hide/stop/forget:
+                # the flags are booleans, everything else is a garbled call.
+                return web.json_response({"error": f"{flag} must be true or false"}, status=400)
         try:
             if body.get("hide"):
                 return web.json_response(await browser.hide())
@@ -665,9 +1210,11 @@ ws.onmessage = e => {
     $('where').textContent = m.open ? ((m.busy ? '[Kite đang bấm] ' : '') + (m.title || '') + ' — ' + (m.url || ''))
                                     : 'Trình duyệt Kite đang tắt: bấm "Mở notebook"';
     if (m.blocked) $('note').textContent = 'Đã chặn trang ngoài kaggle.com: ' + m.blocked;
-    if (m.error) $('note').textContent = m.error;
+    else if (m.error) $('note').textContent = m.error;
+    else if (!m.open) $('note').textContent = 'Đăng nhập Kaggle bằng email và mật khẩu. Bật worker: Save Version → Save & Run All → Save.';
     const keep = $('worker').value; workers = m.workers || [];
-    $('worker').innerHTML = workers.map(w => `<option value="${w.id}">${w.id}</option>`).join('');
+    const sel = $('worker'); sel.textContent = '';
+    workers.forEach(w => { const o = document.createElement('option'); o.value = w.id; o.textContent = w.id; sel.appendChild(o); });
     if (keep) $('worker').value = keep;
     syncAuto();
     if (!m.open) { g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height); }

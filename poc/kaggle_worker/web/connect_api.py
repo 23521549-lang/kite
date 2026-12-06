@@ -11,6 +11,16 @@ còn thiếu cho trang Connect:
   (lệnh chạy, đường dẫn mã nguồn, địa chỉ, package/version, lệnh server,
   scanner) thì vô hiệu lần quét (``last_scan=None``, ``enabled=False``) và
   cổng Bật (``engine.can_enable`` + ``scan_fingerprint``) bắt quét lại.
+  PUT MCP nhận thêm ``kind`` để đổi loại tại chỗ (vd mục ``npx`` dạng
+  source chuyển sang package, không phải xóa + thêm lại): config bị kiểm
+  theo luật của kind đích, khóa mã-chạy của kind cũ bị gỡ khỏi config,
+  và đổi kind luôn vô hiệu lần quét + tắt mục như đổi mã chạy (``kind``
+  nằm trong ``config_fingerprint``). Rời kind remote thì token
+  Authorization đã niêm phong bị gỡ cùng cờ ``has_auth``.
+  Riêng biến môi trường MCP là secret niêm phong (F1): response không bao
+  giờ chứa giá trị env (chỉ ``env_keys``); PUT gộp ``config.env`` lên env
+  cũ — giá trị rỗng = giữ nguyên, chỉ giá trị khác rỗng mới thay — và sửa
+  env riêng không vô hiệu lần quét cũ.
 * ``POST /api/connect/skills/upload`` — nhận file ``.md``/``.zip``, trích tên/
   mô tả/phiên bản từ nội dung (frontmatter YAML hoặc tiêu đề H1/đoạn đầu),
   lưu vào ``<state_dir>/connect/skills/<id>/`` rồi QUÉT NGAY bằng bộ quét
@@ -91,13 +101,17 @@ CI/EC2, xem báo cáo cuối lane.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import io
 import re
+import shutil
+import stat
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
@@ -105,8 +119,9 @@ from pydantic import BaseModel, Field
 
 from .. import connect as engine
 from ..config import resolve_secret
-from .connect import PLATFORM_CATALOGUE, _platform_status
-from .connect_store import ConnectStore, ConnectStoreError, _SECRET_CONFIG_KEYS
+from .connect import (PLATFORM_CATALOGUE, _clean_mcp_source_path, _clean_skill_source_path,
+                      _platform_status)
+from .connect_store import ConnectStore, ConnectStoreError
 from .workers import write_secret
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -125,8 +140,30 @@ PLATFORM_CHECK_URLS = {
 _CATALOGUE_IDS = {entry["id"] for entry in PLATFORM_CATALOGUE}
 
 
+# Khóa config quyết định mã chạy theo từng kind MCP: khi PUT đổi kind,
+# khóa quét của config cũ chỉ sống sót khi thuộc cả hai kind (local<->
+# source dùng chung command/path) để mục không mang lệnh/path/package
+# của loại cũ sang loại mới — trường bắt buộc của kind mới vì thế phải
+# đến từ payload (thiếu thì ``_validate_mcp_config`` trả 400).
+# ``_MCP_SCANNED_CONFIG_KEYS`` khớp ``engine._SCANNED_CONFIG_KEYS`` (các
+# khóa fingerprint quét băm); khóa ngoài tập này (vd ``env`` đã tách
+# riêng) không bị gỡ khi đổi kind.
+_MCP_KIND_CONFIG_KEYS = {
+    "local": {"command", "path"},
+    "source": {"command", "path"},
+    "package": {"package", "version", "ecosystem", "registry", "server_command"},
+    "remote": {"url"},
+}
+_MCP_SCANNED_CONFIG_KEYS = frozenset(
+    {"command", "path", "url", "package", "version", "ecosystem",
+     "registry", "server_command", "scanner"})
+
+
 class McpUpdateIn(BaseModel):
     name: str | None = Field(default=None, max_length=80)
+    # Đổi loại MCP tại chỗ (local|source|package|remote); vắng mặt = giữ
+    # kind cũ. Kind lạ bị route trả 400, không lưu gì.
+    kind: str | None = Field(default=None, max_length=20)
     config: dict | None = None
     auth_secret: str | None = Field(default=None, max_length=1000)
 
@@ -181,17 +218,30 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
         return tool
 
     def _validate_mcp_config(kind: str, config: dict) -> None:
-        """Cùng luật với route thêm MCP (web/connect.py): local/source cần
-        command, package cần spec ghim + registry chính thức, remote cần https."""
+        """Cùng luật với route thêm MCP (web/connect.py), áp trên kind đích
+        (PUT có thể đổi kind): local/source cần command và path mã nguồn
+        (nếu khai) phải là thư mục thật, không phải thư mục hệ thống, và
+        được lưu dạng tuyệt đối (path tương đối quy theo state dir — xem
+        ``_clean_mcp_source_path``), package cần spec ghim + registry
+        chính thức, remote cần https. Path rỗng = gỡ path (mục quay về
+        không khai path, quét sẽ fail source-missing)."""
         if kind in ("local", "source"):
             command = config.get("command")
-            if not command or not all(isinstance(p, str) and p for p in command):
+            if (not isinstance(command, list) or not command
+                    or not all(isinstance(p, str) and p for p in command)):
                 raise HTTPException(400, "MCP local cần config.command là danh sách lệnh")
+            _clean_mcp_source_path(config, ctx.state_dir)
         elif kind == "package":
             ecosystem = config.get("ecosystem", "npm")
+            if isinstance(ecosystem, str):
+                ecosystem = ecosystem.strip().lower()
             registry = config.get("registry") or (
                 engine.OFFICIAL_NPM_REGISTRY if ecosystem == "npm"
                 else engine.OFFICIAL_PYPI_REGISTRY)
+            # Lưu ecosystem đã chuẩn hóa tường minh (npm|pypi): config
+            # không còn phụ thuộc mặc định "npm" ở các tầng đọc sau, và
+            # mục PyPI (uvx) đọc lại đúng ecosystem của nó.
+            config["ecosystem"] = ecosystem
             config["registry"] = registry
             try:
                 engine.validate_package_spec(ecosystem, config.get("package", ""),
@@ -200,8 +250,27 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
                 raise HTTPException(400, str(exc)) from exc
         elif kind == "remote":
             url = config.get("url", "")
-            if not isinstance(url, str) or not url.startswith("https://"):
+            if not isinstance(url, str) or not url.strip():
                 raise HTTPException(400, "remote MCP phải dùng https://")
+            cleaned = url.strip()
+            if any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+                raise HTTPException(400, "địa chỉ remote MCP không hợp lệ")
+            from urllib.parse import urlsplit
+
+            try:
+                parts = urlsplit(cleaned)
+                _ = parts.port
+            except ValueError:
+                raise HTTPException(400, "địa chỉ remote MCP không hợp lệ") from None
+            if parts.scheme != "https":
+                raise HTTPException(400, "remote MCP phải dùng https://")
+            if parts.username or parts.password or "@" in parts.netloc:
+                raise HTTPException(
+                    400, "địa chỉ remote MCP không được nhúng credential "
+                         "(dùng auth_secret riêng)")
+            if not parts.hostname:
+                raise HTTPException(400, "địa chỉ remote MCP không hợp lệ")
+            config["url"] = cleaned
         else:
             raise HTTPException(400, f"kind MCP không hỗ trợ: {kind!r}")
 
@@ -210,13 +279,13 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
     async def get_mcp(tool_id: str, request: Request):
         auth(request)
         adopt()
-        return engine.public_tool(get_tool("mcp", tool_id))
+        return engine.public_tool(get_tool("mcp", tool_id), ctx.state_dir)
 
     @router.get("/skills/{tool_id}")
     async def get_skill(tool_id: str, request: Request):
         auth(request)
         adopt()
-        return engine.public_tool(get_tool("skills", tool_id))
+        return engine.public_tool(get_tool("skills", tool_id), ctx.state_dir)
 
     # ------------------------------------------------------------------ sửa MCP / skill
     @router.put("/mcp/{tool_id}")
@@ -226,20 +295,109 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
         row = store.get_mcp(tool_id)
         if row is None:
             raise HTTPException(404, f"không có tool {tool_id}")
-        before = engine.config_fingerprint(get_tool("mcp", tool_id))
+        current_tool = get_tool("mcp", tool_id)
+        before = engine.config_fingerprint(current_tool)
+        # Nội dung mã nguồn đã đổi (hoặc thư mục đã mất) sau lần quét đạt
+        # gần nhất: lần quét cũ không còn bao mã hiện tại — PUT này (kể cả
+        # chỉ đổi tên) phải vô hiệu lần quét + tắt mục như một lần đổi mã,
+        # không để mục vẫn "đã bật" trên mã chưa quét.
+        stale_code = engine.code_hash_stale(current_tool, ctx.state_dir)
+        # F2: PUT đổi được kind tại chỗ (mục npx dạng source chuyển sang
+        # package thay vì xóa + thêm lại). Kind vắng mặt = giữ kind cũ;
+        # kind lạ = 400 ngay, không lưu gì.
+        new_kind = row["kind"]
+        if body.kind is not None:
+            new_kind = body.kind.strip()
+            if new_kind not in _MCP_KIND_CONFIG_KEYS:
+                raise HTTPException(400, f"kind MCP không hỗ trợ: {body.kind!r}")
+        kind_changed = new_kind != row["kind"]
         name = row["name"]
-        config = {k: v for k, v in row["config"].items() if k not in _SECRET_CONFIG_KEYS}
+        config = engine.strip_secret_keys(dict(row["config"]))
         if body.name is not None:
             name = body.name.strip()
             if not name:
                 raise HTTPException(400, "cần tên cho MCP")
+        env_updates = None
+        if kind_changed:
+            # Gỡ khóa mã-chạy của kind cũ khỏi config nền: khóa quét chỉ
+            # sống sót khi thuộc cả kind cũ lẫn kind mới (local<->source
+            # dùng chung command/path) — trường bắt buộc của kind mới
+            # phải đến từ payload, thiếu thì validate dưới trả 400 thay
+            # vì lặng lẽ dùng lại lệnh/version của loại cũ.
+            shared = (_MCP_KIND_CONFIG_KEYS.get(row["kind"], set())
+                      & _MCP_KIND_CONFIG_KEYS[new_kind])
+            config = {k: v for k, v in config.items()
+                      if k not in _MCP_SCANNED_CONFIG_KEYS or k in shared}
         if body.config is not None:
             config = {**config, **dict(body.config)}
-            config = {k: v for k, v in config.items() if k not in _SECRET_CONFIG_KEYS}
-            _validate_mcp_config(row["kind"], config)
+            config = engine.strip_secret_keys(config)
+            if kind_changed:
+                # Khóa quét lạc trong payload (không thuộc kind đích)
+                # cũng bị gỡ để config đích chỉ chứa khóa của kind mới.
+                keep = _MCP_KIND_CONFIG_KEYS[new_kind]
+                config = {k: v for k, v in config.items()
+                          if k not in _MCP_SCANNED_CONFIG_KEYS or k in keep}
+        if new_kind in ("package", "remote"):
+            # Chuẩn hóa path lạc (cùng luật route thêm): ``path`` chỉ có
+            # nghĩa với MCP local/source; package/remote bỏ qua path gửi
+            # kèm (form có thể gửi path cũ khi đổi kind) và gỡ path lạc
+            # đã lưu từ trước, để path không lọt vào fingerprint gây
+            # quét lại oan. Gỡ trước khi so fingerprint bên dưới nên gửi
+            # path lạc lên mục sạch không tính là mã đã đổi.
+            config.pop("path", None)
+        if body.config is not None or kind_changed:
+            if (new_kind == "package" and isinstance(body.config, dict)
+                    and "ecosystem" in body.config and "registry" not in body.config):
+                # Đổi ecosystem mà không gửi registry: registry trong
+                # config gộp là của ecosystem cũ — bỏ để validate suy
+                # lại registry chính thức của ecosystem mới (npm<->pypi
+                # chọn được). Registry gửi tường minh thì giữ nguyên và
+                # bị kiểm như cũ (registry lạ vẫn 400).
+                config.pop("registry", None)
+            _validate_mcp_config(new_kind, config)
+            if isinstance(config.get("env"), dict):
+                # Tách env ra khỏi config: env không gộp kiểu thay-thế mà
+                # gộp kiểu niêm phong (xem dưới) — và ``upsert_mcp`` cũng
+                # không lưu ``env`` trong config nữa.
+                env_updates = config.pop("env")
+        # F1 — env là secret niêm phong như auth header: FE chỉ gửi giá trị
+        # MỚI (ô trống = giữ nguyên, như mẫu "để trống = giữ nguyên" của
+        # Header Authorization). Gộp cập nhật lên env cũ thay vì thay thế:
+        # giá trị rỗng/None hoặc key vắng mặt đều giữ nguyên giá trị cũ;
+        # chỉ giá trị khác rỗng mới thay; key mới với giá trị rỗng thì
+        # không tạo biến rỗng. Env quyết định mã chạy như command
+        # (LD_PRELOAD/PYTHONPATH/NODE_OPTIONS...) nên sửa env — thêm biến
+        # hay đổi giá trị — cũng vô hiệu lần quét cũ và tắt mục như sửa
+        # command: fingerprint chứa TÊN biến (không chứa giá trị niêm
+        # phong), và handler này so env đã gộp với env cũ để bắt cả đổi
+        # giá trị cùng tên.
+        old_env = dict(row["env"])
+        legacy_env = row["config"].get("env")
+        if isinstance(legacy_env, dict):
+            old_env.update({str(k): v for k, v in legacy_env.items()})
+        new_env = dict(old_env)
+        if env_updates is not None:
+            for key, value in env_updates.items():
+                key = str(key)
+                if value is None or (isinstance(value, str) and value == ""):
+                    continue  # giữ nguyên (key cũ còn, key mới không tạo)
+                new_env[key] = value if isinstance(value, str) else str(value)
+        # Đổi host remote (cùng kind, không gửi token mới): token đã niêm
+        # phong thuộc về endpoint cũ — không mang sang host mới. Cùng host
+        # đổi path thì giữ token ("để trống = giữ nguyên" vẫn đúng trong
+        # cùng một endpoint); gửi auth_secret mới thì token mới thay thế
+        # cho đúng host mới nên không gỡ.
+        token_dropped = False
+        if new_kind == "remote" and row["kind"] == "remote" and not body.auth_secret:
+            old_host = _url_host(row["config"].get("url"))
+            new_host = _url_host(config.get("url"))
+            token_dropped = new_host is not None and old_host != new_host
         overrides = None
+        if body.auth_secret and not body.auth_secret.strip():
+            raise HTTPException(
+                400, "auth_secret trống — bỏ trống hẳn hoặc nhập token thật")
         if body.auth_secret:
-            if row["kind"] != "remote":
+            if new_kind != "remote":
                 raise HTTPException(400, "auth_secret chỉ dùng cho remote MCP")
             write_secret(engine.secret_path(ctx.state_dir, tool_id), body.auth_secret,
                          sealer=ctx.sealer)
@@ -247,23 +405,43 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
                                            "updated_at": engine.utcnow_iso()}}}
         else:
             overrides = {"mcp": {tool_id: {"updated_at": engine.utcnow_iso()}}}
-        changed = (engine.config_fingerprint({"kind": row["kind"], "config": config})
-                   != before)
+            if (kind_changed and row["kind"] == "remote") or token_dropped:
+                # Rời kind remote, hoặc đổi host remote: token Authorization
+                # đã niêm phong thuộc về endpoint cũ — cờ has_auth tắt ở
+                # gương và file secret bị gỡ sau khi upsert thành công
+                # (dưới), để token không lặng lẽ áp sang endpoint khác.
+                overrides["mcp"][tool_id]["has_auth"] = False
+        # ``kind`` nằm trong fingerprint nên đổi kind luôn tính là mã đã
+        # đổi, kể cả local<->source cùng lệnh chạy. Mã nguồn đổi nội dung
+        # ngoài API (stale_code) cũng tính là mã đã đổi. Env đã gộp khác
+        # env cũ (thêm biến hoặc đổi giá trị) cũng là mã đã đổi — env
+        # nằm ngoài ``config`` ở đây nên phải đưa vào fingerprint tường
+        # minh, không thì mục có env sẽ reset oan mỗi PUT.
+        changed = (engine.config_fingerprint(
+                       {"kind": new_kind, "config": config, "env": new_env})
+                   != before or stale_code or new_env != old_env)
         if changed:
             # Mã chạy đã đổi: lần quét cũ hết hiệu lực — xóa khỏi store để
             # gương cũng mất last_scan + scan_fingerprint, cổng Bật bắt quét lại.
             store.clear_scans("mcp", tool_id)
         try:
-            store.upsert_mcp(name, row["kind"], config, item_id=tool_id,
-                             env=dict(row["env"]), tools=list(row["tools"]),
+            store.upsert_mcp(name, new_kind, config, item_id=tool_id,
+                             env=new_env, tools=list(row["tools"]),
                              connection_status=row["connection_status"],
                              enabled=False if changed else bool(row["enabled"]))
         except ConnectStoreError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if (kind_changed and row["kind"] == "remote") or token_dropped:
+            try:
+                engine.secret_path(ctx.state_dir, tool_id).unlink()
+            except OSError:
+                pass
         updated = engine.find_tool(sync(overrides=overrides), "mcp", tool_id)
         audit(session, "connect.mcp.update", tool_id,
-              {"rescan_required": changed, "name": name})
-        return engine.public_tool(updated)
+              {"rescan_required": changed, "name": name,
+               "kind": new_kind, "kind_changed": kind_changed,
+               "token_dropped": token_dropped})
+        return engine.public_tool(updated, ctx.state_dir)
 
     @router.put("/skills/{tool_id}")
     async def update_skill(tool_id: str, body: SkillUpdateIn, request: Request):
@@ -274,6 +452,9 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
             raise HTTPException(404, f"không có tool {tool_id}")
         tool = get_tool("skills", tool_id)
         before = engine.config_fingerprint(tool)
+        # Nội dung skill đã đổi sau lần quét đạt: vô hiệu lần quét như đổi
+        # mã (xem PUT MCP) — đổi tên không giữ được lần quét cũ.
+        stale_code = engine.code_hash_stale(tool, ctx.state_dir)
         name = row["name"]
         path = row["source_path"]
         config = dict(tool.get("config", {}) or {})
@@ -282,14 +463,20 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
             if not name:
                 raise HTTPException(400, "cần tên cho skill")
         if body.path is not None:
-            path = body.path.strip()
-            if not path or not Path(path).is_dir():
-                raise HTTPException(400, f"skill path không phải thư mục: {path!r}")
+            path = _clean_skill_source_path(body.path, ctx.state_dir)
+            config["path"] = path
+        elif path.strip():
+            # Path đã lưu từ trước bản cứng hóa có thể là tương đối (theo
+            # cwd) hoặc thư mục hệ thống: chuẩn hóa như route thêm để PUT
+            # không giữ path mong manh — cùng stance với PUT MCP. Path
+            # rỗng (dữ liệu hỏng) giữ nguyên: quét sẽ fail skill-missing
+            # như trước, không chặn một lần đổi tên vì dữ liệu cũ.
+            path = _clean_skill_source_path(path, ctx.state_dir)
             config["path"] = path
         if body.scanner is not None:
             config["scanner"] = body.scanner.strip()
         changed = (engine.config_fingerprint({"kind": "skill", "config": config})
-                   != before)
+                   != before or stale_code)
         if changed:
             store.clear_scans("skill", tool_id)
         try:
@@ -302,7 +489,7 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
         updated = engine.find_tool(sync(overrides=overrides), "skills", tool_id)
         audit(session, "connect.skill.update", tool_id,
               {"rescan_required": changed, "name": name})
-        return engine.public_tool(updated)
+        return engine.public_tool(updated, ctx.state_dir)
 
     # ------------------------------------------------------------------ upload skill
     @router.post("/skills/upload")
@@ -312,7 +499,7 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
         suffix = Path(filename).suffix.lower()
         if suffix not in (".md", ".zip"):
             raise HTTPException(400, "chỉ nhận file skill .md hoặc .zip")
-        data = await file.read()
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
             raise HTTPException(400, f"file quá {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
         tool_id = engine.new_tool_id()
@@ -320,14 +507,19 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
         try:
             if suffix == ".md":
                 text = _decode_utf8(data, filename)
+                if not text.strip():
+                    raise HTTPException(
+                        400, "file skill rỗng — cần nội dung Markdown")
                 meta = _extract_skill_metadata(text, Path(filename).stem or "skill")
                 skill_dir.mkdir(parents=True)
                 (skill_dir / "SKILL.md").write_text(text, encoding="utf-8")
             else:
                 meta, text = _extract_zip_skill(data, skill_dir, filename)
         except HTTPException:
+            shutil.rmtree(skill_dir, ignore_errors=True)
             raise
         except (OSError, ValueError) as exc:
+            shutil.rmtree(skill_dir, ignore_errors=True)
             raise HTTPException(400, f"không đọc được file skill: {exc}") from exc
         config: dict = {"path": str(skill_dir), "scanner": engine.DEFAULT_SKILL_SCANNER,
                         "source": "upload", "filename": filename}
@@ -352,7 +544,7 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
         tool = get_tool("skills", tool_id)
         audit(session, "connect.skill.upload", tool_id,
               {"filename": filename, "verdict": report.verdict})
-        return {"tool": engine.public_tool(tool), "scan": report.to_dict()}
+        return {"tool": engine.public_tool(tool, ctx.state_dir), "scan": report.to_dict()}
 
     # ------------------------------------------------------------------ platforms tự thêm
     @router.get("/platforms/custom")
@@ -400,12 +592,14 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
     async def update_platform(platform_id: str, body: PlatformUpdateIn, request: Request):
         session = auth(request)
         adopt()
-        row = store.get_platform(platform_id)
-        if row is None:
-            raise HTTPException(404, f"không có platform {platform_id}")
+        # Catalogue platforms are read-only here whether or not a runtime
+        # row exists yet: 400 (wrong operation), never 404.
         if platform_id in _CATALOGUE_IDS:
             raise HTTPException(400, "platform catalogue (github/ntfy/drive/docs) "
                                      "không sửa ở đây — chỉ sửa platform tự thêm")
+        row = store.get_platform(platform_id)
+        if row is None:
+            raise HTTPException(404, f"không có platform {platform_id}")
         name, api_url = row["name"], row["api_url"]
         overrides: dict = {"platforms": {platform_id: {
             "updated_at": engine.utcnow_iso()}}}
@@ -431,11 +625,11 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
     async def delete_platform(platform_id: str, request: Request):
         session = auth(request)
         adopt()
+        if platform_id in _CATALOGUE_IDS:
+            raise HTTPException(400, "platform catalogue không xóa được")
         row = store.get_platform(platform_id)
         if row is None:
             raise HTTPException(404, f"không có platform {platform_id}")
-        if platform_id in _CATALOGUE_IDS:
-            raise HTTPException(400, "platform catalogue không xóa được")
         # Xóa row + lần quét + file key đã niêm phong; gương cũng rời mục này
         # (gương bỏ platform tự thêm không còn trong store).
         store.delete_platform(platform_id)
@@ -488,9 +682,48 @@ def build_connect_api_router(ctx, auth) -> APIRouter:
     return router
 
 
+def _url_host(url) -> tuple[str, int] | None:
+    """(hostname, effective port) of an https URL, or None when the URL
+    does not parse to a host. The remote-token rule compares this pair:
+    a token sealed for one host must never travel to another."""
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        port = parts.port or 443
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return (host.lower(), port)
+
+
 def _require_https_url(url: str) -> None:
-    if not isinstance(url, str) or not url.startswith("https://"):
+    """An https API URL with a host and no embedded credentials.
+
+    The stored URL is shown on the platform card and used for probing,
+    so a credential baked into it would be stored and echoed; the key
+    belongs in the sealed API-key file instead."""
+    if not isinstance(url, str) or not url.strip():
         raise HTTPException(400, "địa chỉ API phải dùng https://")
+    cleaned = url.strip()
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise HTTPException(400, "địa chỉ API không hợp lệ")
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(cleaned)
+        _ = parts.port
+    except ValueError:
+        raise HTTPException(400, "địa chỉ API không hợp lệ") from None
+    if parts.scheme != "https":
+        raise HTTPException(400, "địa chỉ API phải dùng https://")
+    if parts.username or parts.password or "@" in parts.netloc:
+        raise HTTPException(
+            400, "địa chỉ API không được nhúng credential (dùng API key riêng)")
+    if not parts.hostname:
+        raise HTTPException(400, "địa chỉ API không hợp lệ")
 
 
 def _catalogue_entry(platform_id: str) -> dict | None:
@@ -557,15 +790,16 @@ def _probe_api_url(url: str, *, timeout: int = PROBE_TIMEOUT_SECONDS) -> dict:
     (kể cả 401/404) đều tính là tới được — chứng tỏ máy chủ + TLS đều sống;
     chỉ lỗi mạng/TLS/timeout mới là không tới được. Không gửi secret nào."""
     started = time.monotonic()
-    request = urllib.request.Request(url, headers={"User-Agent": "Kite-connect/1.0"},
-                                     method="GET")
     try:
+        request = urllib.request.Request(url, headers={"User-Agent": "Kite-connect/1.0"},
+                                         method="GET")
         with urllib.request.urlopen(request, timeout=timeout) as response:
             status = response.status
             response.read(1024)  # chạm vào body để chắc response thật sự về
     except urllib.error.HTTPError as exc:
         status = exc.code  # máy chủ trả lời rồi (dù là lỗi HTTP) -> tới được
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError,
+            http.client.HTTPException) as exc:
         return {"ok": False, "status": None, "ms": round((time.monotonic() - started) * 1000),
                 "error": str(exc)[:300]}
     return {"ok": True, "status": status, "ms": round((time.monotonic() - started) * 1000)}
@@ -633,35 +867,77 @@ def _extract_skill_metadata(text: str, fallback_name: str) -> dict:
 
 
 def _extract_zip_skill(data: bytes, skill_dir: Path, filename: str) -> tuple[dict, str]:
-    """Giải nén skill .zip một cách an toàn (chặn zip-slip, giới hạn số file và
-    dung lượng) rồi trích metadata từ SKILL.md (hoặc file .md đầu tiên)."""
+    """Giải nén skill .zip một cách an toàn rồi trích metadata từ SKILL.md
+    (hoặc file .md đầu tiên).
+
+    Mọi member được kiểm TRƯỚC khi ghi file đầu tiên (zip-slip, symlink,
+    trần khai báo) nên zip hỏng bị từ chối nguyên vẹn, không để lại thư mục
+    dở dang. Việc ghi đếm byte thật theo stream (header khai gian nhỏ hơn
+    stream thật vẫn bị cắt đúng trần), và zip lỗi giữa chừng (CRC, stream
+    cụt) thành 400 có lý do thay vì 500 — cùng luật với giải nén bench
+    (``bench_api._extract_zip_safely``). Mọi thất bại đều dọn thư mục skill."""
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise HTTPException(400, f"file {filename!r} không phải zip hợp lệ: {exc}") from exc
-    members = [info for info in archive.infolist() if not info.is_dir()]
-    if not members:
-        raise HTTPException(400, f"zip {filename!r} không có file nào")
-    if len(members) > MAX_ZIP_FILES:
-        raise HTTPException(400, f"zip có hơn {MAX_ZIP_FILES} file — từ chối")
-    total = sum(info.file_size for info in members)
-    if total > MAX_SKILL_DIR_BYTES:
-        raise HTTPException(400, "skill giải nén quá 10 MB — từ chối")
-    md_names = [info.filename for info in members
-                if Path(info.filename).suffix.lower() == ".md"]
-    if not md_names:
-        raise HTTPException(400, "skill .zip phải có ít nhất một file .md")
-    skill_dir.mkdir(parents=True)
-    for info in members:
-        if info.file_size > MAX_ZIP_FILE_BYTES:
-            raise HTTPException(400, f"file {info.filename!r} trong zip quá 5 MB")
-        target = (skill_dir / info.filename).resolve()
-        if skill_dir.resolve() not in target.parents and target != skill_dir.resolve():
-            raise HTTPException(400, f"zip chứa đường dẫn thoát ra ngoài: {info.filename!r}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with archive.open(info) as source, target.open("wb") as dest:
-            dest.write(source.read())
+    with archive:
+        members = [info for info in archive.infolist() if not info.is_dir()]
+        if not members:
+            raise HTTPException(400, f"zip {filename!r} không có file nào")
+        if len(members) > MAX_ZIP_FILES:
+            raise HTTPException(400, f"zip có hơn {MAX_ZIP_FILES} file — từ chối")
+        total = sum(info.file_size for info in members)
+        if total > MAX_SKILL_DIR_BYTES:
+            raise HTTPException(400, "skill giải nén quá 10 MB — từ chối")
+        md_names = [info.filename for info in members
+                    if Path(info.filename).suffix.lower() == ".md"]
+        if not md_names:
+            raise HTTPException(400, "skill .zip phải có ít nhất một file .md")
+        root = skill_dir.resolve()
+        plan: list[tuple[zipfile.ZipInfo, Path]] = []
+        for info in members:
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise HTTPException(
+                    400, f"zip chứa symlink {info.filename!r}: symlink không được phép "
+                         "trong skill (gói file thật thay vì link)")
+            if info.file_size > MAX_ZIP_FILE_BYTES:
+                raise HTTPException(400, f"file {info.filename!r} trong zip quá 5 MB")
+            target = (skill_dir / info.filename).resolve()
+            if root not in target.parents and target != root:
+                raise HTTPException(
+                    400, f"zip chứa đường dẫn thoát ra ngoài: {info.filename!r}")
+            plan.append((info, target))
+        skill_dir.mkdir(parents=True)
+        try:
+            written_total = 0
+            for info, target in plan:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                written = 0
+                with archive.open(info) as source, target.open("wb") as dest:
+                    while True:
+                        chunk = source.read(1 << 20)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        written_total += len(chunk)
+                        if (written > MAX_ZIP_FILE_BYTES
+                                or written_total > MAX_SKILL_DIR_BYTES):
+                            raise HTTPException(
+                                400, f"file {info.filename!r} trong zip quá lớn khi "
+                                     "giải nén (kích thước thật vượt giới hạn)")
+                        dest.write(chunk)
+        except HTTPException:
+            shutil.rmtree(skill_dir, ignore_errors=True)
+            raise
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError,
+                zlib.error, EOFError, OSError) as exc:
+            shutil.rmtree(skill_dir, ignore_errors=True)
+            raise HTTPException(
+                400, f"file {filename!r} lỗi khi giải nén: {exc}") from exc
     main = "SKILL.md" if "SKILL.md" in md_names else sorted(md_names)[0]
     text = _decode_utf8((skill_dir / main).read_bytes(), main)
+    if not text.strip():
+        shutil.rmtree(skill_dir, ignore_errors=True)
+        raise HTTPException(400, f"file .md chính {main!r} trong zip rỗng")
     meta = _extract_skill_metadata(text, Path(filename).stem or "skill")
     return meta, text

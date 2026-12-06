@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import json
+import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -59,7 +61,11 @@ def append_jsonl(path: Path, record: dict, *, clock: Callable[[], float] = time.
     line = {"ts": round(clock(), 3), "at": iso(clock()), **record}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as stream:
+        # 0600 from creation and tightened on every append; O_NOFOLLOW so a
+        # symlinked journal file is refused instead of appended through.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as stream:
             stream.write(json.dumps(line, ensure_ascii=False, default=str) + "\n")
         return True
     except OSError as exc:
@@ -70,9 +76,13 @@ def append_jsonl(path: Path, record: dict, *, clock: Callable[[], float] = time.
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    """Every well-formed record of a JSONL file (missing file: empty list; broken lines are skipped)."""
+    """Every well-formed record of a JSONL file (missing file: empty list; broken lines are skipped).
+
+    Undecodable bytes are replaced, not raised: one corrupt byte must not
+    take down every page that reads the journal — the damaged line then
+    fails its JSON parse below and is skipped like any broken line (A8)."""
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     records = []
@@ -105,7 +115,19 @@ class Journal:
         if self.root is None:
             return []
         records = read_jsonl(self.path(name))
-        return [r for r in records if since is None or r.get("ts", 0) >= since]
+        if since is None:
+            return records
+        # Only a finite numeric ts can be compared with the window: a
+        # corrupt ts (string, list, NaN) used to raise TypeError here and
+        # 500 every since-filtered reader. A record without a usable ts
+        # is dropped, exactly as the old ``ts`` default of 0 dropped it
+        # for any positive window (A8, Pha 4).
+        def _in_window(record: dict) -> bool:
+            ts = record.get("ts", 0)
+            return (isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                    and math.isfinite(ts) and ts >= since)
+
+        return [r for r in records if _in_window(r)]
 
 
 # ---------------------------------------------------------------------- gateway records
@@ -163,6 +185,21 @@ def task_reason(run: dict) -> str:
     return "verified" if run.get("verified") else "done"
 
 
+def _num(value: Any) -> float:
+    """A journal numeric field as a float; anything else (a corrupt line's
+    string/list/bool/NaN) counts as 0 instead of crashing the reader (A7)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return float(value) if math.isfinite(value) else 0.0
+
+
+def _key(value: Any) -> Any:
+    """A Counter/set key from a journal field: hashable scalars pass
+    through, anything else (list/dict from a corrupt line) becomes its
+    short text form instead of raising TypeError (A7)."""
+    return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)[:80]
+
+
 def _avg(values: Iterable[float | None]) -> float | None:
     values = [v for v in values if isinstance(v, (int, float))]
     return round(sum(values) / len(values), 1) if values else None
@@ -174,7 +211,7 @@ def _p90(values: Iterable[float | None]) -> float | None:
 
 
 def _source(tag: str | None) -> str:
-    if not tag:
+    if not isinstance(tag, str) or not tag:
         return "untagged"
     if tag == "chat":
         return "chat"
@@ -187,11 +224,13 @@ def first_chat_waits(requests: list[dict]) -> dict:
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
-    chats = [r for r in requests if _source(r.get("tag")) == "chat" and isinstance(r.get("ts"), (int, float))]
+    chats = [r for r in requests if _source(r.get("tag")) == "chat"
+             and isinstance(r.get("ts"), (int, float)) and not isinstance(r.get("ts"), bool)
+             and math.isfinite(r["ts"])]
     first: dict[str, dict] = {}
     for request in sorted(chats, key=lambda r: r["ts"]):
         first.setdefault(datetime.fromtimestamp(request["ts"], ZoneInfo("Asia/Bangkok")).date().isoformat(), request)
-    waits = sorted(r.get("queue_s") or 0.0 for r in first.values())
+    waits = sorted(_num(r.get("queue_s")) for r in first.values())
     return {"days": len(waits), "median_s": waits[len(waits) // 2], "max_s": waits[-1]} if waits else {"days": 0}
 
 
@@ -214,13 +253,15 @@ def summarize(journal: Journal, *, since: float | None = None) -> dict:
                 "runs": len(items), "verified": sum(bool(r.get("verified")) for r in items),
                 "avg_seconds": _avg(r.get("seconds") for r in items),
                 "avg_fix_rounds": _avg(r.get("fix_rounds") for r in items),
-                "review": dict(Counter(r.get("review", "skipped") for r in items)),
+                "review": dict(Counter(_key(r.get("review", "skipped")) for r in items)),
             }
         return out
 
-    applied = {a.get("task_id") for a in actions if a.get("tool") == "apply_result" and a.get("ok")}
-    committed = {a.get("task_id") for a in actions if a.get("tool") == "commit_result" and a.get("ok")}
-    tool_errors = Counter(a.get("tool") for a in actions if not a.get("ok"))
+    applied = {a["task_id"] for a in actions
+               if a.get("tool") == "apply_result" and a.get("ok") and isinstance(a.get("task_id"), str)}
+    committed = {a["task_id"] for a in actions
+                 if a.get("tool") == "commit_result" and a.get("ok") and isinstance(a.get("task_id"), str)}
+    tool_errors = Counter(_key(a.get("tool")) for a in actions if not a.get("ok"))
     by_model: dict[str, list[dict]] = defaultdict(list)
     for request in requests:
         by_model[str(request.get("model"))].append(request)
@@ -230,25 +271,26 @@ def summarize(journal: Journal, *, since: float | None = None) -> dict:
             "runs": len(runs),
             "reasons": dict(Counter(task_reason(r) for r in runs)),
             "by_model": group("model"), "by_task_type": group("task_type"),
-            "applied": len(applied - {None}), "committed": len(committed - {None}),
-            "user_notes": dict(Counter(n.get("verdict") for n in notes)),
+            "applied": len(applied), "committed": len(committed),
+            "user_notes": dict(Counter(_key(n.get("verdict")) for n in notes)),
             "recent_failures": [
                 {"task_id": r.get("task_id"), "model": r.get("model"), "reason": task_reason(r), "at": r.get("at")}
                 for r in runs if task_reason(r) not in ("verified", "done")][-10:],
         },
         "autostart": launch_summary(launches),
         "spend": spend_summary(spend),
-        "lead_agent": {"tool_calls": dict(Counter(a.get("tool") for a in actions)),
+        "lead_agent": {"tool_calls": dict(Counter(_key(a.get("tool")) for a in actions)),
                        "tool_errors": dict(tool_errors)},
         "gateway": {
             "requests": len(requests),
             "first_chat_wait": first_chat_waits(requests),
             "by_source": dict(Counter(_source(r.get("tag")) for r in requests)),
-            "errors": dict(Counter(r.get("error", "?")[:80] for r in requests if r.get("outcome") != "ok")),
+            "errors": dict(Counter((r["error"][:80] if isinstance(r.get("error"), str) else "?")
+                                   for r in requests if r.get("outcome") != "ok")),
             "by_model": {model: {
                 "requests": len(items),
-                "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in items),
-                "completion_tokens": sum(r.get("completion_tokens") or 0 for r in items),
+                "prompt_tokens": sum(int(_num(r.get("prompt_tokens"))) for r in items),
+                "completion_tokens": sum(int(_num(r.get("completion_tokens"))) for r in items),
                 "avg_queue_s": _avg(r.get("queue_s") for r in items),
                 "avg_run_s": _avg(r.get("run_s") for r in items), "p90_run_s": _p90(r.get("run_s") for r in items),
                 "avg_prompt_tps": _avg(r.get("prompt_tps") for r in items),
@@ -265,13 +307,13 @@ def spend_summary(records: list[dict]) -> dict:
     for record in records:
         worker = str(record.get("worker"))
         entry = out.setdefault(worker, {"usd": 0.0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0})
-        entry["usd"] = round(entry["usd"] + float(record.get("usd") or 0), 6)
+        entry["usd"] = round(entry["usd"] + _num(record.get("usd")), 6)
         if record.get("kind") == "pod":       # hours a rented machine ran (pods.py), not a request
-            entry["hours"] = round(entry.get("hours", 0.0) + float(record.get("hours") or 0), 4)
+            entry["hours"] = round(entry.get("hours", 0.0) + _num(record.get("hours")), 4)
             continue
         entry["requests"] += 1
-        entry["prompt_tokens"] += int(record.get("prompt_tokens") or 0)
-        entry["completion_tokens"] += int(record.get("completion_tokens") or 0)
+        entry["prompt_tokens"] += int(_num(record.get("prompt_tokens")))
+        entry["completion_tokens"] += int(_num(record.get("completion_tokens")))
     return out
 
 
@@ -301,7 +343,7 @@ def launch_summary(records: list[dict]) -> dict:
             return {}
         return {"median_min": round(values[len(values) // 2], 1), "max_min": round(values[-1], 1)}
 
-    events = Counter(r.get("event") for r in records)
+    events = Counter(_key(r.get("event")) for r in records)
     return {
         "pushes": events.get("push", 0),
         # launch.warm: starts inside the owner's window, and days a low GPU quota held one back
@@ -333,28 +375,29 @@ def task_usage(journal: Journal, tag: str) -> dict:
 
     requests = [r for r in journal.read("gateway") if ours(r)]
     return {"model_requests": len(requests),
-            "gpu_seconds": round(sum(r.get("run_s") or 0 for r in requests), 1),
-            "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in requests),
-            "completion_tokens": sum(r.get("completion_tokens") or 0 for r in requests),
-            "cached_tokens": sum(r.get("cached_tokens") or 0 for r in requests),
-            "usd": round(sum(float(r.get("usd") or 0) for r in journal.read("spend") if ours(r)), 6)}
+            "gpu_seconds": round(sum(_num(r.get("run_s")) for r in requests), 1),
+            "prompt_tokens": sum(int(_num(r.get("prompt_tokens"))) for r in requests),
+            "completion_tokens": sum(int(_num(r.get("completion_tokens"))) for r in requests),
+            "cached_tokens": sum(int(_num(r.get("cached_tokens"))) for r in requests),
+            "usd": round(sum(_num(r.get("usd")) for r in journal.read("spend") if ours(r)), 6)}
 
 
 def show_task(journal: Journal, task_id: str, trace_path: Path | None) -> dict:
     """Everything recorded about one task: runs, step trace, model requests, lead-agent actions, notes."""
     requests = [r for r in journal.read("gateway") if r.get("tag") == task_id]
     actions = [a for a in journal.read("actions")
-               if a.get("task_id") == task_id or (a.get("args") or {}).get("task_id") == task_id]
+               if a.get("task_id") == task_id
+               or (a.get("args") if isinstance(a.get("args"), dict) else {}).get("task_id") == task_id]
     return {
         "task_id": task_id,
         "runs": [r for r in journal.read("tasks") if r.get("task_id") == task_id],
         "trace": read_jsonl(trace_path) if trace_path else [],
         "requests": {
             "count": len(requests),
-            "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in requests),
-            "completion_tokens": sum(r.get("completion_tokens") or 0 for r in requests),
-            "model_seconds": round(sum(r.get("run_s") or 0 for r in requests), 1),
-            "queue_seconds": round(sum(r.get("queue_s") or 0 for r in requests), 1),
+            "prompt_tokens": sum(int(_num(r.get("prompt_tokens"))) for r in requests),
+            "completion_tokens": sum(int(_num(r.get("completion_tokens"))) for r in requests),
+            "model_seconds": round(sum(_num(r.get("run_s")) for r in requests), 1),
+            "queue_seconds": round(sum(_num(r.get("queue_s")) for r in requests), 1),
             "errors": [r.get("error") for r in requests if r.get("outcome") != "ok"],
             "items": requests[-200:],
         },

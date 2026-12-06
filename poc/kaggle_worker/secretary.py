@@ -31,9 +31,11 @@ from __future__ import annotations
 
 from datetime import date, datetime, time as dtime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -117,7 +119,8 @@ def spend_for_bangkok_day(records: list[dict], day: date) -> tuple[float, dict[s
     for record in records or []:
         worker, usd, ts = record.get("worker"), record.get("usd"), record.get("ts")
         if not isinstance(worker, str) or not isinstance(usd, (int, float)) \
-                or not isinstance(ts, (int, float)) or isinstance(usd, bool) or isinstance(ts, bool):
+                or not isinstance(ts, (int, float)) or isinstance(usd, bool) or isinstance(ts, bool) \
+                or not math.isfinite(usd) or not math.isfinite(ts):
             continue
         if start <= float(ts) < end:
             by_worker[worker] = by_worker.get(worker, 0.0) + float(usd)
@@ -212,14 +215,26 @@ def reports_dir(state_dir: str | Path) -> Path:
     return secretary_dir(state_dir) / REPORTS_DIRNAME
 
 
+def _atomic_write_0600(path: Path, data: bytes) -> None:
+    """Replace ``path`` atomically at 0600 (unique mkstemp temp: a planted
+    ``<name>.tmp`` symlink is never written through)."""
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def save_report(state_dir: str | Path, day: date, markdown: str) -> Path:
-    """Write ``secretary/reports/YYYY-MM-DD.md`` atomically (.tmp + os.replace)."""
+    """Write ``secretary/reports/YYYY-MM-DD.md`` atomically (unique temp + os.replace, 0600)."""
     folder = reports_dir(state_dir)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{day.isoformat()}.md"
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(markdown, encoding="utf-8")
-    os.replace(temp, path)
+    _atomic_write_0600(path, markdown.encode("utf-8"))
     return path
 
 
@@ -242,7 +257,9 @@ def list_reports(state_dir: str | Path) -> list[dict]:
         if day is None:
             continue
         try:
-            title = report_title(path.read_text(encoding="utf-8"), day)
+            # errors="replace": một file báo cáo hỏng UTF-8 không được
+            # làm hỏng cả danh sách báo cáo (A6/D1).
+            title = report_title(path.read_text(encoding="utf-8", errors="replace"), day)
         except OSError:
             continue
         out.append({"date": day.isoformat(), "title": title})
@@ -255,7 +272,8 @@ def load_report(state_dir: str | Path, day: str | date) -> str | None:
     if parsed is None:
         return None
     try:
-        return (reports_dir(state_dir) / f"{parsed.isoformat()}.md").read_text(encoding="utf-8")
+        return (reports_dir(state_dir) / f"{parsed.isoformat()}.md").read_text(
+            encoding="utf-8", errors="replace")
     except OSError:
         return None
 
@@ -351,11 +369,8 @@ def save_secretary_session_id(state_dir: str | Path, session_id: str) -> Path:
     folder = secretary_dir(state_dir)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / SESSION_FILENAME
-    temp = path.with_name(path.name + ".tmp")
-    with open(temp, "w", encoding="utf-8") as stream:
-        json.dump({"session_id": session_id, "name": SECRETARY_SESSION_NAME}, stream,
-                  ensure_ascii=False)
-    os.replace(temp, path)
+    _atomic_write_0600(path, json.dumps(
+        {"session_id": session_id, "name": SECRETARY_SESSION_NAME}, ensure_ascii=False).encode("utf-8"))
     return path
 
 

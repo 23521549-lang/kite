@@ -50,8 +50,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError, NoSuchTableError, SQLAlchemyError
 
 # The web schema's own version stays 2 in db.py; this module owns version 3
 # (the two environment columns). If db.py ever gains its own v3, the two
@@ -73,6 +73,8 @@ __all__ = [
     "ensure_environments_schema",
     "rollback_environments_migration",
     "validate_environment_name",
+    "ensure_environment_name_free",
+    "public_url",
     "validate_clone_url",
     "reserve_clone_dir",
     "managed_clone_parent",
@@ -109,10 +111,14 @@ _V3_COLUMNS = (
 )
 
 
-def _repo_columns(engine) -> set[str]:
-    with engine.connect() as conn:
-        rows = conn.execute(text("PRAGMA table_info(repos)")).fetchall()
-    return {row[1] for row in rows}
+def _repo_columns(bind) -> set[str]:
+    """Column names of ``repos`` on either dialect (``PRAGMA table_info`` is
+    SQLite-only syntax; the stack runs the web on Postgres). ``bind`` is an
+    engine or a connection. A missing table reads as no columns."""
+    try:
+        return {column["name"] for column in inspect(bind).get_columns("repos")}
+    except NoSuchTableError:
+        return set()
 
 
 def _schema_version(engine) -> int | None:
@@ -141,8 +147,7 @@ def apply_environments_migration(engine) -> int:
     if version > ENVIRONMENTS_SCHEMA_VERSION:
         raise RuntimeError(f"schema web đang ở v{version}, mới hơn migration v3 của module này")
     with engine.begin() as conn:
-        existing = {row[1] for row in
-                    conn.execute(text("PRAGMA table_info(repos)")).fetchall()}
+        existing = _repo_columns(conn)
         for name, ddl in _V3_COLUMNS:
             if name not in existing:
                 conn.execute(text(f"ALTER TABLE repos ADD COLUMN {name} {ddl}"))
@@ -169,22 +174,22 @@ def rollback_environments_migration(engine) -> int:
     columns are untouched, and the dropped columns' content is derivable
     (``status`` defaults to ``'ready'``; ``clone_dir`` is the
     ``<state>/envs/clone-*/repo`` parent of the row's ``path`` when the path
-    matches that shape, empty otherwise). Still: back the SQLite file up
-    before rolling back, like before any migration. Needs SQLite >= 3.35
-    (``DROP COLUMN``); the runtime here is 3.45.
+    matches that shape, empty otherwise). Still: back the database up
+    before rolling back, like before any migration. On SQLite this needs
+    >= 3.35 (``DROP COLUMN``); Postgres has always had it.
     """
     version = _schema_version(engine)
     if version != ENVIRONMENTS_SCHEMA_VERSION:
         raise RuntimeError(f"chỉ rollback được schema v{ENVIRONMENTS_SCHEMA_VERSION}, "
                            f"hiện tại là v{version}")
-    with engine.connect() as conn:
-        sqlite_version = str(conn.execute(text("SELECT sqlite_version()")).scalar_one())
-    major, minor, *_ = (int(part) for part in sqlite_version.split("."))
-    if (major, minor) < (3, 35):
-        raise RuntimeError(f"SQLite {sqlite_version} không có DROP COLUMN (cần >= 3.35)")
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as conn:
+            sqlite_version = str(conn.execute(text("SELECT sqlite_version()")).scalar_one())
+        major, minor, *_ = (int(part) for part in sqlite_version.split("."))
+        if (major, minor) < (3, 35):
+            raise RuntimeError(f"SQLite {sqlite_version} không có DROP COLUMN (cần >= 3.35)")
     with engine.begin() as conn:
-        existing = {row[1] for row in
-                    conn.execute(text("PRAGMA table_info(repos)")).fetchall()}
+        existing = _repo_columns(conn)
         for name, _ddl in _V3_COLUMNS:
             if name in existing:
                 conn.execute(text(f"ALTER TABLE repos DROP COLUMN {name}"))
@@ -201,15 +206,69 @@ def _require_v3(engine) -> None:
 
 
 # ------------------------------------------------------------------ validation
+# The built-in environment's name: a repo environment may not take it (in any
+# case) — two cards called "Default" would make the page lie about which
+# environment a session/task belongs to.
+RESERVED_ENV_NAMES = frozenset({"default"})
+
+
 def validate_environment_name(name: Any) -> str:
     """The same name rule ``app.py`` enforces: 1-100 chars of letters, digits,
-    ``.``, ``_``, ``-``. Returns the stripped name; raises ``ValueError``."""
+    ``.``, ``_``, ``-``. Returns the stripped name; raises ``ValueError``.
+    ``"."`` and ``".."`` are refused: they are path segments, not names."""
     if not isinstance(name, str):
         raise ValueError("tên môi trường phải là chuỗi")
     cleaned = name.strip()
     if not _NAME_RE.fullmatch(cleaned):
         raise ValueError("tên môi trường chỉ gồm chữ, số, '.', '_', '-' (1-100 ký tự)")
+    if cleaned in (".", ".."):
+        raise ValueError("tên môi trường không được là '.' hoặc '..'")
     return cleaned
+
+
+def _duplicate_name_error(name: str) -> IntegrityError:
+    """The unique-name failure, shaped like the database's own: the API maps
+    ``IntegrityError`` to 409, so a case-variant duplicate must raise the
+    same type the exact-case unique constraint raises."""
+    return IntegrityError(
+        "INSERT INTO repos (name, path, url) VALUES (?, ?, ?)",
+        {"name": name},
+        Exception(f"UNIQUE constraint failed: repos.name (không phân biệt hoa thường): {name!r}"))
+
+
+def ensure_environment_name_free(store, name: str) -> None:
+    """Refuse a name that is already taken — case-insensitively.
+
+    ``repos.name`` is UNIQUE with the database's binary collation on both
+    SQLite and Postgres, so the constraint alone lets ``Praxon`` and
+    ``praxon`` coexist as two environments the owner cannot tell apart.
+    The name is the environment's identity on the page, so uniqueness is
+    case-insensitive here, and the built-in ``Default`` name is reserved.
+    Raises ``IntegrityError`` (the API's 409) when the name is taken; the
+    database constraint stays as the backstop for an exact-case race.
+    """
+    key = name.casefold()
+    if key in RESERVED_ENV_NAMES:
+        raise _duplicate_name_error(name)
+    for row in store.repo_rows():
+        if str(row["name"]).casefold() == key:
+            raise _duplicate_name_error(name)
+
+
+def public_url(url: str) -> str:
+    """A stored repo URL as a response may show it: userinfo stripped.
+
+    New rows cannot carry credentials (every create path validates the
+    URL), but a row written before that gate — or by hand — must still
+    never echo a password back: readers show the plain
+    ``scheme://host/path`` form. An scp-like ``git@host:path`` URL has no
+    userinfo to strip (the ``git@`` is the SSH user, not a secret)."""
+    if not url:
+        return url
+    parsed = urlsplit(url)
+    if "@" in parsed.netloc:
+        return parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]).geturl()
+    return url
 
 
 def validate_clone_url(url: Any) -> str:
@@ -324,6 +383,7 @@ def register_pending_environment(store, *, name: str, url: str,
     """
     name = validate_environment_name(name)
     url = validate_clone_url(url)
+    ensure_environment_name_free(store, name)
     _require_v3(store.engine)
     parent, repo_path = reserve_clone_dir(state_dir)
     repo_id = store.add_repo(name, str(repo_path), url)
@@ -449,6 +509,14 @@ def plan_environment_delete(store, repo_id: int, state_dir: str | Path,
     if parent is not None:
         plan["will_remove_clone_dir"] = True
         plan["clone_parent"] = str(parent)
+    if row["status"] == "pending":
+        # A clone is still writing into the managed folder: deleting now
+        # would race the clone (folder removed mid-write, the clone then
+        # recreates it as an orphan with no row). The create path discards
+        # a pending row itself when the clone fails; a live pending row is
+        # deleted only after it turns ready.
+        plan["blocked_reasons"].append(
+            "môi trường đang clone (pending), chờ clone xong rồi xóa")
     if scheduler_store is not None:
         active = scheduler_store.list_chat_sessions(status="active", environment_id=env_id)
         busy = [t for t in scheduler_store.list_tasks()

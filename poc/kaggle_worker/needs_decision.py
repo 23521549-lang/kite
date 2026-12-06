@@ -49,8 +49,10 @@ def _applied_and_committed(journal: Journal) -> tuple[set[str], set[str]]:
     web store, and the journal is the copy the scheduler side already owns.
     """
     actions = journal.read("actions") if journal is not None else []
-    applied = {a.get("task_id") for a in actions if a.get("tool") == "apply_result" and a.get("ok")}
-    committed = {a.get("task_id") for a in actions if a.get("tool") == "commit_result" and a.get("ok")}
+    applied = {a["task_id"] for a in actions
+               if a.get("tool") == "apply_result" and a.get("ok") and isinstance(a.get("task_id"), str)}
+    committed = {a["task_id"] for a in actions
+                 if a.get("tool") == "commit_result" and a.get("ok") and isinstance(a.get("task_id"), str)}
     return applied - {None}, committed - {None}
 
 
@@ -80,10 +82,12 @@ def scan_needs_decision(store: Any, journal: Journal, state_dir: str | Path, led
     or an hourly pod price), so they are skipped the same way and never reported here.
 
     ``near_cap_pct`` is a threshold, not a policy number baked into the scan: it comes from
-    ``notify.near_cap_pct`` in the config (default 80) and must be in (0, 100].
+    ``notify.near_cap_pct`` in the config (default 80) and must be in [0, 100] — 0 means
+    "warn as soon as any spend happens" (the ``quota_near`` check below still requires an
+    actual spend above zero, so a 0 threshold never warns about a worker that spent nothing).
     """
     if isinstance(near_cap_pct, bool) or not isinstance(near_cap_pct, (int, float)) \
-            or not 0 < near_cap_pct <= 100:
+            or not 0 <= near_cap_pct <= 100:
         raise ValueError("near_cap_pct must be between 0 and 100")
     now = clock()
     state_dir = Path(state_dir)
@@ -146,7 +150,7 @@ def scan_needs_decision(store: Any, journal: Journal, state_dir: str | Path, led
                     continue
                 for period, amount, cap in (("daily", day, daily_cap), ("monthly", month, monthly_cap)):
                     pct = _pct(float(amount or 0), cap)
-                    if pct is not None and pct >= near_cap_pct:
+                    if pct is not None and float(amount or 0) > 0 and pct >= near_cap_pct:
                         when = "hôm nay" if period == "daily" else "tháng này"
                         items.append({
                             "kind": "quota_near",

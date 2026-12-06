@@ -252,6 +252,14 @@ def propose_preference(state_dir: Path, text: str, *, clock=time.time) -> dict:
                                 "text": " ".join(text.split())[:LINE_CHARS]}, clock=clock)
 
 
+def propose_repo_config(state_dir: Path, repo: str | Path, text: str, *, clock=time.time) -> dict:
+    """Queue a model-proposed repo config (how Kite installs/tests ``repo``); the
+    YAML is kept verbatim and becomes effective only after the owner approves it —
+    a config decides what "tests PASSED" means, so the model never writes it directly."""
+    return _propose(state_dir, {"kind": "repo_config", "repo": str(Path(repo).expanduser().resolve()),
+                                "task_id": "chat", "text": text}, clock=clock)
+
+
 def propose_note(state_dir: Path, task_id: str, verdict: str, text: str) -> dict | None:
     """The pending-queue twin of :func:`remember_note` for the chat path: a ``bad`` verdict with a
     reason becomes a *proposed* lesson for the task's repository, or None when nothing is queued."""
@@ -286,6 +294,8 @@ def approve_pending(state_dir: Path, entry_id: str, *, clock=time.time) -> dict:
     if entry["kind"] == "lesson":
         path = remember(state_dir, entry["repo"], entry.get("task_id") or "chat",
                         entry["text"] + label, clock=clock)
+    elif entry["kind"] == "repo_config":
+        path = save_repo_config(state_dir, entry["repo"], entry["text"])
     else:
         path = add_preference(state_dir, entry["text"] + label, clock=clock)
     return {**entry, "approved": True, "file": str(path)}

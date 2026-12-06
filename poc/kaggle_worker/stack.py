@@ -96,10 +96,18 @@ def request(action: str, data_dir: Path = DATA_DIR, clock: Callable[[], float] =
         raise StackError(f"{folder} chưa có: máy này chưa cài bằng kite-stack")
     stamp = f"{clock():.3f}".replace(".", "-")
     record = {"action": action, "at": clock(), **fields}
-    temp = folder / f".{stamp}-{action}.tmp"
-    temp.write_text(json.dumps(record), encoding="utf-8")
-    final = folder / f"{stamp}-{action}.json"
-    temp.replace(final)                   # the path unit only sees whole files
+    # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted ".<stamp>-<action>.tmp"
+    # symlink is never written through.
+    fd, temp_name = tempfile.mkstemp(dir=folder, prefix=f".{stamp}-{action}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(record))
+        final = folder / f"{stamp}-{action}.json"
+        temp.replace(final)               # the path unit only sees whole files
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     return {"queued": True, "request": final.name, **record}
 
 
@@ -118,6 +126,55 @@ def update_plan(data_dir: Path = DATA_DIR) -> dict:
 
 
 # ---------------------------------------------------------------------------- in the image
+def _atomic_write_0600(path: Path, data: bytes) -> None:
+    """Replace ``path`` with ``data`` atomically at 0600 (unique mkstemp temp:
+    a planted ``<name>.tmp`` symlink is never written through, a loose temp
+    never loosens the result, a failed write leaves no copy behind)."""
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _write_config_validated(config_path: Path, text: str) -> None:
+    """Write a config atomically at 0600, validating the temp file first so a
+    config Kite itself refuses is never left in place."""
+    from .config import load_config
+
+    fd, temp_name = tempfile.mkstemp(dir=config_path.parent, prefix=f".{config_path.name}.",
+                                     suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        load_config(temp)                     # never leave a config Kite itself refuses
+        os.replace(temp, config_path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _backup_0600(path: Path, backup: Path) -> None:
+    """Copy ``path`` to ``backup`` at 0600, atomically (a plain copy2 would
+    hand the backup the source's mode)."""
+    source_stat = path.stat()
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{backup.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream, path.open("rb") as source:
+            shutil.copyfileobj(source, stream)
+        os.utime(temp, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        os.replace(temp, backup)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def public_url(domain: str, port: int | str = 443) -> str:
     port = int(port)
     return f"https://{domain}" + ("" if port == 443 else f":{port}")
@@ -128,8 +185,6 @@ def init_config(config_path: Path, *, public: str | None, sandbox_gateway: str |
     """The config of a new machine, written once; afterwards only the public URL and the sandbox network's
     address follow the machine (kite-stack configure, a moved config). Workers are added on the web."""
     import yaml
-
-    from .config import load_config
 
     config_path = Path(config_path)
     if config_path.exists():
@@ -148,10 +203,9 @@ def init_config(config_path: Path, *, public: str | None, sandbox_gateway: str |
         "sandbox": {"gateway_host": sandbox_gateway} if sandbox_gateway else {},
         "providers": [],
     }
-    temp = config_path.with_name(config_path.name + ".tmp")
-    temp.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    load_config(temp)                     # never leave a config Kite itself refuses
-    temp.replace(config_path)
+    _write_config_validated(config_path, yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
+    if (config_path.parent / "secrets").is_symlink():
+        raise StackError("the secrets folder is a symlink; it must be a real folder")
     for folder in ("secrets", "journal", "tasks", "logs", "checkpoints", "evaluations"):
         (config_path.parent / folder).mkdir(exist_ok=True)
     (config_path.parent / "secrets").chmod(0o700)
@@ -163,34 +217,24 @@ def set_public_url(config_path: Path, url: str) -> bool:
     """Point the Kaggle notebooks at this machine (a moved config still names the old one)."""
     import yaml
 
-    from .config import load_config
-
     raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
     gateway = raw.setdefault("gateway", {})
     if gateway.get("public_url") == url:
         return False
     gateway["public_url"] = url
-    temp = Path(config_path).with_name(Path(config_path).name + ".tmp")
-    temp.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    load_config(temp)
-    temp.replace(config_path)
+    _write_config_validated(Path(config_path), yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
     return True
 
 
 def _set_sandbox_gateway(config_path: Path, address: str) -> bool:
     import yaml
 
-    from .config import load_config
-
     raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
     sandbox = raw.get("sandbox")
     if not isinstance(sandbox, dict) or sandbox.get("gateway_host") == address:
         return False
     sandbox["gateway_host"] = address
-    temp = Path(config_path).with_name(Path(config_path).name + ".tmp")
-    temp.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    load_config(temp)
-    temp.replace(config_path)
+    _write_config_validated(Path(config_path), yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
     return True
 
 
@@ -268,7 +312,12 @@ def export_state(state_dir: Path, out: Path, *, home: Path | None = None, repos:
                 "home": str(home), "version": version(), "repos": []}
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(out, "w:gz") as tar:
+    # 0600 from the first byte: the archive holds every secret, so there is
+    # never a loose window while it is being written; O_NOFOLLOW refuses a
+    # symlinked output path instead of writing the archive through it.
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as stream, tarfile.open(fileobj=stream, mode="w:gz") as tar:
         for item in sorted(state_dir.iterdir()):
             if item.name in skip or item.name.endswith(".tmp"):
                 continue
@@ -289,7 +338,6 @@ def export_state(state_dir: Path, out: Path, *, home: Path | None = None, repos:
         info = tarfile.TarInfo("manifest.json")
         info.size, info.mtime, info.mode = len(data), int(time.time()), 0o600
         tar.addfile(info, io.BytesIO(data))
-    out.chmod(0o600)                      # it holds the secrets
     return {"file": str(out), "bytes": out.stat().st_size, "repos": manifest["repos"],
             "skipped": sorted(skip)}
 
@@ -322,12 +370,18 @@ def import_state(archive: Path, state_dir: Path, *, home: Path = HOME, web_db: s
         root = Path(tmp)
         with tarfile.open(archive, "r:gz") as tar:
             tar.extractall(root, filter="data")
+        # The data filter keeps links inside the extraction root, but the
+        # merge moves state/ and home/ to different folders: a link that
+        # stays in the root yet leaves its own subtree would escape after
+        # the move. Refuse those before anything is merged.
+        _refuse_escaping_links(root / "state")
+        _refuse_escaping_links(root / "home")
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         old_home, old_state = manifest.get("home", ""), manifest.get("state_dir", "")
         backup = None
         if (state_dir / "config.yaml").exists():
             backup = state_dir / f"config.yaml.before-import-{time.strftime('%Y%m%d-%H%M%S')}"
-            shutil.copy2(state_dir / "config.yaml", backup)
+            _backup_0600(state_dir / "config.yaml", backup)
         for source, target in ((root / "state", state_dir), (root / "home", home)):
             if source.is_dir():
                 _merge(source, target)
@@ -345,18 +399,44 @@ def import_state(archive: Path, state_dir: Path, *, home: Path = HOME, web_db: s
     if web_db and sqlite_db.exists():
         report["web_db"] = copy_web_tables(sqlite_db, web_db, replacements)
     secrets = state_dir / "secrets"
-    if secrets.is_dir():
+    if secrets.is_dir() and not secrets.is_symlink():
         secrets.chmod(0o700)
         for item in secrets.iterdir():
-            if item.is_file():
+            if item.is_file() and not item.is_symlink():
                 item.chmod(0o600)
+    # The imported config and its backups keep the old machine's modes in
+    # the archive; tighten them here so a loose old config does not stay loose.
+    for candidate in (config, *state_dir.glob("config.yaml.bak-*"),
+                      *state_dir.glob("config.yaml.before-import-*")):
+        if candidate.is_file() and not candidate.is_symlink():
+            candidate.chmod(0o600)
     return report
 
 
+def _refuse_escaping_links(subtree: Path) -> None:
+    """Refuse an extracted subtree holding a symlink whose target leaves
+    the subtree (judged after the merge moves the subtree elsewhere)."""
+    if not subtree.is_dir():
+        return
+    root = subtree.resolve()
+    for dirpath, dirnames, filenames in os.walk(subtree):
+        for name in (*dirnames, *filenames):
+            link = Path(dirpath) / name
+            if link.is_symlink():
+                target = Path(os.path.realpath(link))
+                if target != root and root not in target.parents:
+                    raise StackError(f"bản chuyển máy chứa symlink thoát khỏi thư mục của nó: "
+                                     f"{link.relative_to(subtree)} -> {os.readlink(link)}")
+
+
 def _merge(source: Path, target: Path) -> None:
+    if target.is_symlink():
+        target.unlink()  # never merge through a link: imported files would land outside
     target.mkdir(parents=True, exist_ok=True)
     for item in source.iterdir():
         dest = target / item.name
+        if dest.is_symlink():
+            dest.unlink()  # replace the link itself; its target stays untouched
         if item.is_dir() and not item.is_symlink():
             if dest.exists() and not dest.is_dir():
                 dest.unlink()
@@ -378,7 +458,7 @@ def _rewrite_paths(config: Path, chat: Path, replacements: list[tuple[str, str]]
         for old, new in replacements:
             text = re.sub(re.escape(old.rstrip("/")) + r"(?=[/\"'\s:,\]]|$)", new.rstrip("/"), text)
         if text != original:
-            path.write_text(text, encoding="utf-8")
+            _atomic_write_0600(path, text.encode("utf-8"))
             done.append(str(path))
     return done
 
@@ -396,7 +476,7 @@ def _image_harness2(config: Path) -> str:
     # Harness² and OpenCode of the image (the old machine had them in its home folder or checkout).
     raw["harness2"] = wanted
     opencode["executable"] = "opencode"
-    config.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    _atomic_write_0600(config, yaml.safe_dump(raw, sort_keys=False, allow_unicode=True).encode("utf-8"))
     return "đã trỏ vào bản trong image"
 
 
