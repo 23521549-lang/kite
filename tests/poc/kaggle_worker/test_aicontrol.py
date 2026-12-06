@@ -158,6 +158,8 @@ class WeakeningDocker:
         self.calls.append(cmd)
         if cmd[1] in ("rm", "kill"):
             return CP(cmd, 0, "", "")
+        if cmd[1] == "network":                     # ensure_network: mạng nội bộ đã có sẵn
+            return CP(cmd, 0, "true 172.18.0.1\n", "")
         kind = cmd[cmd.index("--name") + 1].split("-")[1]
         work = Path(cmd[cmd.index("-v") + 1].rsplit(":/work", 1)[0])
         if kind == "setup":

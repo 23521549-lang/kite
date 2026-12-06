@@ -4,11 +4,13 @@ and the origin stamp on task detail. Backend only; the frontend reads these rout
 from __future__ import annotations
 
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -23,7 +25,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from poc.kaggle_worker.mcp_server import ApplyConflictError, KiteToolError  # noqa: E402
 from poc.kaggle_worker.protocol import ScheduledTask  # noqa: E402
-from poc.kaggle_worker.store import SQLiteSchedulerStore  # noqa: E402
+from poc.kaggle_worker.store import SQLiteSchedulerStore, StoreError  # noqa: E402
 from poc.kaggle_worker.web import security as sec  # noqa: E402
 from poc.kaggle_worker.web.app import WebContext, create_app  # noqa: E402
 from poc.kaggle_worker.web.db import Store, connect, sqlite_url  # noqa: E402
@@ -180,6 +182,85 @@ def test_registry_create_read_move_archive_keeps_row(tmp_path):
         store.close()
 
 
+def test_list_chat_sessions_newest_first_even_when_timestamps_tie(
+    tmp_path, monkeypatch
+):
+    """Lịch sử Chat xếp phiên mới nhất lên đầu. ``created_at``/``updated_at``
+    là INTEGER giây nên hai phiên tạo (và được ghi mapping OpenCode) trong
+    cùng một giây sẽ hòa cả hai mốc — thứ tự khi hòa phải là phiên chèn sau
+    đứng trước, không phải phiên cũ đứng đầu (lỗi làm
+    ``test_chat_delete_session_via_ui_hard_deletes_everywhere`` xóa nhầm
+    phiên A: hàng đầu lịch sử là A dù B mới tạo và đang mở). Phiên được cập
+    nhật sau (updated_at lớn hơn) vẫn nhảy lên đầu."""
+    import time as real_time
+    from types import SimpleNamespace
+
+    from poc.kaggle_worker import store as store_mod
+
+    clock = [1000]
+    monkeypatch.setattr(store_mod, "time", SimpleNamespace(
+        time=lambda: clock[0], sleep=real_time.sleep,
+        monotonic=real_time.monotonic, time_ns=real_time.time_ns))
+    store = SQLiteSchedulerStore(tmp_path / "s.sqlite3")
+    try:
+        for sid in ("sess-a", "sess-b", "sess-c"):
+            store.create_chat_session(sid, None, "default", sid, kind="chat")
+        listed = [s["kite_session_id"] for s in store.list_chat_sessions()]
+        assert listed == ["sess-c", "sess-b", "sess-a"], listed
+        # Cập nhật A ở giây sau: A nhảy lên đầu, B/C hòa nhau giữ thứ tự chèn.
+        clock[0] = 1005
+        store.set_chat_session_opencode_id("sess-a", "ses_a")
+        listed = [s["kite_session_id"] for s in store.list_chat_sessions()]
+        assert listed == ["sess-a", "sess-c", "sess-b"], listed
+        # D tạo sau B/C nhưng trước mốc cập nhật của A: updated thắng created.
+        clock[0] = 1003
+        store.create_chat_session("sess-d", None, "default", "sess-d", kind="chat")
+        listed = [s["kite_session_id"] for s in store.list_chat_sessions()]
+        assert listed == ["sess-a", "sess-d", "sess-c", "sess-b"], listed
+    finally:
+        store.close()
+
+
+def test_set_chat_session_opencode_id_maps_a_real_opencode_session(tmp_path):
+    """F1 (lane chat-f1f2): a Kite session starts with opencode_session_id NULL;
+    recording the real OpenCode id (``ses_...``) is what lets the Chat tab talk
+    to OpenCode at all — the Kite uuid is not a valid OpenCode sessionID."""
+    store = SQLiteSchedulerStore(tmp_path / "s.sqlite3")
+    try:
+        store.create_chat_session("abc123", None, "default", "hello", kind="chat")
+        assert store.get_chat_session("abc123")["opencode_session_id"] is None
+        mapped = store.set_chat_session_opencode_id("abc123", "ses_abc")
+        assert mapped["opencode_session_id"] == "ses_abc"
+        assert store.get_chat_session("abc123")["opencode_session_id"] == "ses_abc"
+        # A second mapping replaces the first (newest OpenCode session wins).
+        assert store.set_chat_session_opencode_id("abc123", "ses_def")["opencode_session_id"] == "ses_def"
+        with pytest.raises(StoreError):
+            store.set_chat_session_opencode_id("nope", "ses_x")
+    finally:
+        store.close()
+
+
+def test_clear_chat_session_opencode_id_drops_the_mapping(tmp_path):
+    """s3b-fix: after the OpenCode session is deleted, the Kite row must stop
+    pointing at it — a dangling id keeps the Chat tab offering "Xóa phiên
+    OpenCode" for a session that no longer exists."""
+    store = SQLiteSchedulerStore(tmp_path / "s.sqlite3")
+    try:
+        store.create_chat_session("abc123", None, "default", "hello", kind="chat")
+        store.create_chat_session("def456", None, "default", "other", kind="chat")
+        store.set_chat_session_opencode_id("abc123", "ses_abc")
+        store.set_chat_session_opencode_id("def456", "ses_def")
+        assert store.clear_chat_session_opencode_id("ses_abc") == 1
+        assert store.get_chat_session("abc123")["opencode_session_id"] is None
+        # The other row's mapping is untouched, and clearing again is a no-op
+        # (a legacy OpenCode-only session has no Kite row to clear).
+        assert store.get_chat_session("def456")["opencode_session_id"] == "ses_def"
+        assert store.clear_chat_session_opencode_id("ses_abc") == 0
+        assert store.clear_chat_session_opencode_id("ses_missing") == 0
+    finally:
+        store.close()
+
+
 def test_task_origin_columns_survive_reopen(tmp_path):
     path = tmp_path / "s.sqlite3"
     task = ScheduledTask(task_id="t1", role="coder", model_id=None, repo_head="h", branch="b",
@@ -223,6 +304,143 @@ def test_create_session_writes_uuid_dir_and_mcp_command(site):
     assert listed[0]["environment_id"] == "default" and listed[0]["title"] == "hello"
 
 
+class _OpenCodeCreateStub(BaseHTTPRequestHandler):
+    """OpenCode 2 as far as creating one session goes: POST /api/session mints
+    a real ``ses_...`` id (verified against OpenCode 2.4.3, lane chat-f1f2)."""
+
+    seen: list = []
+
+    def _answer(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode() if length else ""
+        self.seen.append((self.command, self.path, body))
+        self._answer(200, {"data": {"id": "ses_2", "time": {"created": 1, "updated": 1}}})
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def opencode_create_stub(site):
+    _OpenCodeCreateStub.seen = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _OpenCodeCreateStub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site["ctx"].opencode_locator = lambda: (f"http://127.0.0.1:{server.server_port}", "oc-pass")
+    yield {"seen": _OpenCodeCreateStub.seen}
+    server.shutdown()
+
+
+def test_proxy_creating_an_opencode_session_maps_it_to_the_kite_session(site, opencode_create_stub):
+    """F1 (lane chat-f1f2): POST /api/opencode/api/session with a kite_session_id
+    creates the OpenCode session in that Kite session's folder — and the created
+    ``ses_...`` id must be recorded on the Kite row, or the Chat tab keeps
+    calling OpenCode with the Kite uuid and gets 400 'Expected a string
+    starting with "ses"'. Verified live against OpenCode 2.4.3: a bare
+    ``ses_<uuid>`` id is NOT enough either (404 SessionNotFoundError) — only
+    a session OpenCode really created loads messages."""
+    headers = signed_in(site)
+    created = make_session(site, headers, title="hello")
+    kite_id = created["kite_session_id"]
+    assert created["opencode_session_id"] is None
+    made = site["client"].post("/api/opencode/api/session",
+                               json={"kite_session_id": kite_id}, headers=headers)
+    assert made.status_code == 200, made.text
+    assert made.json()["data"]["id"] == "ses_2"
+    assert json.loads(opencode_create_stub["seen"][0][2])["location"] == {
+        "directory": str(site["path"] / "chat-sessions" / kite_id)}
+    listed = site["client"].get("/api/chat/sessions", headers=headers).json()["sessions"]
+    assert [s["kite_session_id"] for s in listed] == [kite_id]
+    assert listed[0]["opencode_session_id"] == "ses_2"
+    # An unknown Kite session still 404s instead of creating anything.
+    assert site["client"].post("/api/opencode/api/session",
+                               json={"kite_session_id": "nope"}, headers=headers).status_code == 404
+
+
+class _OpenCodeDeleteStub(BaseHTTPRequestHandler):
+    """OpenCode as far as deleting one session goes: the status per session id
+    is scripted (default 200), so a test can drive ok / 500 / 404."""
+
+    statuses: dict = {}
+    seen: list = []
+
+    def do_DELETE(self):
+        self.seen.append((self.command, self.path))
+        status = self.statuses.get(self.path.rsplit("/", 1)[-1], 200)
+        body = json.dumps({"data": status < 300}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def opencode_delete_stub(site):
+    _OpenCodeDeleteStub.statuses = {}
+    _OpenCodeDeleteStub.seen = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _OpenCodeDeleteStub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site["ctx"].opencode_locator = lambda: (f"http://127.0.0.1:{server.server_port}", "oc-pass")
+    yield {"statuses": _OpenCodeDeleteStub.statuses, "seen": _OpenCodeDeleteStub.seen}
+    server.shutdown()
+
+
+def test_proxy_deleting_an_opencode_session_unmaps_the_kite_row(site, opencode_delete_stub):
+    """s3b-fix: DELETE /api/opencode/api/session/{id} must drop the mapping on
+    the Kite row when OpenCode deleted the session (2xx) or reports it already
+    gone (404) — otherwise the Chat tab keeps offering "Xóa phiên OpenCode"
+    for a session that no longer exists. An OpenCode failure (5xx) keeps the
+    id: the session may still be there."""
+    headers = signed_in(site)
+    created = make_session(site, headers, title="hello")
+    kite_id = created["kite_session_id"]
+    store = site["ops"]._store()
+
+    def listed_id():
+        listed = site["client"].get("/api/chat/sessions", headers=headers).json()["sessions"]
+        assert [s["kite_session_id"] for s in listed] == [kite_id]  # Kite row survives
+        return listed[0]["opencode_session_id"]
+
+    # OpenCode deletes it: mapping dropped.
+    store.set_chat_session_opencode_id(kite_id, "ses_ok")
+    gone = site["client"].delete("/api/opencode/api/session/ses_ok", headers=headers)
+    assert gone.status_code == 200, gone.text
+    assert listed_id() is None
+
+    # OpenCode fails: mapping kept, failure passed through untouched.
+    store.set_chat_session_opencode_id(kite_id, "ses_bad")
+    opencode_delete_stub["statuses"]["ses_bad"] = 500
+    failed = site["client"].delete("/api/opencode/api/session/ses_bad", headers=headers)
+    assert failed.status_code == 500, failed.text
+    assert listed_id() == "ses_bad"
+
+    # OpenCode says the session is already gone: mapping dropped, 404 passed through.
+    store.set_chat_session_opencode_id(kite_id, "ses_gone")
+    opencode_delete_stub["statuses"]["ses_gone"] = 404
+    missing = site["client"].delete("/api/opencode/api/session/ses_gone", headers=headers)
+    assert missing.status_code == 404, missing.text
+    assert listed_id() is None
+
+    # A legacy OpenCode-only session (no Kite row) deletes cleanly too.
+    legacy = site["client"].delete("/api/opencode/api/session/ses_legacy", headers=headers)
+    assert legacy.status_code == 200, legacy.text
+    assert listed_id() is None
+    assert [path for _method, path in opencode_delete_stub["seen"]] == [
+        "/api/session/ses_ok", "/api/session/ses_bad",
+        "/api/session/ses_gone", "/api/session/ses_legacy"]
+
+
 def test_move_rules_one_way_default_to_repo(site):
     headers = signed_in(site)
     make_repo(site["path"] / "sample")
@@ -243,14 +461,212 @@ def test_move_rules_one_way_default_to_repo(site):
     assert site["client"].post(f"{base}/move", json={"to_env": env["id"]}, headers=headers).status_code == 409
 
 
-def test_delete_session_keeps_registry_row(site):
+def _enqueue_stamped_task(site, task_id, sid, *, terminal=False):
+    """Một task gắn phiên ``sid`` trong scheduler DB của site; ``terminal``
+    thì hủy ngay (CANCELLED) để phiên xóa được."""
+    store = SQLiteSchedulerStore(site["path"] / "scheduler.sqlite3")
+    try:
+        store.enqueue(ScheduledTask(
+            task_id, "coder", "model-a", "abc123", f"agent/{task_id}",
+            '{"goal":"fix"}', 60, 1, NOW, chat_session_id=sid))
+        if terminal:
+            store.cancel(task_id, NOW)
+        return store.get_task(task_id)
+    finally:
+        store.close()
+
+
+def test_delete_session_hard_deletes_row_and_directory(site):
+    """3d: DELETE phiên Kite là xóa cứng — hàng DB biến mất (GET không còn
+    trả), thư mục phiên trên đĩa biến mất, xóa lại/đọc moves đều 404."""
     headers = signed_in(site)
     created = make_session(site, headers)
     sid = created["kite_session_id"]
-    assert site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers).status_code == 200
+    directory = Path(created["directory"])
+    assert directory.is_dir() and (directory / "opencode.json").is_file()
+    response = site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["deleted"] is True and body["kite_session_id"] == sid
+    assert body["directory_removed"] is True
     listed = site["client"].get("/api/chat/sessions", headers=headers).json()["sessions"]
-    assert [s["status"] for s in listed] == ["deleted"]
+    assert listed == []
+    assert not directory.exists()
+    store = SQLiteSchedulerStore(site["path"] / "scheduler.sqlite3")
+    try:
+        assert store.get_chat_session(sid) is None
+    finally:
+        store.close()
+    assert site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers).status_code == 404
+    assert site["client"].delete("/api/chat/sessions/nope", headers=headers).status_code == 404
+    assert site["client"].get(f"/api/chat/sessions/{sid}/moves", headers=headers).status_code == 404
     assert site["client"].get("/api/chat/sessions/nope/moves", headers=headers).status_code == 404
+
+
+def test_delete_session_unlinks_tasks_but_keeps_them(site):
+    """3d: task đã tạo từ phiên không vỡ khi phiên bị xóa cứng — hàng task,
+    trạng thái và payload giữ nguyên, chỉ liên kết chat_session_id được gỡ."""
+    headers = signed_in(site)
+    created = make_session(site, headers)
+    sid = created["kite_session_id"]
+    before = _enqueue_stamped_task(site, "task-del-1", sid, terminal=True)
+    assert before["chat_session_id"] == sid and before["state"] == "CANCELLED"
+    response = site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["tasks_unlinked"] == 1
+    store = SQLiteSchedulerStore(site["path"] / "scheduler.sqlite3")
+    try:
+        task = store.get_task("task-del-1")
+        assert task is not None
+        assert task["chat_session_id"] is None
+        assert task["state"] == "CANCELLED" and task["payload_json"] == '{"goal":"fix"}'
+        assert [t["task_id"] for t in store.list_tasks()] == ["task-del-1"]
+    finally:
+        store.close()
+
+
+def test_delete_session_with_active_task_is_409(site):
+    """3d: phiên còn task chưa kết thúc (QUEUED/LEASED) thì không xóa cứng
+    được — 409, hàng và thư mục còn nguyên; task kết thúc xong mới xóa được."""
+    headers = signed_in(site)
+    created = make_session(site, headers)
+    sid = created["kite_session_id"]
+    directory = Path(created["directory"])
+    _enqueue_stamped_task(site, "task-del-2", sid)
+    response = site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers)
+    assert response.status_code == 409, response.text
+    listed = site["client"].get("/api/chat/sessions", headers=headers).json()["sessions"]
+    assert [(s["kite_session_id"], s["status"]) for s in listed] == [(sid, "active")]
+    assert directory.is_dir()
+    store = SQLiteSchedulerStore(site["path"] / "scheduler.sqlite3")
+    try:
+        store.cancel("task-del-2", NOW)
+    finally:
+        store.close()
+    assert site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers).status_code == 200
+    assert site["client"].get("/api/chat/sessions", headers=headers).json()["sessions"] == []
+    assert not directory.exists()
+
+
+def test_delete_session_removes_its_repo_copy(site):
+    """3d: bản sao repo của phiên (<state>/envs/<env>/sessions/<id>/) cũng bị
+    xóa theo phiên, không để lại clone mồ côi."""
+    headers = signed_in(site)
+    make_repo(site["path"] / "sample")
+    env = make_env(site, headers, name="demo", path=site["path"] / "sample")
+    created = make_session(site, headers, environment_id=env["id"])
+    sid = created["kite_session_id"]
+    copy_dir = site["path"] / "envs" / str(env["id"]) / "sessions" / sid
+    (copy_dir / "work").mkdir(parents=True)
+    (copy_dir / "work" / "file.txt").write_text("x\n", encoding="utf-8")
+    response = site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["copy_removed"] is True
+    assert not copy_dir.exists()
+
+
+def test_store_delete_chat_session_removes_related_rows(tmp_path):
+    """3d (store): delete_chat_session xóa hàng phiên + moves + lead +
+    snapshot ngữ cảnh + hàng session_copies trong một transaction, gỡ liên
+    kết task, và báo lỗi khi phiên không tồn tại."""
+    import sqlite3
+
+    from poc.kaggle_worker.web.chat_store import ChatStore
+
+    db_path = tmp_path / "s.sqlite3"
+    store = SQLiteSchedulerStore(db_path)
+    chat = ChatStore(db_path)
+    try:
+        store.create_chat_session("sess-del", None, "default", "hello", kind="chat")
+        store.record_session_move("sess-del", "default", "repo-x", "picker", note="t")
+        store.enqueue(ScheduledTask(
+            "task-del-3", "coder", "model-a", "abc123", "agent/task-del-3",
+            '{"goal":"fix"}', 60, 1, NOW, chat_session_id="sess-del"))
+        store.cancel("task-del-3", NOW)
+        raw = sqlite3.connect(db_path)
+        try:
+            raw.execute(
+                "INSERT INTO chat_session_lead (kite_session_id, worker_id, model_id, set_at, updated_at) "
+                "VALUES ('sess-del', 'w1', NULL, 1.0, 1.0)")
+            raw.execute(
+                "INSERT INTO chat_context_snapshots (kite_session_id, measured_at, repo_tokens, "
+                "session_tokens, task_tokens, total_tokens, cap_tokens, repo_has_file, "
+                "session_has_data, task_count, method) VALUES ('sess-del', 1.0, 0, 0, 0, 0, 32000, 0, 0, 0, 'm')")
+            raw.execute(
+                "INSERT INTO session_copies (session_id, env_id, copy_path, base_head, created_at, state) "
+                "VALUES ('sess-del', 'repo-x', '/x/work', 'abc', 1, 'active')")
+            raw.commit()
+        finally:
+            raw.close()
+        deleted = store.delete_chat_session("sess-del")
+        assert deleted["kite_session_id"] == "sess-del" and deleted["tasks_unlinked"] == 1
+        assert store.get_chat_session("sess-del") is None
+        assert store.list_session_moves("sess-del") == []
+        assert store.list_chat_sessions() == []
+        task = store.get_task("task-del-3")
+        assert task is not None and task["chat_session_id"] is None
+        raw = sqlite3.connect(db_path)
+        try:
+            for table, column in (("chat_session_lead", "kite_session_id"),
+                                  ("chat_context_snapshots", "kite_session_id"),
+                                  ("session_copies", "session_id")):
+                count = raw.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE {column} = 'sess-del'").fetchone()[0]
+                assert count == 0, table
+        finally:
+            raw.close()
+        with pytest.raises(StoreError, match="does not exist"):
+            store.delete_chat_session("sess-del")
+    finally:
+        chat.close()
+        store.close()
+
+
+def test_delete_session_leaves_other_sessions_untouched(site):
+    """3d: xóa cứng một phiên không đụng phiên khác — phiên còn lại vẫn
+    trong GET, thư mục còn, task của nó vẫn gắn đúng phiên."""
+    headers = signed_in(site)
+    gone = make_session(site, headers, title="gone")
+    kept = make_session(site, headers, title="kept")
+    kept_dir = Path(kept["directory"])
+    _enqueue_stamped_task(site, "task-keep-1", kept["kite_session_id"], terminal=True)
+    response = site["client"].delete(
+        f"/api/chat/sessions/{gone['kite_session_id']}", headers=headers)
+    assert response.status_code == 200, response.text
+    listed = site["client"].get("/api/chat/sessions", headers=headers).json()["sessions"]
+    assert [(s["kite_session_id"], s["status"]) for s in listed] == [
+        (kept["kite_session_id"], "active")]
+    assert kept_dir.is_dir() and (kept_dir / "opencode.json").is_file()
+    store = SQLiteSchedulerStore(site["path"] / "scheduler.sqlite3")
+    try:
+        task = store.get_task("task-keep-1")
+        assert task is not None and task["chat_session_id"] == kept["kite_session_id"]
+    finally:
+        store.close()
+
+
+def test_legacy_soft_deleted_row_is_hidden_and_hard_deletable(site):
+    """3d: row bị xóa mềm trước 3d (status "deleted", row còn trong DB)
+    không hiện trong GET sessions nữa; DELETE lên nó dọn cứng luôn (200),
+    xóa lại thì 404."""
+    headers = signed_in(site)
+    created = make_session(site, headers)
+    sid = created["kite_session_id"]
+    directory = Path(created["directory"])
+    store = SQLiteSchedulerStore(site["path"] / "scheduler.sqlite3")
+    try:
+        store.set_chat_session_status(sid, "deleted")   # trạng thái DB cũ trước 3d
+    finally:
+        store.close()
+    assert site["client"].get("/api/chat/sessions", headers=headers).json()["sessions"] == []
+    assert site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers).status_code == 200
+    assert not directory.exists()
+    store = SQLiteSchedulerStore(site["path"] / "scheduler.sqlite3")
+    try:
+        assert store.get_chat_session(sid) is None
+    finally:
+        store.close()
+    assert site["client"].delete(f"/api/chat/sessions/{sid}", headers=headers).status_code == 404
 
 
 def test_tenth_open_session_warns_many_sessions(site):
@@ -299,7 +715,7 @@ def stub_github_env(monkeypatch):
         done = subprocess.run(["git", "clone", "--quiet", url, str(dest)],
                               capture_output=True, text=True)
         if done.returncode != 0:
-            raise GitHubEnvError("git clone lỗi: " + (done.stderr or done.stdout).strip()[-200:])
+            raise GitHubEnvError("Không tìm thấy repo — kiểm tra lại URL và quyền truy cập.")
         return Path(dest)
 
     def pull_with_pat(repo_path, pat_path, sealer=None):
@@ -307,9 +723,37 @@ def stub_github_env(monkeypatch):
                          "sealer": sealer is not None}
         return "newhead123"
 
+    def git_failure_message(output, action):
+        # Mirror of github_env.git_failure_message (output: str, action: str):
+        # classify raw git output into an honest VN message by error kind;
+        # never echo the output itself (paths/URLs, and never a PAT).
+        text = (output or "").lower()
+        if any(s in text for s in ("repository not found", "not found", "does not exist",
+                                    "couldn't find remote ref", "no such",
+                                    "could not read from remote",
+                                    "does not appear to be a git repository")):
+            return "Không tìm thấy repo — kiểm tra lại URL và quyền truy cập."
+        if any(s in text for s in ("authentication failed", "permission denied", "403", "401",
+                                    "invalid username or password", "could not read username")):
+            return "Không truy cập được repo — kiểm tra lại PAT và quyền của PAT."
+        if any(s in text for s in ("could not resolve host", "connection", "timed out",
+                                    "network is unreachable", "failed to connect")):
+            return "Không kết nối được tới máy chủ Git — kiểm tra mạng rồi thử lại."
+        if any(s in text for s in ("not possible to fast-forward", "divergent",
+                                    "non-fast-forward", "would be overwritten")):
+            return "Repo trên máy đã lệch khỏi bản trên GitHub nên không đồng bộ tự động được."
+        if action == "clone":
+            return "Không clone được repo — kiểm tra lại URL rồi thử lại."
+        if action == "pull":
+            return "Không đồng bộ được repo — thử lại sau."
+        if action == "fetch":
+            return "Không kiểm tra được bản mới — kiểm tra mạng rồi thử lại."
+        return "Không chạy được thao tác Git — thử lại sau."
+
     module.GitHubEnvError = GitHubEnvError
     module.clone_with_pat = clone_with_pat
     module.pull_with_pat = pull_with_pat
+    module.git_failure_message = git_failure_message
     monkeypatch.setitem(sys.modules, "poc.kaggle_worker.github_env", module)
     return calls
 

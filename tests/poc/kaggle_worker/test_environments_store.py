@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
+import sqlalchemy
 import sqlalchemy.exc
 from sqlalchemy import text
 
+from poc.kaggle_worker.web import env_context
 from poc.kaggle_worker.web import environments_store as envs
 from poc.kaggle_worker.web.db import Store, connect, sqlite_url
 
@@ -131,6 +135,39 @@ def test_rollback_drops_columns_and_keeps_base_rows(store, state_dir):
         envs.rollback_environments_migration(store.engine)
     # Áp lại sau rollback vẫn được.
     assert envs.apply_environments_migration(store.engine) == 3
+
+
+@pytest.mark.skipif(not (shutil.which("initdb") or Path("/usr/lib/postgresql/16/bin/initdb").exists()),
+                    reason="no Postgres binaries on this machine")
+def test_migration_v3_works_on_postgres(tmp_path):
+    """Stack thật chạy web trên Postgres (KITE_WEB_DB): migration v3 phải áp
+    được ở đó, không chỉ SQLite — PRAGMA là cú pháp riêng của SQLite."""
+    pytest.importorskip("psycopg")
+    bin_dir = Path(shutil.which("initdb")).parent if shutil.which("initdb") else Path("/usr/lib/postgresql/16/bin")
+    data, sock = tmp_path / "pg", tmp_path / "sock"
+    sock.mkdir()
+    if os.geteuid() == 0:
+        pytest.skip("initdb refuses to run as root")
+    subprocess.run([str(bin_dir / "initdb"), "-D", str(data), "-U", "kite", "--auth=trust"], check=True,
+                   capture_output=True)
+    port = 55433
+    subprocess.run([str(bin_dir / "pg_ctl"), "-D", str(data), "-l", str(tmp_path / "pg.log"),
+                    "-o", f"-p {port} -k {sock} -c listen_addresses=''", "-w", "start"],
+                   check=True, capture_output=True, timeout=120)
+    try:
+        subprocess.run([str(bin_dir / "createdb"), "-h", str(sock), "-p", str(port), "-U", "kite", "kite_web"],
+                       check=True, capture_output=True)
+        store = Store(connect(f"postgresql+psycopg://kite@/kite_web?host={sock}&port={port}"))
+        assert store.migrate() == 2
+        assert envs.ensure_environments_schema(store.engine) == 3
+        assert envs.ensure_environments_schema(store.engine) == 3  # idempotent
+        cols = {c["name"] for c in sqlalchemy.inspect(store.engine).get_columns("repos")}
+        assert {"status", "clone_dir"} <= cols
+        assert envs.rollback_environments_migration(store.engine) == 2
+        assert envs.ensure_environments_schema(store.engine) == 3
+        store.engine.dispose()
+    finally:
+        subprocess.run([str(bin_dir / "pg_ctl"), "-D", str(data), "-m", "immediate", "stop"], capture_output=True)
 
 
 # ------------------------------------------------------------------ validation
@@ -371,6 +408,70 @@ def test_delete_refuses_outside_path_and_symlink(store, state_dir, tmp_path):
     assert (real / "keep.txt").is_file() and os.path.islink(link_parent / "repo")
 
 
+def test_delete_refuses_clone_dir_symlink_recorded_in_row(store, state_dir, tmp_path):
+    """Gap-3, chiều clone_dir đã ghi trong row: chính thư mục clone là
+    symlink (trỏ ra ngoài) thì plan từ chối xóa, DELETE chỉ gỡ row."""
+    envs.apply_environments_migration(store.engine)
+    row = envs.register_pending_environment(
+        store, name="kite", url="https://github.com/x/kite", state_dir=state_dir)
+    envs.mark_environment_ready(store, row["id"])
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (target / "keep.txt").write_text("giữ lại")
+    clone_parent = Path(row["clone_dir"])
+    clone_parent.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target, clone_parent, target_is_directory=True)
+
+    plan = envs.plan_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert plan["will_remove_clone_dir"] is False
+    assert plan["clone_dir_unsafe_reason"] is not None
+    assert "symlink" in plan["clone_dir_unsafe_reason"]
+
+    report = envs.execute_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert report["removed_clone_dir"] is None
+    assert (target / "keep.txt").is_file() and os.path.islink(clone_parent)
+    assert envs.environment_row(store, row["id"]) is None
+
+
+def test_delete_refuses_symlink_repo_inside_recorded_clone_dir(store, state_dir, tmp_path):
+    """Gap-3: clone_dir là thư mục thật nhưng con `repo` bên trong là
+    symlink ra ngoài thì plan cũng từ chối xóa."""
+    envs.apply_environments_migration(store.engine)
+    row = envs.register_pending_environment(
+        store, name="kite", url="https://github.com/x/kite", state_dir=state_dir)
+    envs.mark_environment_ready(store, row["id"])
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (target / "keep.txt").write_text("giữ lại")
+    clone_parent = Path(row["clone_dir"])
+    clone_parent.mkdir(parents=True)
+    os.symlink(target, clone_parent / "repo", target_is_directory=True)
+
+    plan = envs.plan_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert plan["will_remove_clone_dir"] is False
+    assert plan["clone_dir_unsafe_reason"] is not None
+    assert "symlink" in plan["clone_dir_unsafe_reason"]
+    envs.execute_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert (target / "keep.txt").is_file() and os.path.islink(clone_parent / "repo")
+
+
+def test_delete_when_clone_folder_already_gone(store, state_dir):
+    """Gap-3: thư mục clone đã mất trước khi xóa thì DELETE vẫn gỡ row,
+    không báo lỗi, không bịa removed_clone_dir."""
+    envs.apply_environments_migration(store.engine)
+    row = envs.register_pending_environment(
+        store, name="kite", url="https://github.com/x/kite", state_dir=state_dir)
+    envs.mark_environment_ready(store, row["id"])
+    assert not Path(row["clone_dir"]).exists()
+
+    plan = envs.plan_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert plan["will_remove_clone_dir"] is True  # plan không kiểm sự tồn tại
+    report = envs.execute_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert report == {"id": str(row["id"]), "name": "kite",
+                      "removed_clone_dir": None, "removed_pat": False}
+    assert envs.environment_row(store, row["id"]) is None
+
+
 # ------------------------------------------------------------------ codemap nodes
 def test_codemap_node_count(state_dir):
     graph_dir = state_dir / "codemap" / "7" / "graphify-out"
@@ -384,6 +485,28 @@ def test_codemap_node_count(state_dir):
     assert envs.codemap_node_count(state_dir, "9") is None
     with pytest.raises(ValueError):
         envs.codemap_node_count(state_dir, "../7")
+
+
+def test_codemap_node_count_matches_context_tab(state_dir, tmp_path):
+    """Số node trên thẻ và số trong tab Ngữ cảnh đọc cùng một graph.json nên
+    phải bằng nhau — kiểm bằng cách gọi cả hai đường đọc thật."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    graph_dir = state_dir / "codemap" / "7" / "graphify-out"
+    graph_dir.mkdir(parents=True)
+    (graph_dir / "graph.json").write_text(json.dumps(STUB_GRAPH))
+    assert envs.codemap_node_count(state_dir, "7") == 3
+    status = env_context.codemap_status(state_dir, "7", str(repo))
+    assert status["status"] == "ready"
+    assert status["symbols"]["total"] == 3
+    assert status["symbols"]["total"] == envs.codemap_node_count(state_dir, "7")
+
+    # Graph hỏng: thẻ không có số (None, không bịa 0), tab báo failed.
+    (state_dir / "codemap" / "9" / "graphify-out").mkdir(parents=True)
+    (state_dir / "codemap" / "9" / "graphify-out" / "graph.json").write_text("{ không phải json")
+    assert envs.codemap_node_count(state_dir, "9") is None
+    broken = env_context.codemap_status(state_dir, "9", str(repo))
+    assert broken["status"] == "failed" and broken["error"] is not None
 
 
 # ------------------------------------------------------------------ live repo status
@@ -478,3 +601,28 @@ def test_describe_environment(tmp_path):
 
     managed_row = {**row, "clone_dir": "/state/envs/clone-abcdef123456"}
     assert envs.describe_environment(managed_row)["managed_clone"] is True
+
+
+# ------------------------------------------------------------------ probe: không rò PAT
+def test_store_never_returns_pat_content(store, state_dir):
+    """Probe rò secret: nội dung PAT (file sealed) không bao giờ xuất hiện
+    trong bất kỳ dict nào store trả về — plan chỉ mang đường dẫn file."""
+    envs.apply_environments_migration(store.engine)
+    row = envs.register_pending_environment(
+        store, name="kite", url="https://github.com/x/kite", state_dir=state_dir)
+    envs.mark_environment_ready(store, row["id"])
+    (Path(row["clone_dir"]) / "repo").mkdir(parents=True)
+    pat_path = state_dir / "secrets" / f"github_pat_{row['id']}"
+    pat_path.parent.mkdir(parents=True, exist_ok=True)
+    secret = "ghp_PROBE_SECRET_9f3k7"
+    pat_path.write_text(secret)
+
+    plan = envs.plan_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert secret not in repr(plan)
+    assert plan["pat_path"] == str(pat_path)  # chỉ đường dẫn, không nội dung
+    card = envs.describe_environment(
+        envs.environment_row(store, row["id"]), state_dir=state_dir)
+    assert secret not in repr(card)
+    assert secret not in repr(envs.list_environment_rows(store))
+    report = envs.execute_environment_delete(store, row["id"], state_dir, FakeScheduler())
+    assert secret not in repr(report) and report["removed_pat"] is True

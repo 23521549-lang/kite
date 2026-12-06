@@ -14,6 +14,7 @@ from poc.kaggle_worker.web.workers_store import (
     CLIPROXY_CONFIG_VERSION,
     CLIPROXY_DEFAULT_BASE_URL,
     CLIPROXY_DEFAULT_PORT,
+    CLIPROXY_UPSTREAM,
     MIN_TOKEN_LENGTH,
     WorkersStore,
     WorkersStoreError,
@@ -86,6 +87,32 @@ def test_fresh_store_creates_schema_v1_and_reopen_is_idempotent(tmp_path):
     assert again.schema_version == 1
     assert [w["worker_id"] for w in again.list_workers()] == ["kaggle-han"]
     again.close()
+
+
+def test_sync_covers_relay_and_runpod_kinds(tmp_path):
+    # worker_kind: relay khong pod -> relay.kind; relay co pod -> runpod.
+    api_raw = _relay_raw(
+        "deepseek-main", kind="openai", base_url="https://api.deepseek.com/v1",
+        price={"input": 0.27, "output": 1.1, "cached": 0.07},
+        caps={"daily_usd": 5.0, "monthly_usd": 50.0})
+    api_raw["enabled"] = False
+    pod = {"provider": "runpod", "id": "abcd1234", "port": 8000, "idle_minutes": 30,
+           "price_hour": 0.5}
+    runpod_raw = _relay_raw("runpod-qwen", kind="openai", pod=pod, caps={"monthly_usd": 100.0})
+    runpod_raw["model"] = "qwen3.6"
+    runpod_raw["secrets"] = {"runpod_api_key": "file:/tmp/runpod-key",
+                             "api_key": "file:/tmp/pod-key"}
+    store = WorkersStore(tmp_path / "workers.sqlite3")
+    summary = store.sync_from_config(_config_with(api_raw, runpod_raw), now=NOW)
+    assert [s["worker_id"] for s in summary] == ["deepseek-main", "runpod-qwen"]
+    assert all(s["new"] is True for s in summary)
+    api = store.get_worker("deepseek-main")
+    assert api["kind"] == "openai" and api["enabled"] is False
+    assert api["models"] == ["deepseek-chat"] and api["ready"] is False
+    pod_row = store.get_worker("runpod-qwen")
+    assert pod_row["kind"] == "runpod" and pod_row["enabled"] is True
+    assert pod_row["models"] == ["qwen3.6"]
+    store.close()
 
 
 def test_sync_new_worker_is_not_ready_until_first_heartbeat(tmp_path):
@@ -269,6 +296,26 @@ def test_token_digest_only_is_stored_never_plaintext(tmp_path):
     store.close()
 
 
+def test_rotating_a_token_invalidates_the_old_one(tmp_path):
+    store = WorkersStore(tmp_path / "workers.sqlite3")
+    store.sync_from_config(_kaggle_config(tmp_path), now=NOW)
+    first = new_worker_token()
+    store.set_token_digest("kaggle-han", first, now=NOW)
+    assert store.verify_stored_token("kaggle-han", first) is True
+    second = new_worker_token()
+    assert second != first
+    store.set_token_digest("kaggle-han", second, now=NOW + 60)
+    assert store.verify_stored_token("kaggle-han", second) is True
+    assert store.verify_stored_token("kaggle-han", first) is False  # token cu het hieu luc
+    created_at, rotated_at = sqlite3.connect(tmp_path / "workers.sqlite3").execute(
+        "SELECT created_at, rotated_at FROM worker_tokens WHERE worker_id='kaggle-han'").fetchone()
+    assert created_at == NOW and rotated_at == NOW + 60
+    # Ca hai plaintext deu khong nam trong file DB (chi digest).
+    blob = (tmp_path / "workers.sqlite3").read_bytes()
+    assert first.encode() not in blob and second.encode() not in blob
+    store.close()
+
+
 # ------------------------------------------------------------------ CLIProxyAPI sidecar
 def test_sidecar_defaults_are_pinned_v8_on_8317(tmp_path):
     store = WorkersStore(tmp_path / "workers.sqlite3")
@@ -279,6 +326,7 @@ def test_sidecar_defaults_are_pinned_v8_on_8317(tmp_path):
     assert sidecar["pinned_release"] is None and sidecar["binary_sha256"] is None
     assert sidecar["running"] is False and sidecar["meta_email"] is None
     assert sidecar["models"] == ["muse-spark-1.3", "muse-wonder-1.0"]
+    assert sidecar["upstream"] == CLIPROXY_UPSTREAM == "router-for-me/CLIProxyAPI"
     store.close()
 
 

@@ -181,8 +181,12 @@ def test_repo_config_is_shown_checked_and_kept_by_kite_not_in_the_repo(tmp_path)
     assert asyncio.run(ops.repo_config(str(repo)))["source"] == "chưa có"
     with pytest.raises(KiteToolError, match="quick_test"):
         asyncio.run(ops.repo_config(str(repo), "quick_test: pytest -q\n"))
-    saved = asyncio.run(ops.repo_config(str(repo), "setup: pip install -q -r requirements.txt\ntest: pytest -q\n"))
-    assert saved["saved"] and not (repo / ".kite.yml").exists()
+    # S7: through the chat tool the config is only PROPOSED — it decides what
+    # "tests PASSED" means, so the owner approves it before it takes effect.
+    proposed = asyncio.run(ops.repo_config(str(repo), "setup: pip install -q -r requirements.txt\ntest: pytest -q\n"))
+    assert proposed["pending"] and not proposed["saved"] and not (repo / ".kite.yml").exists()
+    assert asyncio.run(ops.repo_config(str(repo)))["source"] == "chưa có"
+    memory.approve_pending(ops.state_dir, proposed["pending_id"])
     shown = asyncio.run(ops.repo_config(str(repo)))
     assert shown["source"] == "Kite lưu riêng" and "pip install -q -r requirements.txt" in shown["config"]
 
@@ -197,16 +201,22 @@ def test_machine_tools_ask_first_and_run_detached(tmp_path):
     assert spawned[-1][-3:] == ["worker", "restart", "kaggle-han"]
     with pytest.raises(KiteToolError):
         asyncio.run(ops.worker_restart("kaggle-x", confirm=True))
+    # bench_start's worker gate (V5-8): a ready worker serving the config's models.
+    ops._gateway_status = lambda: {"workers": [{"worker_id": "kaggle-han", "alive": True,
+                                                 "draining": False,
+                                                 "models": ["qwen3.6", "devstral"]}]}
     plan = asyncio.run(ops.bench_start(label="v6", repo_source=str(repo), worker="kaggle-han"))
     assert plan["confirm_needed"] and "--label v6" in plan["command"] and "--worker kaggle-han" in plan["command"]
     asyncio.run(ops.bench_start(confirm=True, label="v6", repo_source=str(repo)))
     assert spawned[-1][spawned[-1].index("--out") + 1] == str(ops.state_dir / "bench" / "v6")
     from poc.kaggle_worker import bench
 
-    lock = bench.acquire_lock(ops.state_dir, label="v6", out=ops.state_dir / "bench" / "v6")
+    # bench_start now takes the bench lock before spawning (V5-8), so the v6 run already
+    # holds it: a second start is refused at the gate, no manual lock needed.
+    assert bench.running_bench(ops.state_dir) is not None
     with pytest.raises(KiteToolError, match="đang có một lần đo chạy"):      # one run at a time
         asyncio.run(ops.bench_start(confirm=True, label="v7", repo_source=str(repo)))
-    bench.release_lock(lock)
+    bench.release_lock(ops.state_dir / bench.LOCK_NAME)
     listed = asyncio.run(ops.cleanup())
     assert listed["removed"] is False and listed["folders"] == 0
     # An update while a task holds a worker would cut it off.

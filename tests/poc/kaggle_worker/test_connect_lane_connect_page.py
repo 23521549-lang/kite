@@ -91,11 +91,20 @@ def _fake_scan(verdict, *, lock=None, rule="test-finding", severity="high"):
     return scan
 
 
+def _src_dir(site):
+    """Thư mục mã nguồn MCP thật dưới state dir (thư mục con được phép;
+    chính gốc state dir bị luật F2 chặn — không phải mã nguồn)."""
+    src = site["path"] / "mcp-src"
+    src.mkdir(exist_ok=True)
+    (src / "server.py").write_text("x = 1\n")
+    return src
+
+
 def _create_source_mcp(site, headers, *, name="local", command=("python3", "server.py")):
     response = site["client"].post(
         "/api/connect/mcp",
         json={"name": name, "kind": "source",
-              "config": {"path": str(site["path"]), "command": list(command)}},
+              "config": {"path": str(_src_dir(site)), "command": list(command)}},
         headers=headers)
     assert response.status_code == 200, response.text
     return response.json()
@@ -568,16 +577,38 @@ def test_connect_page_tabs_and_scan_on_add_present_in_source():
     / Công cụ, form Thêm MCP + Thêm Skill, thêm xong quét ngay (onAdded ->
     runScan -> scanConnectMcp/scanConnectSkill), nhãn "Đang quét…" / "Chưa
     quét", và fallback sửa "tạo mới -> quét mới -> xóa cũ" trong
-    Connect.api.ts. Route 'connect' vẫn có trong App.tsx."""
+    Connect.api.ts. Route 'connect' vẫn có trong App.tsx.
+
+    Tab sau UI rebuild là tablist tùy biến (``div.cn-tabs[role=tablist]`` +
+    3 ``button[role=tab]``), không còn Mantine ``Tabs.Tab`` — test cũ đòi
+    chuỗi ``<Tabs.Tab value="mcp">`` nên đỏ dù sản phẩm vẫn đủ 3 tab
+    (lane c2-e2e xác định: test cũ lệch cấu trúc, sản phẩm không mất tab).
+    Khóa hành vi thật: đúng 3 tab với khóa mcp/skill/platform, nhãn
+    MCP/Skill/Công cụ kèm số đếm, ``aria-selected`` + ``onClick`` đổi tab,
+    tab mặc định là MCP, và mỗi tab có panel riêng hiện theo tab đang chọn
+    (chuyển tab thật được khóa thêm ở test_connect_e2e.py)."""
     connect_tsx = (REPO_ROOT / "web" / "src" / "pages" / "Connect.tsx").read_text(
         encoding="utf-8")
     connect_api = (REPO_ROOT / "web" / "src" / "pages" / "Connect.api.ts").read_text(
         encoding="utf-8")
     vi = (REPO_ROOT / "web" / "src" / "i18n" / "vi.ts").read_text(encoding="utf-8")
     app_tsx = (REPO_ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert '<Tabs.Tab value="mcp">MCP</Tabs.Tab>' in connect_tsx
-    assert '<Tabs.Tab value="skill">Skill</Tabs.Tab>' in connect_tsx
-    assert '<Tabs.Tab value="platform">Công cụ</Tabs.Tab>' in connect_tsx
+    # 3 tab chuyển được: tablist + đúng 3 nút tab, mặc định mở tab MCP.
+    assert 'className="cn-tabs" role="tablist"' in connect_tsx
+    assert connect_tsx.count('role="tab"') == 3
+    assert connect_tsx.count('role="tabpanel"') == 3
+    assert "useState<TabKey>('mcp')" in connect_tsx
+    for key, label_expr, count_expr in (
+            ("mcp", "MCP", "{mcp.length}"),
+            ("skill", "Skill", "{skills.length}"),
+            # Nhãn tab Công cụ đi qua i18n (connect.tab.tools), không còn
+            # chuỗi cứng trong Connect.tsx.
+            ("platform", "{t('connect.tab.tools')}", "{platforms.length}")):
+        assert f"aria-selected={{tab === '{key}'}}" in connect_tsx
+        assert f"onClick={{() => setTab('{key}')}}" in connect_tsx
+        assert f"{label_expr} <span className=\"cn-tab-count\">{count_expr}</span>" in connect_tsx
+        assert f"{{tab === '{key}' ? (" in connect_tsx
+    assert '"connect.tab.tools": "Công cụ"' in vi
     assert "AddMcpModal" in connect_tsx and "AddSkillModal" in connect_tsx
     assert "EditMcpModal" in connect_tsx and "EditSkillModal" in connect_tsx
     # Thêm xong quét ngay: onAdded của cả hai form đều gọi runScan, runScan gọi
@@ -586,9 +617,9 @@ def test_connect_page_tabs_and_scan_on_add_present_in_source():
     assert "runScan('skill', item)" in connect_tsx
     assert "scanConnectMcp(item.id)" in connect_tsx
     assert "scanConnectSkill(item.id)" in connect_tsx
-    # Nhãn trạng thái quét trên thẻ.
-    assert "Đang quét…" in connect_tsx
-    assert "Chưa quét" in connect_tsx
+    # Nhãn trạng thái quét trên thẻ (qua i18n, giá trị VI khóa ở dưới).
+    assert "t('connect.scan.running')" in connect_tsx
+    assert "t('connect.scan.none')" in connect_tsx
     assert '"connect.scan.none": "Chưa quét."' in vi
     assert '"connect.scan.running": "Đang quét…"' in vi
     assert '"connect.status.pending-scan": "chờ quét"' in vi

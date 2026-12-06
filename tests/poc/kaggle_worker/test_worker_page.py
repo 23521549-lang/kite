@@ -116,10 +116,12 @@ def test_duplicate_worker_id_is_rejected(site):
     assert client.post("/api/workers", headers=headers, json={
         "type": "openai", "id": "groq", "base_url": "https://api.example/v1", "models": ["llama"], "api_key": "sk-fake"}).status_code == 200
     before = snapshot(site)
+    # Trùng id là xung đột trạng thái: API trả 409 (app.py POST /api/workers),
+    # không phải body sai 400; config giữ nguyên sau cả hai lần bị chặn.
     assert client.post("/api/workers", headers=headers, json={
-        "type": "openai", "id": "groq", "base_url": "https://api.example/v1", "models": ["other"], "api_key": "sk-other"}).status_code == 400
+        "type": "openai", "id": "groq", "base_url": "https://api.example/v1", "models": ["other"], "api_key": "sk-other"}).status_code == 409
     assert client.post("/api/workers", headers=headers, json={
-        "type": "openai", "id": "kaggle-han", "base_url": "https://api.example/v1", "models": ["llama"], "api_key": "sk-other"}).status_code == 400
+        "type": "openai", "id": "kaggle-han", "base_url": "https://api.example/v1", "models": ["llama"], "api_key": "sk-other"}).status_code == 409
     assert_unchanged(site, before)
 
 
@@ -177,6 +179,25 @@ def test_label_can_be_edited_and_cleared(site):
     assert client.patch("/api/workers/groq", headers=headers, json={"label": 5}).status_code == 400
 
 
+def test_enabled_can_be_toggled_off_and_on_via_patch(site):
+    """W6: công tắc "Bật / tắt" trên thẻ gọi PATCH enabled — BE đã hỗ trợ sẵn
+    (EDITABLE có "enabled"), không cần gateway; hàng GET phản ánh ngay."""
+    headers, client = signed_in(site), site["client"]
+
+    def row():
+        return next(r for r in client.get("/api/workers").json()["workers"] if r["id"] == "kaggle-han")
+
+    assert row()["enabled"] is True
+    off = client.patch("/api/workers/kaggle-han", headers=headers, json={"enabled": False})
+    assert off.status_code == 200 and off.json()["restart_needed"] is True
+    assert providers(site)[0]["enabled"] is False
+    assert row()["enabled"] is False
+    on = client.patch("/api/workers/kaggle-han", headers=headers, json={"enabled": True})
+    assert on.status_code == 200
+    assert providers(site)[0]["enabled"] is True
+    assert row()["enabled"] is True
+
+
 # ---------------------------------------------------------------- hạn mức: 1 mức theo loại worker
 def test_relay_caps_are_daily_and_monthly_only(site):
     headers, client = signed_in(site), site["client"]
@@ -217,6 +238,48 @@ def test_kaggle_has_no_spend_caps(site):
     assert "relay" not in provider and "caps" not in provider
     assert client.patch("/api/workers/kaggle-han", headers=headers, json={"daily_cap": 5}).status_code == 400
     assert client.patch("/api/workers/kaggle-han", headers=headers, json={"price_in": 1}).status_code == 400
+
+
+def test_kaggle_gpu_quota_hours_are_set_at_create_and_editable(site):
+    # Trần quota GPU (giờ) ở Bước 2 form Kaggle là trường nhập thật (demo:
+    # mặc định 30 giờ), không phải chữ chỉ-đọc: tạo với 25 giờ thì config giữ
+    # 90000 giây, danh sách worker trả gpu_hours=25 cho form sửa, sửa thành
+    # 10 giờ qua PATCH thì config còn 36000 giây. Giờ âm bị từ chối.
+    headers, client = signed_in(site), site["client"]
+    added = client.post("/api/workers", headers=headers, json={
+        "type": "kaggle", "id": "kaggle-quota", "gpu_hours": 25,
+        "kernel": "hanle/kite-worker-moi", "kaggle_api_token": "kgat-fake"})
+    assert added.status_code == 200, added.text
+    provider = providers(site)[-1]
+    assert provider["quota"]["gpu_seconds"] == 25 * 3600
+    rows = client.get("/api/workers", headers=headers).json()["workers"]
+    row = next(w for w in rows if w["id"] == "kaggle-quota")
+    assert row["kaggle"]["gpu_hours"] == 25
+    patched = client.patch("/api/workers/kaggle-quota", headers=headers, json={"gpu_hours": 10})
+    assert patched.status_code == 200, patched.text
+    assert providers(site)[-1]["quota"]["gpu_seconds"] == 10 * 3600
+    refused = client.patch("/api/workers/kaggle-quota", headers=headers, json={"gpu_hours": -1})
+    assert refused.status_code == 400
+    assert providers(site)[-1]["quota"]["gpu_seconds"] == 10 * 3600
+
+
+def test_kaggle_without_kernel_row_still_carries_gpu_hours(site):
+    # Worker Kaggle không notebook tự bật (không launch) không có khối
+    # "kaggle" trong hàng danh sách; trần quota vẫn phải về form sửa qua
+    # gpu_hours cấp hàng, không rơi về mặc định 30 giờ (Điểm 1, 03/12/2026).
+    headers, client = signed_in(site), site["client"]
+    added = client.post("/api/workers", headers=headers, json={
+        "type": "kaggle", "id": "kaggle-manual", "gpu_hours": 25})
+    assert added.status_code == 200, added.text
+    rows = client.get("/api/workers", headers=headers).json()["workers"]
+    row = next(w for w in rows if w["id"] == "kaggle-manual")
+    assert "kaggle" not in row
+    assert row["gpu_hours"] == 25
+    patched = client.patch("/api/workers/kaggle-manual", headers=headers, json={"gpu_hours": 10})
+    assert patched.status_code == 200, patched.text
+    rows = client.get("/api/workers", headers=headers).json()["workers"]
+    row = next(w for w in rows if w["id"] == "kaggle-manual")
+    assert row["gpu_hours"] == 10
 
 
 def test_a_paid_worker_without_caps_gets_a_warning(site):
@@ -368,7 +431,9 @@ def test_delete_removes_the_worker_and_only_its_own_key_files(site):
 
 
 def test_delete_keeps_a_key_file_shared_with_another_worker(tmp_path):
-    """Hai worker trỏ cùng một file key (sửa tay): xóa worker nào cũng không được xóa file chung."""
+    """Hai worker trỏ cùng một file key (sửa tay): file được giữ khi còn worker
+    tham chiếu; worker tham chiếu cuối cùng bị xóa thì file bị dọn (A5 lỗi #7 —
+    không để lại file secret mồ côi)."""
     from poc.kaggle_worker.config import validate_config
 
     raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
@@ -386,22 +451,265 @@ def test_delete_keeps_a_key_file_shared_with_another_worker(tmp_path):
     validate_config(raw)
     shared = Path(shared_ref[5:])
     assert wk.remove_worker(config_path, "groq")["secret_files_removed"] == []
+    assert shared.exists()          # custom còn tham chiếu: xóa groq không được gỡ file chung
+    assert wk.remove_worker(config_path, "custom")["secret_files_removed"] == ["api_key_groq"]
+    assert not shared.exists()      # không còn ai tham chiếu: dọn mồ côi (A5 lỗi #7)
+
+
+def test_delete_keeps_a_shared_runpod_key_file(tmp_path):
+    """Cùng họ với api_key dùng chung: runpod_api_key dùng chung được giữ khi còn
+    worker tham chiếu và bị dọn khi người tham chiếu cuối bị xóa; key pod riêng
+    của từng worker bị xóa theo worker đó."""
+    from poc.kaggle_worker.config import validate_config
+
+    raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(raw))
+    for wid in ("rp-1", "rp-2"):
+        wk.add_worker(config_path, {"type": "runpod", "id": wid, "pod_id": f"pod-{wid}", "models": ["llama"],
+                                    "runpod_api_key": f"rp-{wid}", "api_key": f"sk-{wid}", "price_hour": 1.5})
+    raw = json.loads(config_path.read_text())
+    shared_ref = next(p for p in raw["providers"] if p["id"] == "rp-1")["secrets"]["runpod_api_key"]
+    for provider in raw["providers"]:
+        if provider["id"] == "rp-2":
+            provider["secrets"]["runpod_api_key"] = shared_ref
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    shared = Path(shared_ref[5:])
+    assert wk.remove_worker(config_path, "rp-1")["secret_files_removed"] == ["api_key_rp-1"]
+    assert shared.exists()          # rp-2 còn tham chiếu file RunPod dùng chung
+    assert wk.remove_worker(config_path, "rp-2")["secret_files_removed"] == ["runpod_api_key_rp-1", "api_key_rp-2"]
+    assert not shared.exists()      # không còn ai tham chiếu: dọn mồ côi (A5 lỗi #7)
+
+
+def test_delete_keeps_a_shared_kaggle_worker_token_file(tmp_path):
+    """Cùng họ: worker_token dùng chung giữa hai worker Kaggle được giữ khi còn
+    worker tham chiếu và bị dọn khi người tham chiếu cuối bị xóa;
+    kaggle_api_token riêng của từng worker bị xóa theo worker đó."""
+    from poc.kaggle_worker.config import validate_config
+
+    raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(raw))
+    wk.add_worker(config_path, _kaggle_body("k1"))
+    wk.add_worker(config_path, _kaggle_body("k2"))
+    raw = json.loads(config_path.read_text())
+    shared_ref = next(p for p in raw["providers"] if p["id"] == "k1")["secrets"]["worker_token"]
+    for provider in raw["providers"]:
+        if provider["id"] == "k2":
+            provider["secrets"]["worker_token"] = shared_ref
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    shared = Path(shared_ref[5:])
+    assert wk.remove_worker(config_path, "k1")["secret_files_removed"] == ["kaggle_api_token_k1"]
+    assert shared.exists()          # k2 còn tham chiếu worker_token dùng chung
+    assert wk.remove_worker(config_path, "k2")["secret_files_removed"] == ["worker_token_k1", "kaggle_api_token_k2"]
+    assert not shared.exists()      # không còn ai tham chiếu: dọn mồ côi (A5 lỗi #7)
+
+
+def test_delete_keeps_a_secret_file_referenced_by_another_kind(tmp_path):
+    """Quét tham chiếu tính mọi provider còn lại, kể cả khác loại adapter:
+    relay trỏ api_key vào file worker_token của worker pull thì xóa worker
+    pull không được gỡ file đó; xóa nốt relay (người tham chiếu cuối) thì
+    file bị dọn mồ côi."""
+    from poc.kaggle_worker.config import validate_config
+
+    raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
+    (tmp_path / "secrets" / "worker_token_kaggle-han").write_text("w" * 32 + "\n")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(raw))
+    wk.add_worker(config_path, {"type": "openai", "id": "relay1", "base_url": "https://api.example/v1",
+                                "models": ["llama"], "api_key": "sk-fake"})
+    raw = json.loads(config_path.read_text())
+    shared_ref = next(p for p in raw["providers"] if p["id"] == "kaggle-han")["secrets"]["worker_token"]
+    for provider in raw["providers"]:
+        if provider["id"] == "relay1":
+            provider["secrets"]["api_key"] = shared_ref
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    shared = Path(shared_ref[5:])
+    assert wk.remove_worker(config_path, "kaggle-han")["secret_files_removed"] == ["kaggle_api_token_kaggle-han"]
+    assert shared.exists()          # relay1 còn tham chiếu file worker_token này
+    assert wk.remove_worker(config_path, "relay1")["secret_files_removed"] == ["worker_token_kaggle-han"]
+    assert not shared.exists()      # không còn ai tham chiếu: dọn mồ côi (A5 lỗi #7)
+
+
+def test_delete_removes_own_key_file_named_by_worker_id(tmp_path):
+    """worker_id khác id: file key mang worker_id vẫn là file của chính worker
+    đó, xóa worker (theo id) thì file bị gỡ."""
+    from poc.kaggle_worker.config import validate_config
+
+    raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(raw))
+    wk.add_worker(config_path, {"type": "openai", "id": "groq", "base_url": "https://api.example/v1",
+                                "models": ["llama"], "api_key": "sk-fake"})
+    raw = json.loads(config_path.read_text())
+    secrets_dir = tmp_path / "secrets"
+    (secrets_dir / "api_key_groq").rename(secrets_dir / "api_key_groq-w")
+    for provider in raw["providers"]:
+        if provider["id"] == "groq":
+            provider["worker_id"] = "groq-w"
+            provider["secrets"]["api_key"] = f"file:{secrets_dir / 'api_key_groq-w'}"
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    assert wk.remove_worker(config_path, "groq")["secret_files_removed"] == ["api_key_groq-w"]
+    assert not (secrets_dir / "api_key_groq-w").exists()
+
+
+def _shared_config(tmp_path, bodies, shares):
+    """Config tạm: thêm các worker trong ``bodies`` rồi sửa tay ref theo ``shares``
+    {worker_id: (secret_key, worker_id_nguồn)}; trả (config_path, {id: provider})."""
+    from poc.kaggle_worker.config import validate_config
+
+    raw = raw_config(tmp_path, launch={"kernel": "hanle/kite-worker"})
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(raw))
+    for body in bodies:
+        wk.add_worker(config_path, body)
+    raw = json.loads(config_path.read_text())
+    by_id = {p["id"]: p for p in raw["providers"]}
+    for wid, (key, source) in shares.items():
+        by_id[wid]["secrets"][key] = by_id[source]["secrets"][key]
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    return config_path, by_id
+
+
+def _openai_body(wid):
+    return {"type": "openai", "id": wid, "base_url": "https://api.example/v1",
+            "models": ["llama"], "api_key": f"sk-{wid}"}
+
+
+def test_delete_shared_key_file_with_three_referencers(tmp_path):
+    """Tấn công quét tham chiếu: 3 worker cùng trỏ api_key_groq; xóa chủ file
+    trước và một worker dùng chung nữa file vẫn còn, chỉ khi người tham chiếu
+    cuối cùng bị xóa file mới bị dọn."""
+    config_path, by_id = _shared_config(
+        tmp_path, [_openai_body("groq"), _openai_body("custom"), _openai_body("third")],
+        {"custom": ("api_key", "groq"), "third": ("api_key", "groq")})
+    shared = Path(by_id["groq"]["secrets"]["api_key"][5:])
+    assert wk.remove_worker(config_path, "groq")["secret_files_removed"] == []
     assert shared.exists()
     assert wk.remove_worker(config_path, "custom")["secret_files_removed"] == []
-    assert shared.exists()          # tên file là của groq nên custom cũng không được xóa nó
+    assert shared.exists()          # third còn tham chiếu
+    assert wk.remove_worker(config_path, "third")["secret_files_removed"] == ["api_key_groq"]
+    assert not shared.exists()
+
+
+def test_delete_shared_worker_token_with_three_referencers(tmp_path):
+    """Cùng tấn công trên worker_token: 3 worker Kaggle dùng chung
+    worker_token_k1; file chỉ bị dọn khi người tham chiếu cuối bị xóa."""
+    config_path, by_id = _shared_config(
+        tmp_path, [_kaggle_body("k1"), _kaggle_body("k2"), _kaggle_body("k3")],
+        {"k2": ("worker_token", "k1"), "k3": ("worker_token", "k1")})
+    shared = Path(by_id["k1"]["secrets"]["worker_token"][5:])
+    assert wk.remove_worker(config_path, "k1")["secret_files_removed"] == ["kaggle_api_token_k1"]
+    assert shared.exists()
+    assert wk.remove_worker(config_path, "k2")["secret_files_removed"] == ["kaggle_api_token_k2"]
+    assert shared.exists()          # k3 còn tham chiếu
+    assert wk.remove_worker(config_path, "k3")["secret_files_removed"] == ["worker_token_k1", "kaggle_api_token_k3"]
+    assert not shared.exists()
+
+
+def test_delete_shared_key_file_through_a_symlink_ref(tmp_path):
+    """Tấn công đường dẫn: ref sửa tay trỏ qua symlink trong secrets/ tới
+    api_key_groq — so sánh theo đường dẫn đã resolve vẫn nhận ra file chung."""
+    from poc.kaggle_worker.config import validate_config
+
+    config_path, by_id = _shared_config(tmp_path, [_openai_body("groq"), _openai_body("custom")], {})
+    shared = Path(by_id["groq"]["secrets"]["api_key"][5:])
+    link = tmp_path / "secrets" / "link_groq"
+    link.symlink_to(shared)
+    raw = json.loads(config_path.read_text())
+    for provider in raw["providers"]:
+        if provider["id"] == "custom":
+            provider["secrets"]["api_key"] = f"file:{link}"
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    assert wk.remove_worker(config_path, "groq")["secret_files_removed"] == []
+    assert shared.exists()          # ref qua symlink vẫn tính là tham chiếu file chung
+    assert wk.remove_worker(config_path, "custom")["secret_files_removed"] == ["api_key_groq"]
+    assert not shared.exists()
+
+
+def test_delete_worker_with_env_secret_ref_removes_no_file(tmp_path):
+    """Ref env: không phải file: xóa worker không gỡ file nào và không lỗi,
+    kể cả khi file key cũ của worker còn nằm trên đĩa."""
+    from poc.kaggle_worker.config import validate_config
+
+    config_path, _by_id = _shared_config(tmp_path, [_openai_body("groq")], {})
+    raw = json.loads(config_path.read_text())
+    for provider in raw["providers"]:
+        if provider["id"] == "groq":
+            provider["secrets"]["api_key"] = "env:KITE_TEST_KEY"
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    assert wk.remove_worker(config_path, "groq")["secret_files_removed"] == []
+    assert (tmp_path / "secrets" / "api_key_groq").exists()
+
+
+def test_delete_never_removes_a_secret_file_outside_the_secrets_dir(tmp_path):
+    """Tấn công biên thư mục: ref sửa tay trỏ tới file mang tiền tố api_key_
+    nhưng nằm ngoài secrets/ — xóa cả hai worker cũng không được gỡ file đó."""
+    from poc.kaggle_worker.config import validate_config
+
+    config_path, _by_id = _shared_config(tmp_path, [_openai_body("groq"), _openai_body("custom")], {})
+    outside = tmp_path / "api_key_outside"
+    outside.write_text("sk-outside\n")
+    raw = json.loads(config_path.read_text())
+    for provider in raw["providers"]:
+        if provider["id"] in ("groq", "custom"):
+            provider["secrets"]["api_key"] = f"file:{outside}"
+    config_path.write_text(json.dumps(raw))
+    validate_config(raw)
+    assert wk.remove_worker(config_path, "groq")["secret_files_removed"] == []
+    assert wk.remove_worker(config_path, "custom")["secret_files_removed"] == []
+    assert outside.exists()
 
 
 def test_delete_is_reachable_from_the_card_menu():
     """DELETE /api/workers/{id} có ở back end VÀ tới được từ giao diện: mỗi khung worker có menu
-    ⋯ (IconDotsVertical) với mục "Xóa" mở modal xác nhận rồi gọi deleteWorker — khác với bản
-    gốc b488932 (chưa có nút xóa nào, chỉ back end có DELETE)."""
+    ⋯ (nút ``<button class="worker-dots">``) với mục Xóa (khóa i18n ``workers.card.delete``) ở
+    cuối menu sau divider, màu đỏ (class ``danger``), mở modal xác nhận rồi gọi deleteWorker —
+    khác với bản gốc b488932 (chưa có nút xóa nào, chỉ back end có DELETE). Nút ⋯ là nút text thuần
+    (lane worker-vis bỏ IconDotsVertical); ý đồ test giữ nguyên: menu tới được + Xóa mở xác nhận.
+    Chữ hiển thị đi qua i18n (Pha 3 Việc 2-B) nên test ghim khóa ``t()`` + vị trí trong menu +
+    giá trị vi/en ở file dịch, không ghim chuỗi tiếng Việt cứng trong Workers.tsx: chuỗi "Xóa"
+    còn sót trong comment đầu file từng làm khẳng định cũ (``"Xóa" in workers_page``) đúng giả
+    tạo trong khi ``"Xóa worker"`` đã chuyển sang khóa ``workers.card.delete-worker``."""
     workers_page = (ROOT / "web" / "src" / "pages" / "Workers.tsx").read_text(encoding="utf-8")
     workers_api = (ROOT / "web" / "src" / "pages" / "Workers.api.ts").read_text(encoding="utf-8")
-    assert "deleteWorker" in workers_page and "Xóa" in workers_page and "IconDotsVertical" in workers_page
+    workers_css = (ROOT / "web" / "src" / "pages" / "Workers.css").read_text(encoding="utf-8")
+    vi = (ROOT / "web" / "src" / "i18n" / "vi.ts").read_text(encoding="utf-8")
+    en = (ROOT / "web" / "src" / "i18n" / "en.ts").read_text(encoding="utf-8")
+    # Nút ⋯ trên thẻ + đường gọi API xóa.
+    assert "worker-dots" in workers_page and "deleteWorker" in workers_page
     assert "deleteWorker" in workers_api
     match = re.search(r"export const deleteWorker = \(id: string\) => del\(`([^`]+)`\)", workers_api)
     assert match and match.group(1) == "/api/workers/${encodeURIComponent(id)}"
-    assert "setDeleteOpen(true)" in workers_page and "Xóa worker" in workers_page
+    # Mục Xóa: mục cuối của menu ⋯, nằm sau divider, class danger, bấm là mở modal xác nhận.
+    dropdown = workers_page.split('<Menu.Dropdown className="worker-menu-dropdown">', 1)[1].split(
+        "</Menu.Dropdown>", 1)[0]
+    delete_item = '<Menu.Item className="worker-menu-item danger" onClick={() => setDeleteOpen(true)}>'
+    assert delete_item in dropdown and "{t('workers.card.delete')}" in dropdown
+    assert dropdown.index('<Menu.Divider className="worker-menu-divider" />') < dropdown.index(delete_item)
+    assert dropdown.rindex("<Menu.Item") == dropdown.index(delete_item)  # không Menu.Item nào sau Xóa
+    # Màu đỏ của class danger: #f08383 = rgb(240, 131, 131) đo trên UI thật ở Pha 3 Việc 2-B (4b).
+    danger_rule = re.search(r"\.mantine-Menu-item\.worker-menu-item\.danger \{([^}]*)\}", workers_css)
+    assert danger_rule and "color: #f08383" in danger_rule.group(1)
+    # Modal xác nhận: tiêu đề/mô tả/nút xóa qua khóa i18n; nút xóa gọi confirmDelete -> deleteWorker.
+    assert "title={t('workers.card.delete-title', { name: label })}" in workers_page
+    assert "{t('workers.card.delete-desc')}" in workers_page
+    assert "{deleting ? t('common.deleting') : t('workers.card.delete-worker')}" in workers_page
+    assert "await deleteWorker(w.id)" in workers_page
+    # Giá trị dịch ghim ở file i18n (nơi chuỗi thuộc về): vi giữ đúng chữ demo, en có bản dịch;
+    # chuỗi cứng "Xóa worker" không được quay lại Workers.tsx (bản EN sẽ hiện tiếng Việt).
+    assert '"workers.card.delete": "Xóa"' in vi and '"workers.card.delete": "Delete"' in en
+    assert '"workers.card.delete-worker": "Xóa worker"' in vi
+    assert '"workers.card.delete-worker": "Delete worker"' in en
+    assert '"workers.card.delete-title": "Xóa worker {name}?"' in vi
+    assert "Xóa worker" not in workers_page
 
 
 # ---------------------------------------------------------------- Muse qua sidecar CLIProxyAPI
@@ -424,7 +732,7 @@ def test_muse_worker_uses_the_sidecar_with_zero_price(site):
     row = next(r for r in client.get("/api/workers").json()["workers"] if r["id"] == "muse-1")
     assert row["type"] == "openai" and row["brand"] == "Meta (Muse)"
     assert client.post("/api/workers", headers=headers, json={
-        "type": "muse", "id": "muse-1"}).status_code == 400                 # trùng id vẫn bị chặn
+        "type": "muse", "id": "muse-1"}).status_code == 409                 # trùng id vẫn bị chặn (409 xung đột trạng thái)
 
 
 def test_muse_worker_accepts_only_standard_models(site):
@@ -533,7 +841,10 @@ def test_a_listing_with_no_models_and_no_typed_model_skips_the_probe():
 
 
 def test_anthropic_listing_uses_its_default_base_url():
-    result, session = _probe("anthropic", {("GET", "/v1/models"): _LISTED,
+    # Danh sách chứa claude-test để probe chạy: model đã gõ vắng mặt
+    # trong danh sách không bị cắt là unusable không probe (05/12/2026).
+    result, session = _probe("anthropic", {("GET", "/v1/models"): _FakeResponse(
+                                               200, {"data": [{"id": "claude-test"}]}),
                                            ("POST", "/v1/messages"): _FakeResponse(
                                                200, {"usage": {"input_tokens": 1, "output_tokens": 1}})},
                              type="anthropic", models=["claude-test"])
@@ -543,8 +854,15 @@ def test_anthropic_listing_uses_its_default_base_url():
 
 def test_muse_connection_is_probed_at_the_sidecar_not_at_meta():
     without_key = asyncio.run(wk.test_connection({"type": "muse", "models": ["muse-spark-1.3"]}))
-    assert without_key == {"ok": False, "detail": "worker Muse cần khóa sidecar (khóa Kite đã tạo khi thêm worker)"}
-    result, session = _probe("muse", {("GET", "/v1/models"): _LISTED,
+    assert without_key == {"ok": False,
+                           "detail": "chưa có khóa sidecar (khóa do Kite sinh khi đăng nhập Meta "
+                                     "lần đầu qua sidecar) — đăng nhập Meta ở hộp hướng dẫn trước "
+                                     "khi thử kết nối; đã đăng nhập rồi thì mở lại form để đọc "
+                                     "khóa mới"}
+    # Sidecar đã đăng nhập liệt kê model Muse thật; danh sách không có model
+    # Muse nào (như _LISTED m1/m2) nghĩa là chưa đăng nhập Meta (V3-8).
+    result, session = _probe("muse", {("GET", "/v1/models"): _FakeResponse(
+                                          200, {"data": [{"id": "muse-spark-1.3"}]}),
                                       ("POST", "/chat/completions"): _FakeResponse(
                                           200, {"usage": {"prompt_tokens": 1, "completion_tokens": 1}})},
                              type="muse", api_key="sk-sidecar-fake", models=["muse-spark-1.3"])

@@ -409,6 +409,7 @@ if [ -n "$GIT_ASKPASS" ]; then echo "ASKPASS_SET:1"; fi
 if [ -n "$KITE_PAT_ASKPASS" ]; then echo "PAT_ENV_SET:1"; fi
 } >> "$KITE_STUB_LOG"
 case "$*" in
+*remote*get-url*) echo "https://github.com/acme/demo.git" ;;
 *rev-parse*HEAD*) echo 00000000000000000000000000000000000000aa ;;
 *clone*--quiet*)
   dest=$(eval "echo \\${$#}")

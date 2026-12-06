@@ -1,5 +1,6 @@
-"""Bench standard v1: the validator accepts a good task and rejects each kind
-of bad task with a structured error naming the missing field."""
+"""Bench standard v2: the validator accepts a good task (one primary
+``axis``; legacy ``axes`` migrates to its first element) and rejects each
+kind of bad task with a structured error naming the missing field."""
 
 from __future__ import annotations
 
@@ -56,9 +57,14 @@ def test_valid_task_parses(tmp_path):
     assert task is not None
     assert task.id == "t1-speed"
     assert task.axes == ("Coding", "Tốc độ")
+    # v2 migration: primary axis = first legacy element, recorded.
+    assert task.axis == "Coding"
+    assert task.migrated_from_axes == ("Coding", "Tốc độ")
     assert task.par_seconds == 120
     assert task.source_path == path
     assert task.to_dict()["axes"] == ["Coding", "Tốc độ"]
+    assert task.to_dict()["axis"] == "Coding"
+    assert task.to_dict()["migrated_from_axes"] == ["Coding", "Tốc độ"]
 
 
 def test_valid_task_text_round_trip():
@@ -109,13 +115,45 @@ def test_bad_axis_is_invalid_enum_and_duplicate_is_flagged():
     assert any(e.code == "duplicate_axis" for e in errs)
     errs = errors_for(valid_data(axes=[]))
     assert any(e.field == "axes" for e in errs)
+    errs = errors_for(valid_data(axis="Nhanh"))
+    assert any(e.field == "axis" and e.code == "invalid_enum" for e in errs)
+
+
+def test_primary_axis_declaration_and_migration():
+    # New v2 task: ``axis`` alone, no legacy list.
+    data = valid_data(axis="Tốc độ")
+    data.pop("axes")
+    assert errors_for(data) == []
+    task = bs.parse_task_data(data)
+    assert task.axis == "Tốc độ" and task.axes == ("Tốc độ",)
+    assert task.migrated_from_axes == ()
+    # Legacy single-axis list migrates silently to that axis.
+    task = bs.parse_task_data(valid_data(axes=["Coding"]))
+    assert task.axis == "Coding" and task.migrated_from_axes == ()
+    # Legacy multi-axis list: primary = first element, migration recorded.
+    task = bs.parse_task_data(valid_data(axes=["Đúng việc", "Coding"],
+                                         expected_files=["stats.py"]))
+    assert task.axis == "Đúng việc"
+    assert task.migrated_from_axes == ("Đúng việc", "Coding")
+    # axis + axes agreeing on the primary is accepted; disagreeing is not.
+    assert errors_for(valid_data(axis="Coding", axes=["Coding", "Tốc độ"])) == []
+    errs = errors_for(valid_data(axis="Tốc độ", axes=["Coding", "Tốc độ"]))
+    assert any(e.field == "axis" and e.code == "conflicting_axis" for e in errs)
+    # Neither declared: the primary axis is the missing field.
+    data = valid_data()
+    data.pop("axes")
+    errs = errors_for(data)
+    assert any(e.field == "axis" and e.code == "missing_field" for e in errs)
 
 
 def test_missing_required_top_level_fields():
     data = valid_data()
-    for key in ("id", "goal", "kind", "language", "axes", "difficulty", "timeouts", "environment"):
+    for key in ("id", "goal", "kind", "language", "difficulty", "timeouts", "environment"):
         errs = errors_for({k: v for k, v in data.items() if k != key})
         assert any(e.field == key and e.code == "missing_field" for e in errs), key
+    # Removing the legacy axes list reports the v2 primary-axis field.
+    errs = errors_for({k: v for k, v in data.items() if k != "axes"})
+    assert any(e.field == "axis" and e.code == "missing_field" for e in errs)
 
 
 def test_top_level_must_be_a_mapping():
@@ -140,6 +178,7 @@ def test_missing_file_is_one_structured_error(tmp_path):
 # ---------------------------------------------------------------- per-axis required fields
 @pytest.mark.parametrize("axes,missing", [
     (["Tốc độ"], "par_seconds"),
+    (["Chi phí"], "cost_budget_gpu_minutes"),
     (["Trí nhớ"], "lesson_ref"),
     (["Phân tích"], "expected_files"),
     (["Đúng việc"], "expected_files"),
@@ -149,10 +188,30 @@ def test_axis_without_its_required_field_is_invalid(axes, missing):
     data.pop("par_seconds", None)
     errs = errors_for(data)
     assert any(e.field == missing and e.code == "missing_required_for_axis" for e in errs), errs
+    # Same rule through the v2 ``axis`` declaration.
+    data = valid_data(axis=axes[0])
+    data.pop("axes")
+    data.pop("par_seconds", None)
+    errs = errors_for(data)
+    assert any(e.field == missing and e.code == "missing_required_for_axis" for e in errs), errs
+
+
+def test_only_primary_axis_fields_are_required():
+    # Migrated [Coding, Tốc độ]: scored on Coding alone, so par_seconds
+    # (Tốc độ's field) is no longer required.
+    data = valid_data(axes=["Coding", "Tốc độ"])
+    data.pop("par_seconds", None)
+    assert errors_for(data) == []
+    # The reverse order makes Tốc độ primary -- par is required again.
+    data = valid_data(axes=["Tốc độ", "Coding"])
+    data.pop("par_seconds", None)
+    errs = errors_for(data)
+    assert any(e.field == "par_seconds" and e.code == "missing_required_for_axis"
+               for e in errs)
 
 
 def test_axes_sharing_one_field_need_it_once():
-    # Phân tích + Đúng việc both need expected_files: one error, not two.
+    # Primary Phân tích needs expected_files: exactly one error for it.
     data = valid_data(axes=["Phân tích", "Đúng việc"])
     data.pop("par_seconds", None)
     errs = errors_for(data)
@@ -171,6 +230,77 @@ def test_par_seconds_must_be_positive_number():
     for bad in (0, -5, "120", True):
         errs = errors_for(valid_data(par_seconds=bad))
         assert any(e.field == "par_seconds" for e in errs), bad
+
+
+def test_non_finite_numbers_are_rejected_everywhere():
+    # b5-review R2: inf/NaN slip past ``value <= 0`` gates, so a task
+    # could declare par_seconds: .inf and pass Tốc độ unconditionally.
+    # Every numeric declaration must be finite.
+    import math
+    for bad in (math.inf, -math.inf, math.nan):
+        errs = errors_for(valid_data(par_seconds=bad))
+        assert any(e.field == "par_seconds" and e.code == "invalid_value"
+                   for e in errs), bad
+        errs = errors_for(valid_data(cost_budget_gpu_minutes=bad))
+        assert any(e.field == "cost_budget_gpu_minutes" for e in errs), bad
+        errs = errors_for(valid_data(cost_budget_usd=bad))
+        assert any(e.field == "cost_budget_usd" for e in errs), bad
+        errs = errors_for(valid_data(timeouts={"agent": bad}))
+        assert any(e.field == "timeouts.agent" for e in errs), bad
+        errs = errors_for(valid_data(difficulty=bad))
+        assert any(e.field == "difficulty" for e in errs), bad
+    # The YAML spellings (.inf/.nan) reach the same gate through the loader.
+    task, errs = bs.load_task_text(
+        "id: t\ngoal: g\nkind: code\nlanguage: en\n"
+        "axis: Tốc độ\ndifficulty: easy\ntimeouts: {agent: 60}\n"
+        "environment: {}\npar_seconds: .inf\n")
+    assert task is None
+    assert any(e.field == "par_seconds" for e in errs)
+    # Finite declarations still parse (no over-rejection).
+    data = valid_data(axis="Tốc độ", par_seconds=1e9)
+    data.pop("axes")
+    assert errors_for(data) == []
+
+
+def test_cost_budget_must_be_positive_number_and_parses():
+    for bad in (0, -1.5, "3", True):
+        errs = errors_for(valid_data(cost_budget_gpu_minutes=bad))
+        assert any(e.field == "cost_budget_gpu_minutes" for e in errs), bad
+    data = valid_data(axis="Chi phí", cost_budget_gpu_minutes=2.5)
+    data.pop("axes")
+    task = bs.parse_task_data(data)
+    assert task.axis == "Chi phí" and task.cost_budget_gpu_minutes == 2.5
+    assert task.to_dict()["cost_budget_gpu_minutes"] == 2.5
+
+
+def test_cost_usd_budget_parses_and_satisfies_cost_axis():
+    # A USD budget alone satisfies Chi phí (paid relay workers report
+    # dollars, not GPU minutes).
+    data = valid_data(axis="Chi phí", cost_budget_usd=0.5)
+    data.pop("axes")
+    assert errors_for(data) == []
+    task = bs.parse_task_data(data)
+    assert task.axis == "Chi phí" and task.cost_budget_usd == 0.5
+    assert task.cost_budget_gpu_minutes is None
+    assert task.to_dict()["cost_budget_usd"] == 0.5
+    # Both budgets together are valid too.
+    data = valid_data(axis="Chi phí", cost_budget_gpu_minutes=2.5, cost_budget_usd=0.5)
+    data.pop("axes")
+    assert errors_for(data) == []
+    task = bs.parse_task_data(data)
+    assert task.cost_budget_gpu_minutes == 2.5 and task.cost_budget_usd == 0.5
+    # Neither budget: the axis measures nothing -> structured error
+    # naming both fields.
+    data = valid_data(axis="Chi phí")
+    data.pop("axes")
+    errs = errors_for(data)
+    assert any(e.code == "missing_required_for_axis"
+               and "cost_budget_gpu_minutes" in e.message
+               and "cost_budget_usd" in e.message for e in errs), errs
+    # A USD budget must be a positive number, like the GPU one.
+    for bad in (0, -0.5, "0.5", True):
+        errs = errors_for(valid_data(cost_budget_usd=bad))
+        assert any(e.field == "cost_budget_usd" for e in errs), bad
 
 
 def test_stability_needs_no_per_task_field():

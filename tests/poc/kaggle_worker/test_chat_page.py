@@ -272,6 +272,16 @@ def test_list_keeps_archived_session_with_its_status(site):
 
 
 def test_chat_info_reports_opencode_unreachable_without_a_server(site):
+    # Hermetic: OpenCode phải trỏ tới cổng không ai nghe. Mặc định là
+    # 127.0.0.1:4096 — trùng cổng OpenCode của full deploy khi nó đang chạy,
+    # khi đó /api/info trả HTTP 401 thay vì ClientConnectorError.
+    import socket
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    site["ctx"].opencode_locator = lambda: (f"http://127.0.0.1:{port}", None)
     headers = signed_in(site)
     info = site["client"].get("/api/chat/info", headers=headers).json()
     assert info["ready"] is False                       # chưa có thư mục chat
@@ -559,3 +569,148 @@ def test_chat_page_served_as_spa(site):
     dist = PROJECT_ROOT / "web" / "dist"
     if (dist / "index.html").is_file():
         assert 'id="root"' in response.text        # build mới nhất mount đúng app
+
+
+def test_chat_page_source_has_no_spinner_and_uses_panel_tokens():
+    """Điểm 6 (03/12/2026) — cổng nguồn cho trang Chat (chạy không cần
+    trình duyệt; bản kiểm DOM nằm ở test_chat_page_e2e):
+
+    - không còn vòng quay: Chat.tsx không import/dùng Mantine Loader,
+      không dùng component Loading chung, không còn prop loading= của
+      Mantine (nó vẽ Loader) — trạng thái chờ là skeleton + chấm nhịp;
+    - rail Chat rộng theo token panel của Lane B (232/64), không số
+      inline 200/64, không còn khung chân rail trống;
+    - cột lịch sử mặc định 250px (catalog §3);
+    - skeleton tôn trọng prefers-reduced-motion trong Chat.css.
+    """
+    root = Path(__file__).resolve().parents[3]
+    tsx = (root / "web" / "src" / "pages" / "Chat.tsx").read_text(encoding="utf-8")
+    css = (root / "web" / "src" / "pages" / "Chat.css").read_text(encoding="utf-8")
+    assert "Loader" not in tsx, "Chat.tsx còn Mantine Loader (vòng quay)"
+    assert "<Loading" not in tsx, "Chat.tsx còn dùng component Loading (vòng quay)"
+    assert "loading={busy}" not in tsx and "loading={sending}" not in tsx, \
+        "còn prop loading= của Mantine (vẽ vòng quay) trên trang Chat"
+    assert "chat-msg-skeleton" in tsx and "chat-history-skeleton" in tsx, \
+        "thiếu skeleton tin nhắn/lịch sử"
+    # Pha 2 Việc 4: skeleton tin nhắn không hiện chữ "Đang tải…" cấp cột
+    # giữa — trạng thái chờ nói qua aria-label của container (Điểm 6);
+    # chữ hiện chỉ dành cho thông tin quá trình thật (mẫu Loading chung).
+    assert "status={t('common.loading')}" not in tsx, \
+        "skeleton Chat còn truyền chữ Đang tải hiện dưới khung xương"
+    msg_skel = tsx.split("function MessageSkeleton", 1)[1].split("function ", 1)[0]
+    assert "aria-label={t('common.loading')}" in msg_skel, \
+        "skeleton tin nhắn mất aria-label trạng thái chờ"
+    assert "<Text" not in msg_skel, \
+        "skeleton tin nhắn còn dòng chữ chờ hiện dưới khung xương"
+    assert "open ? 200" not in tsx, "rail Chat còn bề rộng inline 200"
+    assert "chat-rail-foot" not in tsx and "chat-rail-foot" not in css, \
+        "còn khung chân rail trống của Lane B"
+    assert "var(--kite-panel-w-expanded)" in css, "rail chưa dùng token panel xổ"
+    assert "var(--kite-panel-w-collapsed)" in css, "rail chưa dùng token panel thu"
+    assert "LAYOUT_KEYS.historyWidth, 250" in tsx, \
+        "cột lịch sử mặc định chưa phải 250px (catalog §3)"
+    assert "prefers-reduced-motion" in css, "skeleton chưa tôn trọng giảm chuyển động"
+
+
+def test_chat_notready_attack_guards_source():
+    """V1-9b — cổng nguồn cho các chốt tấn công trạng thái chưa sẵn sàng
+    (bản kiểm DOM/trực tiếp nằm ở UAT agent-9):
+
+    - cửa sổ tải /api/chat/info: cột giữa là ChatInfoSkeleton và nút
+      Phiên mới khóa cả khi info chưa về (không còn EmptyChat bấm được
+      rồi ăn toast 409); chốt newSession chặn qua isChatReady (info chưa
+      về hoặc chưa sẵn sàng; một vòng poll lỗi khi info cũ còn sẵn sàng
+      thì máy chủ quyết bằng 409 — U1 Pha 4, logic ở chatReady.ts);
+    - popover môi trường không để lại trạng thái mở ẩn khi composer khóa
+      (guard openAddEnv/chip + effect đóng picker khi disabled), nút "+"
+      hiện lý do khóa như nút gửi;
+    - hai tab đồng bộ panel/khung phải qua sự kiện storage;
+    - biên xếp chồng 62em là phần bù đúng của useMediaQuery min-width
+      (width < 62em, không chồng lấn tại 992px).
+    """
+    root = Path(__file__).resolve().parents[3]
+    tsx = (root / "web" / "src" / "pages" / "Chat.tsx").read_text(encoding="utf-8")
+    css = (root / "web" / "src" / "pages" / "Chat.css").read_text(encoding="utf-8")
+    app_css = (root / "web" / "src" / "app.css").read_text(encoding="utf-8")
+    sidebar = (root / "web" / "src" / "components" / "Sidebar.tsx").read_text(encoding="utf-8")
+
+    assert "function ChatInfoSkeleton" in tsx, "thiếu khung skeleton lúc tải info"
+    assert "!info && !opencodeId" in tsx, "cột giữa chưa tách nhánh đang tải info"
+    assert "newDisabled={!!notReadyKind || !info}" in tsx, \
+        "nút Phiên mới chưa khóa trong cửa sổ tải info"
+    assert "if (!isChatReady(info)) return" in tsx, \
+        "chốt newSession chưa chặn info chưa về/chưa sẵn sàng (isChatReady, U1 Pha 4)"
+    assert ".chat-loading-centre" in css, "thiếu CSS vùng skeleton lúc tải"
+
+    assert "if (disabled) return" in tsx, "openAddEnv chưa có chốt khi composer khóa"
+    assert "setPickerOpen(false)" in tsx and "setPickerAdd(false)" in tsx, \
+        "chưa đóng picker khi composer chuyển sang khóa"
+    assert "title={disabled ? disabledReason : t('env.add-title')}" in tsx, \
+        "nút + chưa hiện lý do khóa"
+
+    assert "addEventListener('storage'" in sidebar, "panel chưa đồng bộ hai tab"
+    assert "addEventListener('storage'" in tsx, "khung phải chưa đồng bộ hai tab"
+    assert "LAYOUT_KEYS.rightOpen" in tsx and "LAYOUT_KEYS.rightTab" in tsx
+
+    assert "(min-width: 62em)" in tsx, "useMediaQuery biên rộng đã đổi"
+    assert "@media (width < 62em)" in css, "Chat.css chưa dùng biên width < 62em"
+    assert "@media (width < 62em)" in app_css, "app.css chưa dùng biên width < 62em"
+    assert "@media (max-width: 62em)" not in css, "Chat.css còn biên chồng lấn 992px"
+    assert "@media (max-width: 62em)" not in app_css, "app.css còn biên chồng lấn 992px"
+
+
+def test_chat_ready_wiring_source():
+    """U1 (Pha 4) — cổng nguồn cho logic chat-ready phía FE (bản kiểm
+    hành vi nằm ở web/tests/chat-ready.test.ts chạy bằng node):
+
+    - logic ghép ready/reason/reachable sống ở module thuần chatReady.ts
+      (Chat.tsx import dùng, không định nghĩa lại NotReadyKind tại chỗ);
+    - chatReady.ts xử lý đủ 5 reason của máy chủ + reason thiếu/lạ +
+      payload thiếu opencode, và load-error chỉ khi chưa từng có info;
+    - /api/chat/info poll đúng 30s (khớp câu "tự kiểm tra lại mỗi 30
+      giây" của khung chưa sẵn sàng) và mỗi lượt nạp có hạn chờ 15s
+      qua chatInfoSignal (Pha 3 Việc 1-A: fetch treo không để skeleton
+      treo vô hạn — hết hạn thành khung load-error có nút Kiểm tra lại);
+    - panel Chat là Sidebar dùng chung (activePath="chat"), không còn
+      rail/NAV_ITEMS riêng trong Chat.tsx.
+    """
+    root = Path(__file__).resolve().parents[3]
+    tsx = (root / "web" / "src" / "pages" / "Chat.tsx").read_text(encoding="utf-8")
+    ready = (root / "web" / "src" / "pages" / "chatReady.ts").read_text(encoding="utf-8")
+
+    assert "from './chatReady'" in tsx, "Chat.tsx chưa dùng module chatReady"
+    assert "chatNotReadyKind(info, !!infoError)" in tsx, "kind chưa qua chatNotReadyKind"
+    assert "notReadyTextKeys(notReadyKind).newSession" in tsx, \
+        "lý do khóa Phiên mới chưa qua notReadyTextKeys"
+    assert "type NotReadyKind =" not in tsx, "Chat.tsx còn định nghĩa lại NotReadyKind"
+
+    for reason in ("no_worker", "gateway_pending", "gateway_down",
+                   "chat_setup_failed", "config_error"):
+        assert reason in ready, f"chatReady.ts thiếu reason {reason} trong taxonomy"
+    assert "info.reason === 'gateway_pending'" in ready
+    assert "info.reason === 'no_worker'" in ready
+    assert "return 'chat-error'" in ready, \
+        "reason còn lại (gateway_down/chat_setup_failed/config_error/lạ) phải về chat-error"
+    assert "if (!info) return hasLoadError ? 'load-error' : null" in ready, \
+        "load-error phải chỉ khi chưa từng có info (info cũ + poll lỗi giữ khung)"
+    assert "info.opencode?.reachable" in ready, "thiếu chốt payload thiếu opencode"
+
+    assert "get<ChatInfo>('/api/chat/info', chatInfoSignal()), [], 30000" in tsx, \
+        "poll /api/chat/info phải kèm chatInfoSignal() (hạn chờ mỗi lượt) và giữ vòng 30s"
+    assert "CHAT_INFO_TIMEOUT_MS = 15000" in ready, \
+        "hạn chờ nạp /api/chat/info không còn 15s"
+    assert "chatInfoSignal(ms: number = CHAT_INFO_TIMEOUT_MS)" in ready, \
+        "chatInfoSignal chưa mặc định theo CHAT_INFO_TIMEOUT_MS"
+    assert "AbortSignal.timeout(ms)" in ready, \
+        "chatInfoSignal chưa hủy fetch bằng AbortSignal.timeout"
+    assert "'chat.not-ready-load-error'" in ready, \
+        "khung load-error thiếu khóa chữ thân khung"
+    assert "onRetry={reloadInfo}" in tsx, \
+        "khung chưa sẵn sàng chưa nối nút thử lại vào reloadInfo"
+    assert "onClick={onRetry}" in tsx and "t('chat.check-again')" in tsx, \
+        "nút Kiểm tra lại chưa gọi onRetry"
+
+    assert 'activePath="chat"' in tsx and "<Sidebar " in tsx, \
+        "Chat chưa render Sidebar dùng chung"
+    assert "IconRail" not in tsx, "Chat.tsx còn rail riêng"
+    assert "NAV_ITEMS" not in tsx, "Chat.tsx còn bảng nav riêng"

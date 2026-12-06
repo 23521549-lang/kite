@@ -361,3 +361,82 @@ def test_new_endpoints_served_by_the_real_app(overview_site):
     response = overview_site["client"].get("/api/overview/summary")
     assert response.status_code == 200, response.text
     assert set(response.json()) >= {"cards", "spend_by_brand", "gpu_quota", "recent_events", "office"}
+
+
+def test_spend_today_source_locks_both_places_to_giam_sat():
+    """Khóa nguồn Việc 7 (Thuận duyệt 02/12/2026): "Chi hôm nay" -> /giam-sat
+    ở CẢ 2 chỗ bấm được trên trang Tổng quan, và không chỗ nào khác mang
+    nhãn này trỏ đi trang khác.
+
+    Chạy không cần trình duyệt (bổ cho e2e ở test_overview_page_e2e.py,
+    vốn chỉ chạy khi KITE_WEB_PAGES=1): đọc thẳng Overview.tsx + quét
+    toàn bộ web/src. Điều hướng ở đây là onClick -> go(...) chứ không
+    phải href, nên khóa theo đích go() gắn với từng chỗ mang nhãn.
+    Thêm một chỗ "Chi hôm nay" thứ ba, đổi đích một trong hai chỗ, hay
+    đổi nhãn i18n mà e2e dựa vào — test này đỏ.
+    """
+    import re
+
+    root = Path(__file__).resolve().parents[3]
+    overview = (root / "web/src/pages/Overview.tsx").read_text(encoding="utf-8")
+    key = "overview.stat.spend-today"
+
+    # Đúng 2 chỗ dùng khóa nhãn này trong Overview.tsx.
+    assert overview.count(f"t('{key}')") == 2, (
+        "muốn đúng 2 chỗ 'Chi hôm nay' (thẻ số liệu + dòng Thông tin)"
+    )
+
+    # Chỗ 1 — thẻ số liệu: onClick cùng câu lệnh phải tới /giam-sat.
+    stat = re.search(
+        r"<Stat label=\{t\('overview\.stat\.spend-today'\)\}.*?"
+        r"onClick=\{\(\) => go\('([^']+)'\)\}",
+        overview,
+        re.S,
+    )
+    assert stat is not None, "không tìm thấy thẻ số liệu 'Chi hôm nay'"
+    assert stat.group(1) == "/giam-sat", (
+        f"thẻ 'Chi hôm nay' trỏ {stat.group(1)!r}, phải là '/giam-sat'"
+    )
+
+    # Chỗ 2 — dòng Thông tin: Group bao quanh <Text> nhãn; onClick và
+    # onKeyDown (Enter/Space) gần nhất phía trước nhãn phải cùng tới
+    # /giam-sat (chuột và bàn phím không được lệch đích).
+    text_at = overview.index(f"<Text size=\"sm\">{{t('{key}')}}</Text>")
+    before = overview[:text_at]
+    clicks = re.findall(r"onClick=\{\(\) => go\('([^']+)'\)\}", before)
+    keydowns = re.findall(r"activateOnKey\(e, \(\) => go\('([^']+)'\)\)", before)
+    assert clicks and clicks[-1] == "/giam-sat", (
+        f"dòng Thông tin 'Chi hôm nay' bấm chuột trỏ {clicks[-1:]!r}, "
+        "phải là '/giam-sat'"
+    )
+    assert keydowns and keydowns[-1] == "/giam-sat", (
+        f"dòng Thông tin 'Chi hôm nay' Enter/Space trỏ {keydowns[-1:]!r}, "
+        "phải là '/giam-sat'"
+    )
+
+    # Không chỗ nào khác trong web/src mang nhãn chi hôm nay (cả hai cách
+    # viết khóa: overview.stat.spend-today và overview.stat-spend-today).
+    for path in sorted((root / "web/src").rglob("*.tsx")):
+        hits = path.read_text(encoding="utf-8").count("spend-today")
+        if path.name == "Overview.tsx":
+            assert hits == 2, f"Overview.tsx có {hits} chỗ spend-today, muốn 2"
+        else:
+            assert hits == 0, (
+                f"{path.relative_to(root)} có chỗ 'Chi hôm nay' chưa khóa đích"
+            )
+    for path in sorted((root / "web/src").rglob("*.ts")):
+        if "i18n" in path.parts:
+            continue
+        assert "spend-today" not in path.read_text(encoding="utf-8"), (
+            f"{path.relative_to(root)} nhắc spend-today ngoài i18n/Overview"
+        )
+
+    # Nhãn hai ngôn ngữ mà e2e bấm theo chữ dựa vào.
+    vi = (root / "web/src/i18n/vi.ts").read_text(encoding="utf-8")
+    en = (root / "web/src/i18n/en.ts").read_text(encoding="utf-8")
+    assert re.search(r'"overview\.stat\.spend-today": "Chi hôm nay"', vi)
+    assert re.search(r'"overview\.stat\.spend-today": "Spent today"', en)
+
+    # Đích phải là route thật (trang Giám sát), không phải chuỗi chết.
+    app = (root / "web/src/App.tsx").read_text(encoding="utf-8")
+    assert "giam-sat" in app, "route /giam-sat không còn trong App.tsx"

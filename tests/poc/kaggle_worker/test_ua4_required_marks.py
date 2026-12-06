@@ -26,8 +26,20 @@ SETTLE_SCRIPT = """(() => {
   const fetch = window.fetch
   window.fetch = (...args) => { running++; return fetch(...args).finally(() => { running-- }) }
   window.__kiteQuietFrames = 0
+  // Việc 8 chia chunk theo route: import() lười không đi qua window.fetch,
+  // nên fetch-yên bắn trong lúc fallback Suspense (Loader) còn hiện và
+  // nhãn form chưa render. "Đã tải xong" = fetch yên VÀ không còn Loader
+  // nào đang hiện trong main (cùng sửa với test_web_pages.py).
+  const loading = () => {
+    const scope = document.querySelector('main') || document.body
+    return [...scope.querySelectorAll('[class*="Loader"], [class*="loader"], .kite-skel')].some((el) => {
+      const r = el.getBoundingClientRect()
+      const s = getComputedStyle(el)
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'
+    })
+  }
   window.__kiteSettled = () => {
-    window.__kiteQuietFrames = running === 0 ? window.__kiteQuietFrames + 1 : 0
+    window.__kiteQuietFrames = running === 0 && !loading() ? window.__kiteQuietFrames + 1 : 0
     return window.__kiteQuietFrames >= 5
   }
 })()"""
@@ -48,8 +60,10 @@ CARDS_JS = """(() => {
   const cards = [];
   document.querySelectorAll('.worker-card').forEach(c => {
     const r = c.getBoundingClientRect();
+    // Hop so lieu cua the la .worker-stat (MetricCell); the cu dung Stack con
+    // truc tiep cua Card nen selector cu khong con bat duoc hop nao.
     cards.push({w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10,
-      metric_stacks: c.querySelectorAll(':scope > .mantine-Stack-root').length});
+      metric_boxes: c.querySelectorAll('.worker-stat').length});
   });
   return cards;
 })()"""
@@ -192,7 +206,11 @@ def test_login_marks_are_red(page):
         pg = ctx.new_page()
         pg.add_init_script(SETTLE_SCRIPT)
         pg.goto(page["server"]["url"] + "/")
-        pg.wait_for_timeout(1200)
+        # Cho form dang nhap render that thay vi ngu co dinh 1200ms: tren VM
+        # dung chung tai nang, 1200ms khong du de bundle tai xong va labels
+        # rong (do gia o V2-10, load 11-63). Khang dinh giu nguyen.
+        pg.locator('input[autocomplete="username"]').wait_for(timeout=60_000)
+        _settle(pg)
         labels = _labels(pg)
         _assert_mark(labels, "Tên đăng nhập *")
         _assert_mark(labels, "Mật khẩu *")
@@ -202,37 +220,38 @@ def test_login_marks_are_red(page):
 
 def test_kaggle_token_is_required(page):
     pg, server = page["page"], page["server"]
+    # /workers/new mo modal chon hang; chon Kaggle vao thang modal 2 buoc
+    # (khong con the trung gian "Mo cau hinh Kaggle").
     _goto(pg, server, "/workers/new")
-    pg.get_by_text("Kaggle", exact=True).first.click(timeout=5000)
+    pg.get_by_role("button", name="Kaggle", exact=True).click(timeout=5000)
     pg.wait_for_timeout(800)
     _settle(pg)
-    try:
-        pg.get_by_role("button", name="Mở cấu hình Kaggle").click(timeout=5000)
-    except Exception:  # noqa: BLE001 - nut doi khi khong an duoc ngay, bam manh
-        pg.get_by_role("button", name="Mở cấu hình Kaggle").click(timeout=5000, force=True)
-    pg.wait_for_timeout(800)
-    _settle(pg)
+    assert pg.get_by_role("button", name="Mở cấu hình Kaggle").count() == 0
     _click(pg, "Tiếp tục")
     labels = _labels(pg)
-    _assert_mark(labels, "Kernel *")
+    _assert_mark(labels, "Kernel — địa chỉ notebook trên Kaggle")
     _assert_mark(labels, "Kaggle API token")
     _assert_mark(labels, "Tự tắt sau (phút)", star=False)
     _assert_mark(labels, "Cách bật", star=False)
+    _assert_mark(labels, "Trần quota GPU (giờ / 7 ngày)", star=False)
 
 
 def test_anthropic_and_runpod_keys_are_required(page):
     pg, server = page["page"], page["server"]
     _goto(pg, server, "/workers/new")
-    pg.get_by_text("Anthropic (Claude)", exact=True).first.click(timeout=5000)
+    # Nhan nut hang theo demo chi ghi ten hang ("Anthropic", khong "(Claude)").
+    pg.get_by_role("button", name="Anthropic", exact=True).click(timeout=5000)
     pg.wait_for_timeout(800)
     _settle(pg)
+    pg.get_by_text("Tạo worker — Anthropic", exact=True).wait_for(timeout=5000)
     labels = _labels(pg)
     # BE (config._validate_relay): Anthropic bat buoc secrets.api_key.
     _assert_mark(labels, "API key")
     _goto(pg, server, "/workers/new")
-    pg.get_by_text("RunPod", exact=True).first.click(timeout=5000)
+    pg.get_by_role("button", name="RunPod", exact=True).click(timeout=5000)
     pg.wait_for_timeout(800)
     _settle(pg)
+    pg.get_by_text("Tạo worker — RunPod", exact=True).wait_for(timeout=5000)
     labels = _labels(pg)
     # BE: pod nao cung bat buoc secrets.api_key cho model server.
     _assert_mark(labels, "API key của model server trên pod")
@@ -247,7 +266,10 @@ def test_env_modal_marks_are_red(page):
     labels = _labels(pg)
     for text in ("Tên môi trường *", "Loại *", "URL repo *", "Nhánh *"):
         _assert_mark(labels, text)
-    _assert_mark(labels, "Token GitHub (PAT)", star=False)
+    # Nhan modal Tao theo demo la "PAT" (duoi o URL repo GitHub, placeholder
+    # ghp_... + mo ta "PAT duoc luu kin"); modal Quan ly PAT van ghi day du
+    # "Token GitHub (PAT) *". PAT o day tuy chon (repo cong khai khong can).
+    _assert_mark(labels, "PAT", star=False)
     _assert_mark(labels, "Mô tả", star=False)
     pg.get_by_role("combobox", name="Loại").click(timeout=5000)
     pg.get_by_role("option", name="Local").click(timeout=5000)
@@ -260,9 +282,17 @@ def test_settings_password_totp_ntfy_marks(page):
     pg, server = page["page"], page["server"]
     _goto(pg, server, "/settings")
     labels = _labels(pg)
-    for text in ("Mật khẩu hiện tại", "Mật khẩu mới", "Nhập lại mật khẩu mới", "Mã 2FA",
-                 "Mật khẩu", "Mã 2FA hiện tại", "Topic ntfy (URL)"):
+    for text in ("Mật khẩu hiện tại", "Mật khẩu mới", "Nhập lại mật khẩu mới", "Mã 2FA"):
         _assert_mark(labels, text)
+    # ntfy nay tach "May chu ntfy" + "Topic": cap tuy chon (de trong ca hai =
+    # giu topic da luu, dien mot ben thi bao loi) nen ca hai khong co *.
+    _assert_mark(labels, "Máy chủ ntfy", star=False)
+    _assert_mark(labels, "Topic", star=False)
+    # Form doi app 2FA nam sau nut "Doi app xac thuc".
+    _click(pg, "Đổi app xác thực")
+    labels = _labels(pg)
+    _assert_mark(labels, "Mật khẩu")
+    _assert_mark(labels, "Mã 2FA hiện tại")
     # Mo form doi app 2FA: dien mat khau + ma hien tai roi bam "Tao khoa moi".
     # (Sau khi them required, ten truy cap cua nhan co them " *" o cuoi.)
     modal = pg.locator("main")
@@ -275,7 +305,9 @@ def test_settings_password_totp_ntfy_marks(page):
 
 def test_alert_threshold_marks(page):
     pg, server = page["page"], page["server"]
-    _goto(pg, server, "/giam-sat")
+    # Form quy tac canh bao da chuyen tu /giam-sat sang Cai dat (muc "Quy tac
+    # canh bao" trong Thong bao); /giam-sat chi con bang nguong + link Cai dat.
+    _goto(pg, server, "/settings")
     labels = _labels(pg)
     _assert_mark(labels, "Worker")
     _assert_mark(labels, "Ngưỡng")
@@ -311,19 +343,33 @@ def test_task_note_dialogs(page):
                    for lb in labels), "con hau to 'tuy chon/khong bat buoc' trong dialog"
 
 
-def test_bench_url_and_knowledge_file_marks(page):
+def test_bench_url_and_knowledge_file_marks(page, tmp_path):
     pg, server = page["page"], page["server"]
     _goto(pg, server, "/bench")
-    pg.get_by_role("radio", name="Dán link").click(timeout=5000)
+    # Form them bench nam trong modal "Them bench moi"; cach them la
+    # SegmentedControl (radio an, bam nhan) "Tai file tu may" / "Dan link ben ngoai".
+    _click(pg, "Thêm bench mới")
+    pg.locator(".mantine-SegmentedControl-label", has_text="Dán link bên ngoài").click(timeout=5000)
     pg.wait_for_timeout(500)
     labels = _labels(pg)
     _assert_mark(labels, "Dán link bên ngoài")
     _assert_mark(labels, "Tên bench", star=False)
+    # Kien thuc: "Nap file" mo thang hop chon file cua he dieu hanh (demo
+    # muc 7, input file an #fileUpload, khong modal/nhan form). File la bat
+    # buoc theo nghia hanh vi: khong chon file thi khong co duong nap nao;
+    # chon file that thi file vao cay kien thuc.
     _goto(pg, server, "/knowledge")
-    pg.get_by_role("button", name="Nạp").first.click(timeout=5000)
-    pg.wait_for_timeout(700)
-    labels = _labels(pg)
-    _assert_mark(labels, "File")
+    file_input = pg.locator("#fileUpload")
+    assert file_input.count() == 1, "thieu input file an #fileUpload"
+    assert file_input.get_attribute("type") == "file"
+    md = tmp_path / "ua4-kiem-thu.md"
+    # BE slug hoa ten file theo tieu de H1 nen H1 phai trung ten file.
+    md.write_text("# ua4-kiem-thu\n\nKiem thu nap file bat buoc.\n")
+    with pg.expect_file_chooser(timeout=5000) as chooser:
+        pg.get_by_role("button", name="Nạp file", exact=True).click(timeout=5000)
+    chooser.value.set_files(str(md))
+    pg.get_by_text("ua4-kiem-thu.md").first.wait_for(timeout=15_000)
+    pg.get_by_text("Đã nạp 1 file").first.wait_for(timeout=15_000)
 
 
 def test_chat_plan_marks(page):
@@ -373,6 +419,6 @@ def test_worker_cards_one_metric_each_same_size(page):
     cards = pg.evaluate(CARDS_JS)
     assert len(cards) == 2, f"can 2 card worker, thay {cards}"
     for card in cards:
-        assert card["metric_stacks"] == 1, f"moi card dung 1 hop so, thay {card}"
+        assert card["metric_boxes"] == 1, f"moi card dung 1 hop so, thay {card}"
     assert cards[0]["w"] == cards[1]["w"] and cards[0]["h"] == cards[1]["h"], \
         f"card phai cung kich co, thay {cards}"

@@ -659,7 +659,10 @@ def test_after_two_failed_runs_kite_stops_pushing_until_forced(tmp_path):
 
     pushes, blocked, forced, after = asyncio.run(scenario())
     assert pushes == 2 and blocked["state"] == "error" and blocked["failures"] == 2
-    assert "kite worker start kaggle-han --force" in blocked["detail"] and "llama-server thoát sớm" in blocked["detail"]
+    # Luật UI 6: detail hướng người dùng khởi động lại ở trang Worker,
+    # không chứa lệnh CLI.
+    assert "khởi động lại worker kaggle-han ở trang Worker" in blocked["detail"] and "llama-server thoát sớm" in blocked["detail"]
+    assert "kite worker start" not in blocked["detail"]
     assert forced["state"] == "starting" and after == 3
     assert len(told) == 2 and all("llama-server thoát sớm" in m for m in told)
 

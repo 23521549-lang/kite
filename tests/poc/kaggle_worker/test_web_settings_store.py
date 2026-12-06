@@ -80,7 +80,7 @@ def test_set_password_rejects_weak_and_stores_argon2(site):
 def test_totp_rotation_needs_the_pending_code_and_retires_old_recovery_codes(site):
     store, sealer, uid = site["store"], site["sealer"], site["user_id"]
     old_codes = ss.regenerate_recovery_codes(store, uid)
-    assert len(old_codes) == 8 and store.recovery_codes_left(uid) == 8
+    assert len(old_codes) == 10 and store.recovery_codes_left(uid) == 10
     secret, uri = ss.begin_totp_rotation(store, uid, sealer, "han")
     assert uri.startswith("otpauth://totp/Kite:han?secret=") and secret not in _user(site).totp_pending
     assert sealer.unseal(_user(site).totp_pending) == secret
@@ -89,14 +89,74 @@ def test_totp_rotation_needs_the_pending_code_and_retires_old_recovery_codes(sit
     assert _user(site).totp_pending is not None  # a wrong code changes nothing
     fresh = ss.confirm_totp_rotation(
         store, uid, sealer, sec.totp_code(secret, int(NOW // 30)), now=NOW)
-    assert fresh is not None and len(fresh) == 8
+    assert fresh is not None and len(fresh) == 10
     assert sealer.unseal(_user(site).totp_secret) == secret
     assert _user(site).totp_pending is None
-    assert store.recovery_codes_left(uid) == 8
+    # Single-use: the confirmed code's counter is recorded, so presenting
+    # the same code again is refused (it was already spent).
+    assert _user(site).totp_last == int(NOW // 30)
+    assert sec.verify_totp(secret, sec.totp_code(secret, int(NOW // 30)),
+                           now=NOW, last_counter=_user(site).totp_last) is None
+    assert store.recovery_codes_left(uid) == 10
     assert ss.use_recovery_code(store, uid, fresh[0]) is True
     assert ss.use_recovery_code(store, uid, fresh[0]) is False  # spent once
     assert ss.use_recovery_code(store, uid, old_codes[0]) is False  # retired with the old key
-    assert store.recovery_codes_left(uid) == 7
+    assert store.recovery_codes_left(uid) == 9
+
+
+def test_promote_totp_pending_is_compare_and_swap(site):
+    """promote_totp_pending only promotes the exact pending value the caller
+    verified: after a cancel clears the slot (or a fresh begin replaces it)
+    the stale promotion loses and the live key is untouched."""
+    store, sealer, uid = site["store"], site["sealer"], site["user_id"]
+    secret, _uri = ss.begin_totp_rotation(store, uid, sealer, "han")
+    pending_sealed = _user(site).totp_pending
+    store.update_user(uid, totp_pending=None)  # a cancel landed first
+    assert store.promote_totp_pending(uid, pending_sealed, int(NOW // 30)) is False
+    assert sealer.unseal(_user(site).totp_secret) == SECRET
+    secret2, _uri = ss.begin_totp_rotation(store, uid, sealer, "han")
+    assert store.promote_totp_pending(uid, pending_sealed, int(NOW // 30)) is False  # stale value
+    assert sealer.unseal(_user(site).totp_secret) == SECRET
+    assert store.promote_totp_pending(uid, _user(site).totp_pending, int(NOW // 30)) is True
+    assert sealer.unseal(_user(site).totp_secret) == secret2
+    assert _user(site).totp_pending is None and _user(site).totp_last == int(NOW // 30)
+
+
+def test_recovery_regeneration_keeps_only_the_acting_session(site):
+    """r6-review 2.2 at the store: regenerating recovery codes revokes
+    every session except the acting one; with no acting session (the
+    CLI/store path) all sessions are revoked."""
+    store, uid = site["store"], site["user_id"]
+    for sid in ("sid-a", "sid-b", "sid-c"):
+        store.add_session(sid, uid, f"csrf-{sid}", "127.0.0.1", "test")
+    codes = ss.regenerate_recovery_codes(store, uid, keep_session="sid-b")
+    assert len(codes) == 10 and store.recovery_codes_left(uid) == 10
+    assert store.session("sid-b") is not None
+    assert store.session("sid-a") is None and store.session("sid-c") is None
+    ss.regenerate_recovery_codes(store, uid)
+    assert store.session("sid-b") is None and store.list_sessions(uid) == []
+
+
+def test_totp_rotation_confirm_keeps_only_the_acting_session(site):
+    """Confirming a TOTP rotation revokes sessions opened under the old
+    key except the acting one; a wrong code revokes nothing; confirming
+    with no acting session revokes all."""
+    store, sealer, uid = site["store"], site["sealer"], site["user_id"]
+    for sid in ("sid-a", "sid-b"):
+        store.add_session(sid, uid, f"csrf-{sid}", "127.0.0.1", "test")
+    secret, _uri = ss.begin_totp_rotation(store, uid, sealer, "han")
+    assert ss.confirm_totp_rotation(store, uid, sealer, "000000", now=NOW,
+                                    keep_session="sid-b") is None
+    assert store.session("sid-a") is not None and store.session("sid-b") is not None
+    fresh = ss.confirm_totp_rotation(store, uid, sealer, sec.totp_code(secret, int(NOW // 30)),
+                                     now=NOW, keep_session="sid-b")
+    assert fresh is not None and len(fresh) == 10
+    assert store.session("sid-a") is None and store.session("sid-b") is not None
+    secret2, _uri = ss.begin_totp_rotation(store, uid, sealer, "han")
+    fresh2 = ss.confirm_totp_rotation(store, uid, sealer,
+                                      sec.totp_code(secret2, int(NOW // 30) + 1), now=NOW + 30)
+    assert fresh2 is not None and len(fresh2) == 10
+    assert store.list_sessions(uid) == []
 
 
 def test_lockout_decays_after_expiry_and_clears_on_success(site):
@@ -150,41 +210,61 @@ def test_notify_enable_disable_and_reenable_without_retyping(site):
     assert ss.notify_status(load_config(config_path))["enabled"] is False
     ss.set_notify(config_path, secrets, enabled=True, sealer=site["sealer"])  # stored URL reused
     assert load_config(config_path).notify.ntfy == f"file:{secrets / 'ntfy_url'}"
-    # near_cap_pct = 0 is allowed by the store's own check now (router
-    # standard, 0..100). It still fails at save time because
-    # config._validate_notify rejects 0 — flagged for the coordinator
-    # (config.py is shared; changing that validator is a separate decision),
-    # so the store surfaces the config error, not its own SettingsError.
-    with pytest.raises(ConfigError):
-        ss.set_notify(config_path, secrets, enabled=True, near_cap_pct=0)
-    # The failed save changed nothing: ntfy is still on at the 80 default
-    # (the re-enable above carried no pct, so the pop reset it to 80).
+    # near_cap_pct = 0 saves end to end (U10 vòng 3 phán xử: 0 is valid —
+    # "warn as soon as any spend happens" — and config._validate_notify now
+    # uses the same inclusive 0..100 range as the router and this store;
+    # the old split, where 0 passed the store but died at config save, was
+    # the e2e 400). The save keeps ntfy on and stores the 0 threshold.
+    out = ss.set_notify(config_path, secrets, enabled=True, near_cap_pct=0)
+    assert out["near_cap_pct"] == 0
     assert load_config(config_path).notify.ntfy == f"file:{secrets / 'ntfy_url'}"
-    assert load_config(config_path).notify.near_cap_pct == 80
+    assert load_config(config_path).notify.near_cap_pct == 0
     with pytest.raises(ss.SettingsError):
         ss.set_notify(config_path, secrets, enabled=True, near_cap_pct=101)
 
 
 # ------------------------------------------------------------------ limits & cost
-def test_notify_disable_pops_notify_section_and_ignores_url_while_off(site):
-    """Router standard (like ``kite notify off``): disabling removes the
-    whole ``notify`` section from config.yaml (the threshold resets to the
-    80 default on the next load); a URL given while disabling is ignored
-    and no secret file is written. The secret file itself stays, so
-    re-enabling needs no retyped URL."""
+def test_notify_disable_keeps_threshold_and_ignores_url_while_off(site):
+    """Disabling removes only the ntfy reference: a custom near_cap_pct
+    survives turning notifications off and back on (it used to be lost
+    silently with the whole ``notify`` section, resetting to 80). A URL
+    given while disabling is ignored and no secret file is written. The
+    secret file itself stays, so re-enabling needs no retyped URL. A
+    ``notify`` section with nothing custom left in it goes away entirely."""
     config_path, secrets = site["config"], site["path"] / "secrets"
     out = ss.set_notify(config_path, secrets, enabled=False, url=NTFY_URL,
                         sealer=site["sealer"])
-    assert out["enabled"] is False and out["near_cap_pct"] == 80
+    assert out == {"enabled": False, "near_cap_pct": 80, "backup": out["backup"]}
     assert not (secrets / "ntfy_url").exists()
-    assert "notify" not in json.loads(config_path.read_text())
+    assert "notify" not in json.loads(config_path.read_text())  # nothing custom: no section
     assert load_config(config_path).notify.near_cap_pct == 80
     ss.set_notify(config_path, secrets, enabled=True, url=NTFY_URL,
                   near_cap_pct=90, sealer=site["sealer"])
     assert load_config(config_path).notify.near_cap_pct == 90
+    out = ss.set_notify(config_path, secrets, enabled=False, sealer=site["sealer"])
+    assert out["enabled"] is False and out["near_cap_pct"] == 90  # kept, not reset to 80
+    assert json.loads(config_path.read_text())["notify"] == {"near_cap_pct": 90}
+    assert load_config(config_path).notify.ntfy is None
+    assert ss.notify_status(load_config(config_path)) == {"enabled": False, "near_cap_pct": 90}
+    ss.set_notify(config_path, secrets, enabled=True, sealer=site["sealer"])  # stored URL reused
+    assert load_config(config_path).notify.near_cap_pct == 90  # still 90 after re-enable
+
+
+def test_notify_never_touches_system_limits_file(site):
+    """The system-wide ``warn_pct`` (settings-limits.json, owned by the
+    router) and ``notify.near_cap_pct`` (config.yaml, owned here) are two
+    independent numbers: changing one never rewrites the other's file."""
+    config_path, secrets = site["config"], site["path"] / "secrets"
+    limits_file = site["path"] / "settings-limits.json"
+    limits_file.write_text(json.dumps({"daily_usd": 10, "monthly_usd": 150,
+                                       "kaggle_quota_hours": 30, "warn_pct": 60}))
+    before = limits_file.read_bytes()
+    ss.set_notify(config_path, secrets, enabled=True, url=NTFY_URL,
+                  near_cap_pct=90, sealer=site["sealer"])
     ss.set_notify(config_path, secrets, enabled=False, sealer=site["sealer"])
-    assert "notify" not in json.loads(config_path.read_text())
-    assert load_config(config_path).notify.near_cap_pct == 80  # reset, not kept at 90
+    assert limits_file.read_bytes() == before  # warn_pct still 60, file untouched
+    assert json.loads(before)["warn_pct"] == 60
+    assert load_config(config_path).notify.near_cap_pct == 90  # and the two differ
 
 
 def test_set_limits_rejects_null_quota_and_quota_without_launch(site):

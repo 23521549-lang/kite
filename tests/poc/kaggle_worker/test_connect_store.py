@@ -9,6 +9,7 @@ contain a key value. State lives in ``tmp_path`` only; no demo or repo state is 
 from __future__ import annotations
 
 import json
+import stat
 
 import pytest
 
@@ -118,6 +119,12 @@ def test_mcp_connection_status_and_enable_toggle(store):
     assert after["connection_status"] == "ok"
     assert after["tools"] == ["read"]
     assert after["last_checked_at"] == NOW
+    # Trạng thái hiển thị theo cổng bật (như tool_status): chưa quét thì
+    # cờ bật thô không hiện "enabled"; quét đạt → chờ duyệt → bật → enabled.
+    assert db.set_mcp_enabled("tool-test3", True)["status"] == "pending_scan"
+    db.record_scan("mcp", "tool-test3", verdict="pass", code_hash="c" * 64,
+                   scanned_at="2026-11-29T00:00:00Z")
+    assert db.get_mcp("tool-test3")["status"] == "enabled"
     enabled = db.set_mcp_enabled("tool-test3", True)
     assert enabled["enabled"] is True and enabled["status"] == "enabled"
     with pytest.raises(ConnectStoreError):
@@ -416,6 +423,26 @@ def test_sync_from_registry_strips_secret_keys_from_config(store):
     assert "auth_secret" not in merged["mcp"][0]["config"]
 
 
+def test_sync_from_registry_adopts_config_env_into_env_keys(store):
+    """F1: FE tạo MCP ghi env trong ``config.env`` (không có top-level
+    ``env``) — sync phải nhận giá trị đó vào env của store để public view
+    liệt kê đúng tên key mà không lộ giá trị."""
+    db = store["store"]
+    registry = engine.empty_registry()
+    registry["mcp"].append({"id": "tool-cfgenv", "kind": "source", "name": "Local",
+                            "enabled": False,
+                            "config": {"command": ["python3", "server.py"],
+                                       "env": {"API_KEY": "test-env-secret"}},
+                            "lock": None, "last_scan": None})
+    engine.save_registry(store["path"], registry)
+    db.sync_from_registry()
+    row = db.get_mcp("tool-cfgenv")
+    assert row["env"] == {"API_KEY": "test-env-secret"}
+    public = db.public_mcp(row)
+    assert public["env_keys"] == ["API_KEY"]
+    assert "test-env-secret" not in json.dumps(public)
+
+
 def test_merged_registry_preserves_unmodelled_fields_and_clears_on_invalidate(store):
     db = store["store"]
     registry = engine.empty_registry()
@@ -478,3 +505,485 @@ def test_set_platform_runtime_creates_catalogue_entry_without_store_row(store):
     entry = db.set_platform_runtime("github", last_check={"ok": True, "status": 200})
     assert entry["enabled"] is True
     assert entry["last_check"] == {"ok": True, "status": 200}
+
+
+# --------------------------------------------------------------------- REDO-100 lane connect-db
+# Các hành vi brief giao cho lane store: key niêm phong 0600; reset lần kiểm
+# khi sửa mã chạy; mục mới chưa quét thì khóa switch; scan legacy không dấu.
+
+def test_platform_api_key_file_is_0600_and_dir_0700(store):
+    db = store["store"]
+    db.upsert_platform("github", "GitHub", "https://api.github.com")
+    db.set_platform_api_key("github", FAKE_API_KEY)
+    secret_file = store["path"] / "secrets" / "connect_platform_github"
+    assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE((store["path"] / "secrets").stat().st_mode) == 0o700
+    assert FAKE_API_KEY not in secret_file.read_text(encoding="utf-8")
+
+
+def test_upsert_mcp_code_change_resets_connection_probe(store):
+    db = store["store"]
+    db.upsert_mcp("FS", "local", {"command": ["mcp-fs"]}, item_id="tool-probe1")
+    db.set_mcp_connection("tool-probe1", "ok", tools=["read"])
+    assert db.get_mcp("tool-probe1")["last_checked_at"] == NOW
+    # Đổi tên thôi: lần kiểm cũ vẫn có giá trị (tên không nằm trong fingerprint).
+    renamed = db.upsert_mcp("FS renamed", "local", {"command": ["mcp-fs"]},
+                            item_id="tool-probe1", connection_status="ok",
+                            tools=["read"])
+    assert renamed["connection_status"] == "ok"
+    assert renamed["last_checked_at"] == NOW
+    # Đổi lệnh chạy: lần kiểm cũ hết giá trị, phải Thử kết nối lại trên mã mới.
+    edited = db.upsert_mcp("FS renamed", "local", {"command": ["mcp-fs", "--v2"]},
+                           item_id="tool-probe1", connection_status="ok",
+                           tools=["read"])
+    assert edited["connection_status"] == "unknown"
+    assert edited["last_error"] == ""
+    assert edited["last_checked_at"] is None
+    # Đổi địa chỉ remote cũng reset.
+    db.upsert_mcp("R", "remote", {"url": "https://mcp.example.test/v1"},
+                  item_id="tool-probe2")
+    db.set_mcp_connection("tool-probe2", "ok")
+    assert db.get_mcp("tool-probe2")["last_checked_at"] == NOW
+    moved = db.upsert_mcp("R", "remote", {"url": "https://mcp.example.test/v2"},
+                          item_id="tool-probe2", connection_status="ok")
+    assert moved["connection_status"] == "unknown"
+    assert moved["last_checked_at"] is None
+    # Đổi version package cũng reset.
+    db.upsert_mcp("P", "package",
+                  {"ecosystem": "npm", "package": "some-mcp", "version": "1.0.0",
+                   "registry": engine.OFFICIAL_NPM_REGISTRY}, item_id="tool-probe3")
+    db.set_mcp_connection("tool-probe3", "ok")
+    bumped = db.upsert_mcp(
+        "P", "package",
+        {"ecosystem": "npm", "package": "some-mcp", "version": "1.0.1",
+         "registry": engine.OFFICIAL_NPM_REGISTRY}, item_id="tool-probe3",
+        connection_status="ok")
+    assert bumped["connection_status"] == "unknown"
+    assert bumped["last_checked_at"] is None
+
+
+def test_upsert_mcp_never_persists_secret_config_keys(store):
+    """Lớp chặn cuối ở biên store: caller có đưa auth_secret vào config thì DB
+    cũng không giữ nó — key chỉ sống trong file niêm phong riêng."""
+    db = store["store"]
+    row = db.upsert_mcp("Remote", "remote", {"url": "https://mcp.example.test/v1",
+                                             "auth_secret": FAKE_MCP_TOKEN,
+                                             "token": FAKE_MCP_TOKEN},
+                        item_id="tool-leak0")
+    assert "auth_secret" not in row["config"]
+    assert "token" not in row["config"]
+    assert row["config"]["url"] == "https://mcp.example.test/v1"
+
+
+def test_fresh_items_mirror_as_pending_scan_and_cannot_enable(store):
+    """Mục mới thêm chưa quét: gương vẫn báo pending_scan và cổng Bật
+    (engine.can_enable) từ chối — switch bị khóa cho tới khi quét đạt."""
+    db = store["store"]
+    db.upsert_mcp("FS", "local", {"command": ["mcp-fs"]}, item_id="tool-fresh1")
+    db.upsert_skill("S", "/tmp/skills/fresh", item_id="tool-fresh2")
+    merged = db.sync_to_registry()
+    mcp = next(t for t in merged["mcp"] if t["id"] == "tool-fresh1")
+    skill = next(t for t in merged["skills"] if t["id"] == "tool-fresh2")
+    assert engine.tool_status(mcp) == "pending_scan"
+    assert engine.tool_status(skill) == "pending_scan"
+    assert engine.can_enable(mcp)[0] is False
+    assert engine.can_enable(skill)[0] is False
+
+
+def test_mirror_legacy_scan_without_fingerprint_keeps_can_enable(store):
+    """Bản scan pass legacy (không đóng dấu scan_fingerprint, như router test
+    test_fingerprint_gate_refuses_after_out_of_band_edit ghim): gương giữ
+    last_scan pass, không bịa fingerprint, cổng Bật vẫn mở theo verdict."""
+    db = store["store"]
+    registry = engine.empty_registry()
+    registry["mcp"].append({"id": "tool-leg1", "kind": "local", "name": "Legacy",
+                            "enabled": False, "config": {"command": ["mcp-leg"]},
+                            "lock": None,
+                            "last_scan": {"verdict": "pass", "scanner": "mcpiranha",
+                                          "scanner_version": "0.4.1",
+                                          "scanned_at": "2026-11-29T00:00:00Z",
+                                          "findings": [], "code_hash": "f" * 64}})
+    engine.save_registry(store["path"], registry)
+    db.sync_from_registry()
+    merged = db.merged_registry()["mcp"][0]
+    assert merged["last_scan"]["verdict"] == "pass"
+    assert "scan_fingerprint" not in merged
+    assert engine.can_enable(merged)[0] is True
+
+
+def test_no_secret_value_leaks_into_store_surfaces(store):
+    """Probe rò rỉ: key platform + token MCP không có trong bất kỳ mặt nào của
+    store — export, gương, snapshot, tools.json, kể cả bytes thô của SQLite
+    (cả file -wal khi có). Giá trị biến môi trường thì theo thiết kế vẫn ở
+    trong DB/gương (runtime cần để chạy MCP) nhưng không lọt ra public view."""
+    db = store["store"]
+    db.upsert_mcp("Remote", "remote", {"url": "https://mcp.example.test/v1",
+                                       "auth_secret": FAKE_MCP_TOKEN},
+                  item_id="tool-leak1", env={"API_KEY": "test-env-secret"})
+    db.upsert_platform("github", "GitHub", "https://api.github.com")
+    db.set_platform_api_key("github", FAKE_API_KEY)
+    db.record_scan("mcp", "tool-leak1", verdict="pass", scanner="mcpiranha",
+                   scanner_version="0.4.1", scanned_version="1.0.0",
+                   code_hash="a" * 64, scanned_at="2026-11-29T00:00:00Z")
+    snap = db.snapshot()
+    merged = db.sync_to_registry()
+    connect_dir = store["path"] / "connect"
+    db_bytes = (connect_dir / "connect.sqlite3").read_bytes()
+    wal = connect_dir / "connect.sqlite3-wal"
+    if wal.is_file():
+        db_bytes += wal.read_bytes()
+    surfaces = {
+        "export_state": json.dumps(db.export_state()),
+        "merged_registry": json.dumps(merged),
+        "snapshot": snap.read_text(encoding="utf-8"),
+        "tools.json": (connect_dir / "tools.json").read_text(encoding="utf-8"),
+        "sqlite_bytes": db_bytes.decode("utf-8", errors="ignore"),
+    }
+    for name, text in surfaces.items():
+        assert FAKE_API_KEY not in text, name
+        assert FAKE_MCP_TOKEN not in text, name
+    assert "test-env-secret" not in json.dumps(db.export_state())
+    assert "test-env-secret" not in json.dumps(db.public_mcp(db.get_mcp("tool-leak1")))
+
+
+# --------------------------------------------------------------------- F2 (lane c2-test):
+# vòng path MCP qua store (registry -> store -> gương), path lái code hash +
+# reset lần kiểm kết nối, đổi kind ở biên store.
+
+def test_mcp_source_path_round_trips_registry_store_mirror(store, tmp_path):
+    """F2 (a) tầng store: ``config.path`` của MCP source đi trọn vòng
+    registry -> store -> public view -> gương tools.json không mất;
+    đổi path reset lần kiểm kết nối (path nằm trong fingerprint) còn
+    đổi tên thì giữ; gỡ path + xóa scan thì gương hết last_scan/
+    fingerprint và cổng Bật đóng; code hash bám cây thư mục tại path
+    nên sửa file trong path làm scan thành stale."""
+    db = store["store"]
+    src = tmp_path / "store-src"
+    src.mkdir()
+    (src / "server.py").write_text("x = 1\n", encoding="utf-8")
+    registry = engine.empty_registry()
+    registry["mcp"].append({
+        "id": "tool-path1", "kind": "source", "name": "Path MCP",
+        "enabled": False,
+        "config": {"command": ["python3", "server.py"], "path": str(src)},
+        "lock": None,
+        "last_scan": {"verdict": "pass", "scanner": "mcpiranha",
+                      "scanner_version": "0.4.1",
+                      "scanned_at": "2026-11-29T00:00:00Z",
+                      "findings": [], "code_hash": compute_dir_hash(src)}})
+    engine.save_registry(store["path"], registry)
+    assert db.sync_from_registry()["mcp"] == 1
+    row = db.get_mcp("tool-path1")
+    assert row["config"]["path"] == str(src)
+    assert db.public_mcp(row)["config"]["path"] == str(src)
+    merged = db.merged_registry()["mcp"][0]
+    assert merged["config"]["path"] == str(src)
+    assert engine.public_tool(merged)["source"] == str(src)
+    on_disk = engine.find_tool(db.sync_to_registry(), "mcp", "tool-path1")
+    assert on_disk["config"]["path"] == str(src)
+
+    # Code hash của source = hash cây thư mục tại path; sửa file -> stale.
+    code_hash = compute_code_hash(kind="source", config=row["config"])
+    assert code_hash == compute_dir_hash(src)
+    assert db.scan_is_stale("mcp", "tool-path1", code_hash) is False
+    (src / "server.py").write_text("x = 2\n", encoding="utf-8")
+    assert db.scan_is_stale(
+        "mcp", "tool-path1",
+        compute_code_hash(kind="source", config=row["config"])) is True
+
+    # Đổi tên giữ lần kiểm; đổi path reset lần kiểm (fingerprint đổi).
+    db.set_mcp_connection("tool-path1", "ok", tools=["read"])
+    renamed = db.upsert_mcp("Path MCP renamed", "source",
+                            {"command": ["python3", "server.py"], "path": str(src)},
+                            item_id="tool-path1", connection_status="ok",
+                            tools=["read"])
+    assert renamed["connection_status"] == "ok"
+    assert renamed["last_checked_at"] == NOW
+    src2 = tmp_path / "store-src-2"
+    src2.mkdir()
+    moved = db.upsert_mcp("Path MCP renamed", "source",
+                          {"command": ["python3", "server.py"], "path": str(src2)},
+                          item_id="tool-path1", connection_status="ok",
+                          tools=["read"])
+    assert moved["config"]["path"] == str(src2)
+    assert moved["connection_status"] == "unknown"
+    assert moved["last_checked_at"] is None and moved["last_error"] == ""
+    with_path_fp = engine.config_fingerprint(
+        {"kind": "source", "config": moved["config"]})
+
+    # Gỡ path + xóa scan: gương mất last_scan/fingerprint, cổng Bật đóng.
+    db.clear_scans("mcp", "tool-path1")
+    cleared = db.upsert_mcp("Path MCP renamed", "source",
+                            {"command": ["python3", "server.py"]},
+                            item_id="tool-path1")
+    assert "path" not in cleared["config"]
+    assert engine.config_fingerprint(
+        {"kind": "source", "config": cleared["config"]}) != with_path_fp
+    merged = db.merged_registry()["mcp"][0]
+    assert "path" not in merged["config"]
+    assert merged["last_scan"] is None and "scan_fingerprint" not in merged
+    assert engine.public_tool(merged)["source"] is None
+    assert engine.can_enable(merged)[0] is False
+    assert compute_code_hash(kind="source", config=cleared["config"]) != \
+        compute_dir_hash(src2)
+
+    # Path sửa tay không phải chuỗi lọt qua sync/store cũng không làm
+    # tầng quét crash: engine trả fail source-missing trên gương.
+    db.upsert_mcp("Hand edited", "source",
+                  {"command": ["echo", "hello"], "path": 42},
+                  item_id="tool-path42")
+    merged42 = next(t for t in db.merged_registry()["mcp"]
+                    if t["id"] == "tool-path42")
+    assert merged42["config"]["path"] == 42
+    report = engine.scan_tool_config(merged42, state_dir=store["path"], now=NOW)
+    assert report.verdict == "fail"
+    assert any(f.rule == "source-missing" and f.severity == "high"
+               for f in report.findings)
+
+
+def test_store_kind_change_via_upsert_validates_and_resets_probe(store, tmp_path):
+    """Đổi kind ở biên store (đường PUT đi qua): validate kind đích chạy
+    trong upsert (remote http / package version không ghim -> lỗi, row
+    giữ nguyên); đổi kind thành công reset lần kiểm kết nối; secret
+    trong config bị lọc ở mọi kind; đổi kind local->source cùng config
+    vẫn reset vì kind nằm trong fingerprint."""
+    db = store["store"]
+    src = tmp_path / "kind-src"
+    src.mkdir()
+    db.upsert_mcp("Kinds", "package",
+                  {"ecosystem": "npm", "package": "some-mcp", "version": "1.0.0",
+                   "registry": engine.OFFICIAL_NPM_REGISTRY},
+                  item_id="tool-kind1")
+    db.set_mcp_connection("tool-kind1", "ok")
+    changed = db.upsert_mcp("Kinds", "local",
+                            {"command": ["python3", "server.py"], "path": str(src)},
+                            item_id="tool-kind1", connection_status="ok")
+    assert changed["kind"] == "local"
+    assert set(changed["config"]) == {"command", "path"}
+    assert changed["connection_status"] == "unknown"
+    assert changed["last_checked_at"] is None
+
+    for kind, config in (
+        ("remote", {"url": "http://mcp.example.test/v1"}),
+        ("package", {"ecosystem": "npm", "package": "some-mcp",
+                     "version": "latest"}),
+        ("package", {"ecosystem": "pypi", "package": "some-mcp",
+                     "version": "1.0.0",
+                     "registry": engine.OFFICIAL_NPM_REGISTRY}),
+        ("local", {"command": []}),
+        ("telepathic", {}),
+    ):
+        with pytest.raises(ConnectStoreError):
+            db.upsert_mcp("Kinds", kind, config, item_id="tool-kind1")
+        row = db.get_mcp("tool-kind1")
+        assert row["kind"] == "local" and row["config"]["path"] == str(src)
+
+    remote = db.upsert_mcp("Kinds", "remote",
+                           {"url": "https://mcp.example.test/v1",
+                            "auth_secret": FAKE_MCP_TOKEN,
+                            "token": FAKE_MCP_TOKEN},
+                           item_id="tool-kind1")
+    assert remote["kind"] == "remote"
+    assert remote["config"] == {"url": "https://mcp.example.test/v1"}
+    assert FAKE_MCP_TOKEN not in json.dumps(db.merged_registry())
+
+    db.upsert_mcp("Kinds2", "local", {"command": ["mcp-fs"]},
+                  item_id="tool-kind2")
+    db.set_mcp_connection("tool-kind2", "ok")
+    same_code = db.upsert_mcp("Kinds2", "source", {"command": ["mcp-fs"]},
+                              item_id="tool-kind2", connection_status="ok")
+    assert same_code["kind"] == "source"
+    assert same_code["connection_status"] == "unknown"
+    assert same_code["last_checked_at"] is None
+
+
+def test_store_stray_path_dropped_for_package_and_remote(store, tmp_path):
+    """Chuẩn hóa path lạc ở biên store (c2-clean): upsert package/
+    remote kèm ``path`` thì path không vào DB/gương (lớp chặn cuối
+    như lọc secret, kể cả đường ``sync_from_registry``); đổi kind
+    source->package qua upsert cũng gỡ path đã lưu; fingerprint vì
+    thế không đổi khi chỉ gửi thêm path lạc."""
+    db = store["store"]
+    src = tmp_path / "stray-store-src"
+    src.mkdir()
+    pkg = db.upsert_mcp("StrayPkg", "package",
+                        {"ecosystem": "npm", "package": "some-mcp",
+                         "version": "1.0.0",
+                         "registry": engine.OFFICIAL_NPM_REGISTRY,
+                         "path": "/etc"},
+                        item_id="tool-stray-pkg")
+    assert "path" not in pkg["config"]
+    remote = db.upsert_mcp("StrayRemote", "remote",
+                           {"url": "https://mcp.example.test/v1",
+                            "path": str(src)},
+                           item_id="tool-stray-remote")
+    assert remote["config"] == {"url": "https://mcp.example.test/v1"}
+
+    db.upsert_mcp("SrcToPkg", "source",
+                  {"command": ["python3", "server.py"], "path": str(src)},
+                  item_id="tool-src-to-pkg")
+    assert db.get_mcp("tool-src-to-pkg")["config"]["path"] == str(src)
+    moved = db.upsert_mcp("SrcToPkg", "package",
+                          {"ecosystem": "npm", "package": "some-mcp",
+                           "version": "1.0.0",
+                           "registry": engine.OFFICIAL_NPM_REGISTRY,
+                           "path": str(src)},
+                          item_id="tool-src-to-pkg")
+    assert "path" not in moved["config"]
+
+    fp_before = engine.config_fingerprint(
+        {"kind": "package", "config": dict(pkg["config"])})
+    again = db.upsert_mcp("StrayPkg", "package",
+                          {**pkg["config"], "path": "/usr"},
+                          item_id="tool-stray-pkg")
+    assert "path" not in again["config"]
+    assert engine.config_fingerprint(
+        {"kind": "package", "config": again["config"]}) == fp_before
+    merged = next(t for t in db.merged_registry()["mcp"]
+                  if t["id"] == "tool-stray-pkg")
+    assert "path" not in merged["config"]
+
+
+# ------------------------------------------------- c2-fix2: store fail-closed
+
+def test_upsert_mcp_system_path_rejected(store, tmp_path):
+    """N1 tầng store: upsert local/source với path hệ thống (gốc + thư mục
+    con + symlink) bị chặn; /usr/local vẫn hợp lệ."""
+    db = store["store"]
+    link = tmp_path / "link-etc"
+    link.symlink_to("/etc")
+    for bad in ("/etc", "/etc/ssl", "/", "/usr/bin", str(link)):
+        with pytest.raises(ConnectStoreError):
+            db.upsert_mcp("Bad", "source",
+                          {"command": ["python3", "server.py"], "path": bad},
+                          item_id="tool-badpath")
+    ok = db.upsert_mcp("Ok", "source",
+                       {"command": ["python3", "server.py"], "path": "/usr/local"},
+                       item_id="tool-okpath")
+    assert ok["config"]["path"] == "/usr/local"
+
+
+def test_upsert_mcp_command_wrong_type_rejected(store):
+    """N3/N5 tầng store: command chuỗi/dict/số bị chặn (trước đây lặp qua
+    ký tự/khóa nên lọt thành 200)."""
+    db = store["store"]
+    for bad in ("python server.py", {"a": 1}, 42, [42], []):
+        with pytest.raises(ConnectStoreError):
+            db.upsert_mcp("BadCmd", "source", {"command": bad},
+                          item_id="tool-badcmd")
+
+
+def test_sync_hand_edited_system_path_adopted_broken(store):
+    """N1: tools.json sửa tay path=/etc + enabled + scan pass — sync không
+    adopted nguyên trạng: path bị gỡ, mục tắt, lần quét cũ bị xóa, cổng
+    Bật đóng."""
+    db = store["store"]
+    registry = engine.empty_registry()
+    registry["mcp"].append({
+        "id": "tool-etc1", "kind": "source", "name": "Etc MCP", "enabled": True,
+        "config": {"command": ["python3", "server.py"], "path": "/etc"},
+        "lock": None,
+        "last_scan": {"verdict": "pass", "scanner": "mcpiranha",
+                      "scanner_version": "0.4.1",
+                      "scanned_at": "2026-11-29T00:00:00Z", "findings": []}})
+    engine.save_registry(store["path"], registry)
+    db.sync_from_registry()
+    row = db.get_mcp("tool-etc1")
+    assert row is not None and "path" not in row["config"]
+    assert row["config"]["command"] == ["python3", "server.py"]
+    assert row["enabled"] is False
+    merged = db.merged_registry()["mcp"][0]
+    assert merged["last_scan"] is None and "scan_fingerprint" not in merged
+    assert engine.can_enable(merged, state_dir=store["path"])[0] is False
+
+
+def test_sync_config_42_and_weird_kind_adopted_broken_readable(store):
+    """N3: config=42 / kind lạ sửa tay — sync nhận thành mục hỏng đọc
+    được (config {}, tắt, không scan) thay vì crash mọi đường đọc."""
+    db = store["store"]
+    registry = engine.empty_registry()
+    registry["mcp"].append({"id": "tool-cfg42", "kind": "source", "name": "Cfg42",
+                            "enabled": True, "config": 42, "lock": None,
+                            "last_scan": None})
+    registry["mcp"].append({"id": "tool-weird", "kind": "weird", "name": "Weird",
+                            "enabled": True, "config": {"command": ["x"]},
+                            "lock": None, "last_scan": None})
+    engine.save_registry(store["path"], registry)
+    db.sync_from_registry()
+    row = db.get_mcp("tool-cfg42")
+    assert row is not None and row["config"] == {} and row["enabled"] is False
+    weird = db.get_mcp("tool-weird")
+    assert weird is not None and weird["config"] == {} and weird["enabled"] is False
+    merged = {t["id"]: t for t in db.merged_registry()["mcp"]}
+    assert engine.public_tool(merged["tool-cfg42"])["status"] == "disabled"
+    assert engine.can_enable(merged["tool-cfg42"], state_dir=store["path"])[0] is False
+    # Sửa lại qua upsert hợp lệ thì mục sống lại bình thường.
+    fixed = db.upsert_mcp("Cfg42", "source", {"command": ["python3", "server.py"]},
+                          item_id="tool-cfg42")
+    assert fixed["config"]["command"] == ["python3", "server.py"]
+
+
+# ---------------------------------------------------------------- đồng thời (F-E1 gương)
+
+def _seed_scanned_mcp(store, *, scanned_at="2026-11-25T00:00:00Z"):
+    """Một MCP nguồn trong registry + store đã adopt; trả (db, tool_id, config)."""
+    db = store["store"]
+    src = store["path"] / "srv"
+    src.mkdir(exist_ok=True)
+    (src / "server.py").write_text("x = 1\n")
+    config = {"path": str(src), "command": ["python3", "server.py"]}
+    tool = {"id": "tool-sync1", "kind": "source", "name": "sync-mcp", "enabled": False,
+            "config": dict(config), "lock": None, "last_scan": None, "tools": []}
+    engine.save_registry(store["path"], {"mcp": [tool], "skills": [], "platforms": []})
+    db.sync_from_registry()
+    return db, "tool-sync1", config
+
+
+def _engine_scan_lands(store, tool_id, *, scanned_at="2026-11-26T00:00:00Z"):
+    """Mô phỏng engine.scan_tool ghi kết quả vào registry (last_scan +
+    fingerprint + tools) sau khi store đã adopt lần cuối."""
+    registry = engine.load_registry(store["path"])
+    entry = engine.find_tool(registry, "mcp", tool_id)
+    entry["last_scan"] = {"verdict": "pass", "findings": [], "scanner": "mcpiranha",
+                          "scanner_version": "0.4.1", "scanned_at": scanned_at,
+                          "code_hash": engine.tool_code_hash(entry, store["path"])}
+    entry["scan_fingerprint"] = engine.config_fingerprint(entry)
+    entry["tools"] = ["add", "sub"]
+    engine.save_registry(store["path"], registry)
+
+
+def test_sync_to_registry_adopts_scan_landed_after_store_adopt(store):
+    """F-E1 phía gương: scan của engine ghi registry sau lần adopt cuối
+    của store; một lần ghi gương sau đó (đổi tên qua store) không được
+    đè mất kết quả quét — sync_to_registry nhận scan tươi trước khi
+    gộp, dưới cùng khóa registry."""
+    db, tool_id, config = _seed_scanned_mcp(store)
+    _engine_scan_lands(store, tool_id)
+    db.upsert_mcp("tên-mới", "source", dict(config), item_id=tool_id, tools=[])
+    merged = db.sync_to_registry()
+    entry = engine.find_tool(merged, "mcp", tool_id)
+    assert entry["name"] == "tên-mới"
+    assert entry["tools"] == ["add", "sub"], "gương đè mất danh sách tool của lần quét"
+    assert entry["last_scan"]["verdict"] == "pass"
+    on_disk = engine.find_tool(engine.load_registry(store["path"]), "mcp", tool_id)
+    assert on_disk["tools"] == ["add", "sub"]
+    assert db.get_mcp(tool_id)["tools"] == ["add", "sub"]
+
+
+def test_sync_to_registry_keeps_scan_invalidated_by_code_change(store):
+    """Chiều ngược: store đã vô hiệu lần quét vì mã đổi (clear_scans +
+    config mới) thì ghi gương giữ nguyên trạng thái vô hiệu — scan cũ
+    trong registry không được nhận lại làm scan của mã mới."""
+    db, tool_id, config = _seed_scanned_mcp(store)
+    _engine_scan_lands(store, tool_id)
+    db.sync_from_registry()
+    assert db.latest_scan("mcp", tool_id) is not None
+    db.clear_scans("mcp", tool_id)
+    db.upsert_mcp("sync-mcp", "source",
+                  {"path": config["path"], "command": ["python3", "other.py"]},
+                  item_id=tool_id)
+    merged = db.sync_to_registry()
+    entry = engine.find_tool(merged, "mcp", tool_id)
+    assert entry["last_scan"] is None
+    assert "scan_fingerprint" not in entry
+    assert db.latest_scan("mcp", tool_id) is None

@@ -254,6 +254,15 @@ def test_task_counts_awaiting_approval_is_completed_tasks_with_a_patch(tmp_path)
     assert counts["awaiting_approval"] == 1
 
 
+def test_task_counts_awaiting_approval_is_none_without_state_dir(tmp_path):
+    """Có journal mà thiếu state_dir thì không quét được patch: không biết,
+    không phải 0 — cùng luật với khi thiếu cả hai."""
+    store = _store_with_tasks(tmp_path, [("t-patch", "COMPLETED")])
+    journal = Journal(tmp_path / "journal")
+    counts = ov.task_counts(store, journal=journal, state_dir=None, now=NOW)
+    assert counts["awaiting_approval"] is None
+
+
 # ------------------------------------------------------------------ Kaggle GPU quota
 def test_kaggle_gpu_uses_only_the_last_7_days_of_gateway_jsonl(tmp_path):
     journal = _write_journal(
@@ -290,6 +299,27 @@ def test_kaggle_gpu_empty_without_kaggle_workers(tmp_path):
     assert ov.kaggle_gpu(journal, config, NOW)["workers"] == []
 
 
+def test_kaggle_gpu_ignores_non_numeric_run_s(tmp_path):
+    """Dòng gateway có ``run_s`` không phải số (chuỗi/bool/None/list) thì bỏ
+    qua, không vỡ cả trang — khác ``monitor._kaggle_used_seconds`` (cộng
+    thẳng ``run_s or 0`` nên một dòng ``run_s`` chuỗi sẽ ``TypeError``)."""
+    journal = _write_journal(
+        tmp_path / "journal",
+        [
+            _gateway_line(run_s=100.0, ts=NOW),
+            _gateway_line(run_s="50", ts=NOW),
+            _gateway_line(run_s=True, ts=NOW),
+            _gateway_line(run_s=None, ts=NOW),
+            _gateway_line(run_s=[10], ts=NOW),
+            _gateway_line(run_s=9999.0, ts=NOW, worker="openrouter"),
+        ],
+    )
+    config = _config(tmp_path)
+    quota = ov.kaggle_gpu(journal, config, NOW)
+    assert quota["workers"][0]["used_gpu_seconds"] == 100.0
+    assert quota["total_used_gpu_seconds"] == 100.0
+
+
 # ------------------------------------------------------------------ events
 def test_recent_events_newest_first_at_most_14(tmp_path):
     lines = [
@@ -316,6 +346,27 @@ def test_recent_events_newest_first_at_most_14(tmp_path):
 
 def test_recent_events_empty_without_journal():
     assert ov.recent_events(None) == []
+
+
+def test_recent_events_skips_broken_jsonl_lines(tmp_path):
+    """Dòng hỏng giữa file JSONL bị ``journal.read_jsonl`` bỏ qua, các dòng
+    tốt vẫn đủ và đúng thứ tự mới-nhất-trước."""
+    journal_dir = tmp_path / "journal"
+    journal_dir.mkdir(parents=True)
+    (journal_dir / "gateway.jsonl").write_text(
+        "".join(
+            [
+                json.dumps(_gateway_line(ts=NOW - 120, tag="task-0")) + "\n",
+                "{not json\n",
+                json.dumps(_gateway_line(ts=NOW - 60, tag="task-1")) + "\n",
+                "[1, 2]\n",
+                json.dumps(_gateway_line(ts=NOW, tag="task-2")) + "\n",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    events = ov.recent_events(Journal(journal_dir))
+    assert [e["tag"] for e in events] == ["task-2", "task-1", "task-0"]
 
 
 # ------------------------------------------------------------------ office 3D
@@ -468,7 +519,9 @@ def test_build_overview_state_from_real_state_files(tmp_path):
     }
 
 
-def test_build_overview_state_falls_back_to_journal_spend_without_spend_sqlite3(tmp_path):
+def test_build_overview_state_falls_back_to_journal_spend_without_spend_sqlite3(
+    tmp_path,
+):
     """Chưa có spend.sqlite3 (gateway chưa chạy với SpendStore): chi lấy từ
     dòng spend trong journal — cùng quy ước secretary._spend_rows."""
     journal_dir = tmp_path / "journal"
@@ -513,4 +566,114 @@ def test_build_overview_state_spend_now_buckets_spend_by_the_ledger_clock(tmp_pa
         spend_now=NOW - DAY,  # hôm qua: chi 1.5 USD không còn là "hôm nay"
     )
     assert state["spend"] == {"today_usd": 0.0, "month_usd": 1.5}
+    # spend_by_brand cũng xếp theo spend_now: worker không còn trong config
+    # (config=None) gom "Đã xóa", chi hôm qua không còn là "hôm nay".
+    assert state["spend_by_brand"] == [
+        {"brand": "Đã xóa", "today_usd": 0.0, "month_usd": 1.5}
+    ]
     assert state["kaggle_gpu"]["total_used_gpu_seconds"] == 0.0  # không worker Kaggle
+
+
+def test_build_overview_state_non_numeric_run_s_does_not_break_state(tmp_path):
+    """Một dòng gateway có ``run_s`` chuỗi không làm sập cả state: trang vẫn
+    dựng đủ, quota chỉ cộng dòng ``run_s`` số."""
+    config = _config(tmp_path)
+    spend_path = _spend_db(tmp_path, [])
+    journal = _write_journal(
+        tmp_path / "journal",
+        [_gateway_line(run_s="bad", ts=NOW), _gateway_line(run_s=100.0, ts=NOW)],
+    )
+    store = _store_with_tasks(tmp_path, [])
+    state = ov.build_overview_state(
+        spend_path=spend_path,
+        journal=journal,
+        scheduler_store=store,
+        config=config,
+        state_dir=tmp_path,
+        now=NOW,
+    )
+    assert state["kaggle_gpu"]["total_used_gpu_seconds"] == 100.0
+    assert len(state["events"]) == 2
+
+
+def test_build_overview_state_falls_back_to_journal_spend_when_spend_sqlite3_unreadable(
+    tmp_path,
+):
+    """``spend.sqlite3`` có file mà hỏng (không phải SQLite): chi lấy từ
+    journal thay vì hiện 0 — cùng quy ước ``secretary._read_spend_records``
+    (SpendStore trước, journal sau; lỗi đọc thì dự phòng)."""
+    spend_path = tmp_path / "spend.sqlite3"
+    spend_path.write_bytes(b"not a sqlite file")
+    journal_dir = tmp_path / "journal"
+    journal_dir.mkdir(parents=True)
+    (journal_dir / "spend.jsonl").write_text(
+        "".join(
+            json.dumps(record, ensure_ascii=False) + "\n"
+            for record in [
+                {"worker": "openrouter", "usd": 1.5, "ts": NOW},
+                {"worker": "openrouter", "usd": 9.0, "ts": LAST_MONTH},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    journal = Journal(journal_dir)
+    store = _store_with_tasks(tmp_path, [])
+    state = ov.build_overview_state(
+        spend_path=spend_path,
+        journal=journal,
+        scheduler_store=store,
+        config=None,
+        state_dir=tmp_path,
+        now=NOW,
+    )
+    assert state["spend"] == {"today_usd": 1.5, "month_usd": 1.5}
+
+
+def test_build_overview_state_falls_back_to_journal_spend_when_spend_sqlite3_empty(
+    tmp_path,
+):
+    """Store đã tạo mà chưa có dòng nào (gateway chạy với SpendStore nhưng
+    chưa ghi chi): journal dự phòng, không đếm trùng — vì store rỗng nên
+    dòng journal không thể trùng với dòng store đã có."""
+    spend_path = _spend_db(tmp_path, [])
+    journal_dir = tmp_path / "journal"
+    journal_dir.mkdir(parents=True)
+    (journal_dir / "spend.jsonl").write_text(
+        json.dumps({"worker": "openrouter", "usd": 2.0, "ts": NOW}) + "\n",
+        encoding="utf-8",
+    )
+    journal = Journal(journal_dir)
+    store = _store_with_tasks(tmp_path, [])
+    state = ov.build_overview_state(
+        spend_path=spend_path,
+        journal=journal,
+        scheduler_store=store,
+        config=None,
+        state_dir=tmp_path,
+        now=NOW,
+    )
+    assert state["spend"] == {"today_usd": 2.0, "month_usd": 2.0}
+
+
+def test_build_overview_state_response_contains_no_secrets(tmp_path):
+    """Probe rò secret: state trả về không chứa API key trong config — store
+    chỉ đọc ``brand_for`` (base_url) và quota, không bao giờ chạm secret.
+    Fixture ``_config`` ghi 2 secret giả (``sk-or-secret``/``sk-ds-secret``)
+    vào file secret; state JSON phải không chứa chúng lẫn chuỗi ``api_key``."""
+    config = _config(tmp_path)
+    spend_path = _spend_db(tmp_path, [("openrouter", 1.5, NOW)])
+    journal = _write_journal(tmp_path / "journal", [_gateway_line()])
+    store = _store_with_tasks(tmp_path, [("t-leased", "LEASED")])
+    state = ov.build_overview_state(
+        spend_path=spend_path,
+        journal=journal,
+        scheduler_store=store,
+        config=config,
+        gateway_status={"workers": [], "queued_jobs": 0, "running_jobs": 0},
+        state_dir=tmp_path,
+        now=NOW,
+    )
+    payload = json.dumps(state, ensure_ascii=False)
+    assert "sk-or-secret" not in payload
+    assert "sk-ds-secret" not in payload
+    assert "api_key" not in payload

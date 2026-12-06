@@ -27,7 +27,7 @@ from poc.kaggle_worker.protocol import OwnerPolicy, ScheduledTask, WorkerProfile
 from poc.kaggle_worker.schedules import ScheduleStore  # noqa: E402
 from poc.kaggle_worker.store import SQLiteSchedulerStore  # noqa: E402
 from poc.kaggle_worker.web.chat_api import create_router  # noqa: E402
-from poc.kaggle_worker.web.chat_store import ChatStore  # noqa: E402
+from poc.kaggle_worker.web.chat_store import ChatStore, estimate_tokens  # noqa: E402
 
 SID = "sess-abc123"
 ENV = "env-1"
@@ -93,11 +93,17 @@ class FakeOpenCode:
 def _make_client(tmp_path: Path, *, worker_rows=None, opencode=None,
                  environment_id: str = ENV, web_codes: bool = True,
                  with_session_dir: bool = True, gateway_up: bool = True,
-                 base: Path | None = None):
+                 base: Path | None = None, skip_register: frozenset | None = None,
+                 real_config=None, clock=None):
     """A TestClient serving only the chat router, over a real scheduler store.
 
     ``base`` lets one test build two independent sites under the same tmp_path
     (a second client on the same base reuses the session row as-is).
+    ``skip_register`` leaves the named gateway workers OUT of the scheduler
+    store's ``workers`` table (they still appear in ``worker_source``), so a
+    test can exercise the router's sync-then-retry path; ``real_config`` is
+    then the KiteConfig ``sync_config_to_store`` reads, and ``clock`` its
+    ``now`` (default 1000.0).
     """
     root = base if base is not None else tmp_path
     root.mkdir(parents=True, exist_ok=True)
@@ -115,6 +121,8 @@ def _make_client(tmp_path: Path, *, worker_rows=None, opencode=None,
         max_concurrent_sessions=2, quota_remaining_seconds=900,
         quota_observed_at=100.0))
     for row in (worker_rows if worker_rows is not None else WORKER_ROWS):
+        if skip_register is not None and str(row["id"]) in skip_register:
+            continue
         store.register_worker(WorkerProfile(
             worker_id=str(row["id"]), owner_id="owner-a", provider_id="fake",
             roles=("coder",),
@@ -139,7 +147,9 @@ def _make_client(tmp_path: Path, *, worker_rows=None, opencode=None,
         state_dir=root, config_path=root / "config.yaml",
         store=SimpleNamespace(repo_rows=lambda: [
             {"id": ENV, "name": "Repo", "path": str(repo), "url": "", "description": ""}]),
-        config=lambda: SimpleNamespace(web_confirm_codes=web_codes),
+        config=(lambda: real_config) if real_config is not None
+        else (lambda: SimpleNamespace(web_confirm_codes=web_codes)),
+        clock=clock if clock is not None else (lambda: 1000.0),
         ops=lambda: ops, ledger=lambda: None, gateway=None,
         opencode=lambda: ("http://127.0.0.1:4096", "pw"), http_factory=None)
     audited: list[tuple] = []
@@ -244,6 +254,133 @@ def test_lead_agent_not_ready_choice_is_allowed_with_warning(tmp_path):
     assert "chưa ready" in (resp.json()["note"] or "")
 
 
+FRESH_ROW = {"id": "fresh-relay", "label": "Fresh Relay", "type": "openai", "brand": "Custom",
+             "models": ["fresh-model"], "enabled": True, "alive": True, "in_gateway": True,
+             "busy": False, "loaded_model": "fresh-model", "draining": False,
+             "seconds_since_heartbeat": 2.0}
+
+
+def _fresh_relay_config():
+    """A real KiteConfig with one relay worker (id ``fresh-relay``).
+
+    Only for the sync-retry tests: the worker exists in config + gateway
+    rows but is NOT registered in the scheduler store, so the router must
+    sync config -> store, then retry the choice exactly once.
+    """
+    from poc.kaggle_worker.config import validate_config
+
+    return validate_config({
+        "schema_version": 1,
+        "temporal": {"endpoint": "127.0.0.1:7233", "task_queue": "q"},
+        "opencode": {"executable": "opencode", "server": {"host": "127.0.0.1", "port": 4096}},
+        "harness2": {"checkout": "/tmp/h2", "cli": "/tmp/h2/cli"},
+        "providers": [{
+            "id": "fresh-relay", "adapter": "relay", "enabled": True, "owner": "owner-a",
+            "model": "fresh-model", "capabilities": ["coding"],
+            "quota": {"gpu_seconds": 900, "concurrency": 1},
+            "relay": {"kind": "openai", "base_url": "https://api.example.test/v1"},
+        }],
+    })
+
+
+def test_lead_agent_syncs_unregistered_worker_from_config_then_retries_once(tmp_path, monkeypatch):
+    """Wave 3.5: worker có trong config + gateway nhưng chưa từng sync vào
+    bảng workers thì POST lead-agent phải đồng bộ rồi thử lại đúng 1 lần
+    (không 404, không thử lại nhiều lần)."""
+    import poc.kaggle_worker.config as config_mod
+    from poc.kaggle_worker.config import sync_config_to_store as real_sync
+
+    calls: list[float] = []
+
+    def counting_sync(config, store, *, now):
+        calls.append(now)
+        return real_sync(config, store, now=now)
+
+    monkeypatch.setattr(config_mod, "sync_config_to_store", counting_sync)
+    client = _make_client(tmp_path, worker_rows=[*WORKER_ROWS, FRESH_ROW],
+                          skip_register={"fresh-relay"},
+                          real_config=_fresh_relay_config())
+    resp = client.post(f"/api/chat/sessions/{SID}/lead-agent",
+                       json={"worker_id": "fresh-relay"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["worker_id"] == "fresh-relay"
+    assert calls == [1000.0]  # sync đúng 1 lần, với clock của ctx
+    store = SQLiteSchedulerStore(tmp_path / "scheduler.sqlite3")
+    try:
+        assert store.get_worker("fresh-relay") is not None
+    finally:
+        store.close()
+    chat_store = ChatStore(tmp_path / "scheduler.sqlite3")
+    try:
+        assert chat_store.get_lead_worker(SID)["worker_id"] == "fresh-relay"
+    finally:
+        chat_store.close()
+
+
+def test_lead_agent_sync_retry_still_unregistered_is_404_and_syncs_once(tmp_path, monkeypatch):
+    """Worker có trong gateway nhưng KHÔNG có trong config: sync chạy đúng
+    1 lần rồi thử lại vẫn 404 "is not registered" — không lặp vô hạn."""
+    import poc.kaggle_worker.config as config_mod
+    from poc.kaggle_worker.config import sync_config_to_store as real_sync
+
+    calls: list[float] = []
+
+    def counting_sync(config, store, *, now):
+        calls.append(now)
+        return real_sync(config, store, now=now)
+
+    monkeypatch.setattr(config_mod, "sync_config_to_store", counting_sync)
+    ghost = {"id": "ghost-worker", "label": "Ghost", "type": "openai", "brand": "Custom",
+             "models": ["ghost-model"], "enabled": True, "alive": True, "in_gateway": True,
+             "busy": False, "loaded_model": None, "draining": False,
+             "seconds_since_heartbeat": 1.0}
+    client = _make_client(tmp_path, worker_rows=[*WORKER_ROWS, ghost],
+                          skip_register={"ghost-worker"},
+                          real_config=_fresh_relay_config())
+    resp = client.post(f"/api/chat/sessions/{SID}/lead-agent",
+                       json={"worker_id": "ghost-worker"})
+    assert resp.status_code == 404, resp.text
+    assert "is not registered" in resp.json()["detail"]
+    assert len(calls) == 1
+
+
+def test_chat_responses_do_not_leak_worker_secrets(tmp_path):
+    """Router chỉ copy các trường whitelist từ worker_rows: dù nguồn worker
+    có kèm secret (api_key / token / password) thì không response nào của
+    Chat được chứa giá trị đó."""
+    import json
+
+    planted = {
+        "api_key": "sk-PLANTED-API-KEY-1234567890",
+        "runpod_api_key": "rp-PLANTED-RUNPOD-KEY-1234567890",
+        "kaggle_api_token": "kg-PLANTED-KAGGLE-TOKEN-1234567890",
+        "password": "pw-PLANTED-PASSWORD-1234567890",
+        "token": "tk-PLANTED-TOKEN-1234567890",
+    }
+    rows = []
+    for row in WORKER_ROWS:
+        leak = dict(row)
+        leak.update(planted)
+        leak["api"] = {"kind": "openai", "base_url": "https://api.example.test/v1",
+                       "api_key": planted["api_key"]}
+        rows.append(leak)
+    client = _make_client(tmp_path, worker_rows=rows)
+    responses = [
+        client.get("/api/chat/lead-agents"),
+        client.get(f"/api/chat/sessions/{SID}/lead-agent"),
+        client.post(f"/api/chat/sessions/{SID}/lead-agent",
+                    json={"worker_id": "kaggle-qwen"}),
+        client.get(f"/api/chat/sessions/{SID}/context"),
+        client.get("/api/chat/d2/task-1"),
+        client.get("/api/chat/plans"),
+    ]
+    for resp in responses:
+        assert resp.status_code == 200, resp.text
+        text = json.dumps(resp.json(), ensure_ascii=False)
+        for value in planted.values():
+            assert value not in text
+
+
 # ------------------------------------------------------------------ context
 def _enqueue_task(tmp_path, task_id="task-1"):
     store = SQLiteSchedulerStore(tmp_path / "scheduler.sqlite3")
@@ -271,7 +408,7 @@ def test_context_three_tiers_tokens_and_cap(tmp_path):
     tiers = {layer["name"]: layer for layer in body["tiers"]}
     assert tiers["repo"]["present"] is True
     assert tiers["repo"]["chars"] == len("# Repo\n" + "x" * 400)
-    assert tiers["repo"]["tokens"] == tiers["repo"]["chars"] // 4
+    assert tiers["repo"]["tokens"] == estimate_tokens(tiers["repo"]["chars"])
     assert tiers["session"]["present"] is True
     assert tiers["task"]["present"] is True
     assert tiers["task"]["tasks"][0]["task_id"] == "task-1"
@@ -279,9 +416,25 @@ def test_context_three_tiers_tokens_and_cap(tmp_path):
     assert body["total_tokens"] == sum(l["tokens"] for l in body["tiers"])
     assert body["total_tokens_estimate"] == body["total_tokens"]
     assert "ước tính" in body["token_note"]
-    # detail: tầng có dữ liệu thì None, tầng trống thì ghi rõ lý do.
-    assert tiers["repo"]["detail"] is None and tiers["session"]["detail"] is None
+    # detail: tầng Repo/Task có dữ liệu thì None; tầng Session LUÔN có mô tả
+    # (D13, lane chat-c15c17) — tiêu đề phiên, môi trường, AGENTS.md, file.
+    assert tiers["repo"]["detail"] is None
     assert tiers["task"]["detail"] is None
+    assert "chat demo" in (tiers["session"]["detail"] or "")
+    assert "AGENTS.md" in (tiers["session"]["detail"] or "")
+
+
+def test_context_session_tier_description_without_agents_md(tmp_path):
+    """D13 (lane chat-c15c17): tầng Session có mô tả cả khi thư mục session
+    chưa có AGENTS.md — khi đó mô tả ghi rõ lý do trống + tiêu đề/môi trường."""
+    client = _make_client(tmp_path)
+    (tmp_path / "chat-sessions" / SID / "AGENTS.md").unlink()
+    tiers = {l["name"]: l for l in
+             client.get(f"/api/chat/sessions/{SID}/context").json()["tiers"]}
+    assert tiers["session"]["present"] is False
+    detail = tiers["session"]["detail"] or ""
+    assert "chat demo" in detail and "AGENTS.md" in detail
+    assert "chưa có dữ liệu thật" in detail
 
 
 def test_context_default_env_has_no_repo_tier(tmp_path):
@@ -335,6 +488,23 @@ def test_prompt_uses_newest_session_and_creates_when_none(tmp_path):
     client2 = _make_client(tmp_path, opencode=oc_empty)
     resp2 = client2.post(f"/api/chat/sessions/{SID}/prompt", json={"text": "bắt đầu"})
     assert resp2.status_code == 200 and resp2.json()["opencode_session_id"] == "oc-new"
+
+
+def test_prompt_records_opencode_mapping_on_kite_row(tmp_path):
+    """Prompt qua API phải ghi opencode_session_id lên hàng Kite (như F1 ở proxy):
+    thiếu ghi thì tab Chat ensure tạo một session OpenCode trống thứ hai và
+    cuộc trò chuyện vừa ghi thành vô hình trên UI (Integration Pha 4)."""
+    client = _make_client(tmp_path, opencode=FakeOpenCode())
+    assert client.post(f"/api/chat/sessions/{SID}/prompt",
+                       json={"text": "làm đi"}).status_code == 200
+    with SQLiteSchedulerStore(tmp_path / "scheduler.sqlite3") as store:
+        assert store.get_chat_session(SID)["opencode_session_id"] == "oc-2"
+
+    client2 = _make_client(tmp_path, opencode=FakeOpenCode(sessions=[]))
+    assert client2.post(f"/api/chat/sessions/{SID}/prompt",
+                        json={"text": "bắt đầu"}).status_code == 200
+    with SQLiteSchedulerStore(tmp_path / "scheduler.sqlite3") as store:
+        assert store.get_chat_session(SID)["opencode_session_id"] == "oc-new"
 
 
 def test_stop_interrupts_and_404_when_no_session(tmp_path):
@@ -391,6 +561,27 @@ def test_plan_rejects_traversal_duplicate_and_bad_schedule(tmp_path):
         "name": "b.md", "content": "x",
         "schedule": {"weekdays": [1], "run_at": "25:00"}}).status_code == 400
     assert not (tmp_path / "chat-plans" / "b.md").exists()  # failed schedule: no file left
+
+
+def test_plan_read_endpoints_have_no_side_effects(tmp_path):
+    """GET /api/chat/plans và GET một kế hoạch là chỉ đọc: không tạo thư
+    mục chat-plans, không tạo file .tmp, không đổi mtime của file đã có."""
+    import time
+
+    client = _make_client(tmp_path)
+    assert client.get("/api/chat/plans").json() == {"plans": []}
+    assert not (tmp_path / "chat-plans").exists()
+    assert client.get("/api/chat/plans/nope.md").status_code == 404
+    assert not (tmp_path / "chat-plans").exists()
+    assert client.post("/api/chat/plans",
+                       json={"name": "ke-hoach.md", "content": "# Kế hoạch\n"}).status_code == 201
+    plan = tmp_path / "chat-plans" / "ke-hoach.md"
+    before = plan.stat().st_mtime_ns
+    time.sleep(0.02)
+    assert client.get("/api/chat/plans/ke-hoach.md").status_code == 200
+    assert client.get("/api/chat/plans").status_code == 200
+    assert plan.stat().st_mtime_ns == before
+    assert sorted(p.name for p in (tmp_path / "chat-plans").iterdir()) == ["ke-hoach.md"]
 
 
 # ------------------------------------------------------------------ D2 + secretary

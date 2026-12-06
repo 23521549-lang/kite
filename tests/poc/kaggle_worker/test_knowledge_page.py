@@ -113,9 +113,18 @@ def test_list_filters_by_scope_and_tag(page_site):
     headers = signed_in(page_site)
     client = page_site["client"]
     _upload(client, headers, "chung.md", b"# c\n", tags="docs")
+    # scope 'environment' phải trỏ vào môi trường có thật: id ma bị 404
+    # (tài liệu mồ côi không trang nào hiện được), id thật thì 201.
+    ghost = client.post("/api/knowledge",
+                        files={"file": ("ma.md", b"# m\n", "text/markdown")},
+                        data={"scope": "environment", "environment_id": "env-ma",
+                              "tags": "docs"},
+                        headers=headers)
+    assert ghost.status_code == 404, ghost.text
+    env_id = str(page_site["store"].add_repo("envrepo", "/tmp/envrepo", ""))
     env = client.post("/api/knowledge",
                       files={"file": ("rieng.md", b"# r\n", "text/markdown")},
-                      data={"scope": "environment", "environment_id": "env-1", "tags": "docs"},
+                      data={"scope": "environment", "environment_id": env_id, "tags": "docs"},
                       headers=headers)
     assert env.status_code == 201, env.text
     assert len(client.get("/api/knowledge", headers=headers).json()["documents"]) == 2

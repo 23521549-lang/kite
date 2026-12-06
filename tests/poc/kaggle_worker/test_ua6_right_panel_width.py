@@ -3,7 +3,8 @@
 Hồi quy cho lỗi loadNumber: khi localStorage chưa có kite.chat.rightWidth,
 Number(localStorage.getItem(key)) là Number(null) = 0 (finite) nên giá trị
 bị kẹp về min 260 thay vì fallback 326; cùng lỗi khiến cột lịch sử chỉ
-rộng 200 thay vì 270 (C7 đã ghi nhận mà chưa rõ nguyên nhân).
+rộng 200 thay vì bề rộng mặc định (C7 đã ghi nhận mà chưa rõ nguyên nhân).
+Mặc định cột lịch sử nay là 250px theo demo (catalog §3, Điểm 6 03/12/2026).
 Chạy khi được gọi: KITE_WEB_PAGES=1.
 """
 
@@ -75,7 +76,7 @@ def server(tmp_path):
     stub.shutdown()
 
 
-def test_ua6_right_panel_opens_at_326_and_history_at_270(server):
+def test_ua6_right_panel_opens_at_326_and_history_at_250(server):
     from playwright.sync_api import sync_playwright
 
     errors: list[str] = []
@@ -96,15 +97,18 @@ def test_ua6_right_panel_opens_at_326_and_history_at_270(server):
             page.keyboard.press("Enter")
             page.get_by_role("navigation").wait_for(timeout=15_000)
             page.goto(server["url"] + "/chat")
-            page.wait_for_timeout(2000)
-            # Chưa mở gì: strip phải 46px, cột lịch sử 270px (mặc định).
+            # Chờ đúng trạng thái cần assert (strip đã mount sau khi /api/chat/info
+            # load xong) thay vì sleep cố định 2000ms — dưới tải nặng 2s không đủ
+            # cho trang rời trạng thái Loading nên strip chưa có (flake, chat-rev §4).
+            page.locator(".chat-right-strip").wait_for(timeout=15_000)
+            # Chưa mở gì: strip phải 46px, cột lịch sử 250px (mặc định demo).
             strip = page.locator(".chat-right-strip")
             assert strip.count() == 1
             assert strip.bounding_box()["width"] == 46
             history = page.locator(".chat-history")
             assert history.count() == 1
-            assert history.bounding_box()["width"] == 270, (
-                f"cột lịch sử rộng {history.bounding_box()['width']}px, chờ 270px")
+            assert history.bounding_box()["width"] == 250, (
+                f"cột lịch sử rộng {history.bounding_box()['width']}px, chờ 250px")
             # Mở khung phải bằng icon Kế hoạch trên strip: 326px.
             page.locator(".chat-right-strip button[aria-label='Kế hoạch']").click()
             page.get_by_role("tab", name="Kế hoạch").wait_for(timeout=15_000)

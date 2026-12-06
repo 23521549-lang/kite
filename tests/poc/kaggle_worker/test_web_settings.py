@@ -7,9 +7,12 @@ mạng thật (ntfy được chặn bằng fake opener / monkeypatch). Mỗi tes
 chạy lại được từ đầu.
 
 Hai điểm ghi đúng hành vi thật của code (không phải giả thuyết của đề bài):
-- Mã khôi phục: ``security.RECOVERY_COUNT`` = 8 (không phải 10); test khóa đúng số 8.
-- Web không có route tắt 2FA: chỉ có begin/confirm (bật/đổi); tắt/reset chỉ có ở CLI
-  ``kite web admin --reset``. Test khóa lại rằng không tồn tại route tắt 2FA.
+- Mã khôi phục: ``security.RECOVERY_COUNT`` = 10 ở cả hai đường (xác nhận TOTP lần đầu và
+  tạo lại ở Cài đặt, quyết Thuận 02/12); test khóa đúng số 10.
+- Web không có route tắt 2FA đang hoạt động: chỉ có begin/confirm (đổi) và cancel (xóa khóa
+  chờ của vòng xoay chưa xác nhận — khóa đang hoạt động không bị chạm); tắt/reset chỉ có ở CLI
+  ``kite web admin --reset``. Test khóa lại rằng không tồn tại route tắt 2FA, kèm khẳng định
+  hành vi chứng minh cancel không tắt được 2FA đang hoạt động.
 """
 
 from __future__ import annotations
@@ -44,14 +47,19 @@ KAGGLE_TOKEN = "KGAT_secret"          # raw_config ghi sẵn vào file secret ka
 WORKER_TOKEN = "w" * 32               # token worker kaggle-han, ghi vào file secret riêng
 NEW_PASSWORD = "mat-khau-moi-rat-dai"
 RECOVERY_RE = re.compile(r"^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$")
-# Bốn mục trang Cài đặt theo spec demo đã duyệt (xem đầu web/src/pages/Settings.tsx):
-#   (1) Tài khoản — (2) Thông báo — (3) Hệ thống — (4) Giới hạn & Chi phí.
-# Mục Tài khoản render "Tài khoản — han" (Settings.tsx:97, tiêu đề tự ghép với dấu —,
-# không dùng mẫu i18n "Tài khoản {username}"); "Đổi app 2FA" là mục con trong Tài khoản.
-SETTINGS_SECTIONS = ("Tài khoản — han", "Thông báo", "Hệ thống", "Giới hạn & Chi phí")
+# Các mục trang Cài đặt theo spec demo đã duyệt (xem đầu web/src/pages/Settings.tsx):
+#   (1) Tài khoản — (2) Giao diện — (3) Thông báo — (4) Hệ thống — (5) Giới hạn & Chi phí.
+# Mục Giao diện (VI/EN + sáng/tối) chuyển từ panel trái vào đây (Điểm 4, 03/12/2026).
+# Dòng phụ mục Tài khoản chỉ hiện đúng username từ /api/auth/me ("han") — Me không có
+# trường role nên không còn "han · chủ máy"; mục con đổi app xác thực trong Tài khoản
+# mang nút "Đổi app xác thực" (khóa i18n settings.totp.rotate) ở trạng thái TOTP đã bật.
+SETTINGS_SECTIONS = ("Tài khoản", "han", "Giao diện", "Thông báo", "Hệ thống", "Giới hạn & Chi phí")
 # Trong bundle đã build, tiêu đề Tài khoản chỉ có dạng mẫu `Tài khoản${...}` (tên người dùng
-# được nội suy lúc chạy) nên kiểm chuỗi "Tài khoản"; 3 mục còn lại là chuỗi cố định.
-BUNDLE_SECTIONS = ("Tài khoản", "Đổi app 2FA", "Thông báo", "Hệ thống", "Giới hạn & Chi phí")
+# được nội suy lúc chạy) nên kiểm chuỗi "Tài khoản"; các mục còn lại là chuỗi cố định
+# ("Giao diện" nằm trong chunk i18n vi). Mốc mục con 2FA là chữ nút hiển thị thật
+# "Đổi app xác thực" (settings.totp.rotate) — mốc cũ "Đổi app 2FA" chỉ còn là tiêu đề
+# nhánh chưa bật (settings.totp.title) nên không chứng minh được luồng đổi app khi đã bật.
+BUNDLE_SECTIONS = ("Tài khoản", "Đổi app xác thực", "Giao diện", "Thông báo", "Hệ thống", "Giới hạn & Chi phí")
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -207,7 +215,7 @@ def test_totp_confirm_wrong_code_is_rejected_and_pending_survives(site):
 def test_totp_rotation_issues_recovery_codes_and_retires_old_secret(site):
     headers = signed_in(site)
     new_secret, codes = rotate_totp(site, headers)
-    assert len(codes) == sec.RECOVERY_COUNT == 8
+    assert len(codes) == sec.RECOVERY_COUNT == 10
     assert len(set(codes)) == len(codes)                              # không trùng nhau
     assert all(RECOVERY_RE.fullmatch(c) for c in codes)               # dạng XXXX-XXXX-XXXX, không 0/O/1/I/L
     assert login(site, code=sec.totp_code(SECRET, int(site["clock"]["now"] // 30))).status_code == 401
@@ -242,12 +250,107 @@ def test_second_rotation_retires_first_recovery_codes(site):
 
 
 def test_no_totp_disable_route_exists_only_cli_reset_can_replace_2fa(site):
-    """Web không có endpoint tắt 2FA: begin/confirm là toàn bộ API 2FA. Tắt/chặn 2FA chỉ có ở
-    CLI ``kite web admin --reset`` trên máy (poc/kaggle_worker/cli.py)."""
+    """Web không có endpoint tắt 2FA đang hoạt động: begin/confirm/cancel là toàn bộ API 2FA,
+    và cancel chỉ xóa khóa chờ của vòng xoay chưa xác nhận (khóa đang hoạt động không bị
+    chạm — chứng minh bằng hành vi ngay dưới đây, không chỉ bằng danh sách route).
+    Tắt/reset 2FA chỉ có ở CLI ``kite web admin --reset`` trên máy (poc/kaggle_worker/cli.py)."""
     paths = {getattr(route, "path", "") for route in site["client"].app.routes}
     totp_paths = sorted(p for p in paths if "totp" in p)
-    assert totp_paths == ["/api/auth/totp/begin", "/api/auth/totp/confirm"]
+    assert totp_paths == ["/api/auth/totp/begin", "/api/auth/totp/cancel", "/api/auth/totp/confirm"]
     assert not any("disable" in p or "delete" in p or "off" in p for p in totp_paths)
+    # Cancel khi không có vòng xoay nào đang chờ: thành công nhưng không tắt được gì —
+    # khóa đang hoạt động còn nguyên và vẫn đăng nhập được bằng mã của app cũ.
+    headers = signed_in(site)
+    active_before = site["store"].user_by_name("han").totp_secret
+    cancelled = site["client"].post("/api/auth/totp/cancel", headers=headers)
+    assert cancelled.status_code == 200 and cancelled.json() == {"ok": True, "cancelled": False}
+    assert site["store"].user_by_name("han").totp_secret == active_before
+    assert login(site, code=fresh_code(site)).status_code == 200
+
+
+def test_totp_cancel_clears_only_the_pending_key_and_old_app_keeps_working(site):
+    """Begin rồi cancel: khóa chờ bị xóa, khóa đang hoạt động còn nguyên, app cũ vẫn
+    đăng nhập được, và khóa đã hủy không confirm/đăng nhập được nữa."""
+    headers = signed_in(site)
+    active_before = site["store"].user_by_name("han").totp_secret
+    begin = site["client"].post("/api/auth/totp/begin", headers=headers,
+                               json={"password": PASSWORD, "code": fresh_code(site)})
+    assert begin.status_code == 200, begin.text
+    pending_secret = begin.json()["secret"]
+    cancelled = site["client"].post("/api/auth/totp/cancel", headers=headers)
+    assert cancelled.status_code == 200 and cancelled.json() == {"ok": True, "cancelled": True}
+    user = site["store"].user_by_name("han")
+    assert not user.totp_pending
+    assert user.totp_secret == active_before                            # khóa hoạt động không bị chạm
+    assert site["ctx"].sealer.unseal(user.totp_secret) == SECRET
+    confirm = site["client"].post("/api/auth/totp/confirm", headers=headers,
+                                 json={"code": fresh_code(site, pending_secret)})
+    assert confirm.status_code == 400                                   # khóa đã hủy không confirm được
+    assert login(site, code=fresh_code(site)).status_code == 200        # app cũ vẫn đăng nhập được
+    assert login(site, code=fresh_code(site, pending_secret)).status_code == 401
+    assert ("totp_cancel", True) in audit_actions(site)
+
+
+def test_totp_cancel_needs_a_session_and_csrf(site):
+    """Cancel không có phiên bị 401, có phiên nhưng thiếu CSRF bị 403 — và khóa chờ
+    vẫn còn nguyên sau cả hai lần tấn công."""
+    headers = signed_in(site)
+    begin = site["client"].post("/api/auth/totp/begin", headers=headers,
+                               json={"password": PASSWORD, "code": fresh_code(site)})
+    assert begin.status_code == 200, begin.text
+    anon = TestClient(site["client"].app, base_url="https://testserver")
+    assert anon.post("/api/auth/totp/cancel").status_code == 401
+    assert site["client"].post("/api/auth/totp/cancel").status_code == 403   # có cookie, thiếu CSRF
+    assert site["store"].user_by_name("han").totp_pending              # khóa chờ sống sót
+    cancelled = site["client"].post("/api/auth/totp/cancel", headers=headers)
+    assert cancelled.status_code == 200 and cancelled.json()["cancelled"] is True
+
+
+def test_totp_cancel_is_idempotent(site):
+    """Cancel hai lần liên tiếp: lần đầu xóa khóa chờ, lần hai là no-op thành công;
+    khóa đang hoạt động không đổi và vẫn đăng nhập được."""
+    headers = signed_in(site)
+    active_before = site["store"].user_by_name("han").totp_secret
+    begin = site["client"].post("/api/auth/totp/begin", headers=headers,
+                               json={"password": PASSWORD, "code": fresh_code(site)})
+    assert begin.status_code == 200, begin.text
+    first = site["client"].post("/api/auth/totp/cancel", headers=headers)
+    second = site["client"].post("/api/auth/totp/cancel", headers=headers)
+    assert first.status_code == 200 and first.json() == {"ok": True, "cancelled": True}
+    assert second.status_code == 200 and second.json() == {"ok": True, "cancelled": False}
+    user = site["store"].user_by_name("han")
+    assert not user.totp_pending and user.totp_secret == active_before
+    assert login(site, code=fresh_code(site)).status_code == 200
+
+
+def test_totp_confirm_loses_to_a_cancel_that_lands_mid_confirmation(site, monkeypatch):
+    """Đua confirm x cancel: cancel chen vào sau khi confirm đã kiểm mã nhưng trước khi
+    ghi (mô phỏng bằng cách xóa khóa chờ đúng tại điểm sinh mã khôi phục) thì confirm
+    phải thua — khóa đã hủy không bao giờ thành khóa hoạt động, mã khôi phục và phiên
+    không bị chạm."""
+    headers = signed_in(site)
+    begin = site["client"].post("/api/auth/totp/begin", headers=headers,
+                               json={"password": PASSWORD, "code": fresh_code(site)})
+    assert begin.status_code == 200, begin.text
+    pending_secret = begin.json()["secret"]
+    real_new_codes = sec.new_recovery_codes
+
+    def cancel_mid_confirm(count=sec.RECOVERY_COUNT):
+        user_id = site["store"].user_by_name("han").id
+        site["store"].update_user(user_id, totp_pending=None)           # đúng thao tác của route cancel
+        return real_new_codes(count)
+
+    monkeypatch.setattr(sec, "new_recovery_codes", cancel_mid_confirm)
+    confirm = site["client"].post("/api/auth/totp/confirm", headers=headers,
+                                 json={"code": fresh_code(site, pending_secret)})
+    assert confirm.status_code == 400, confirm.text
+    user = site["store"].user_by_name("han")
+    assert site["ctx"].sealer.unseal(user.totp_secret) == SECRET        # khóa cũ vẫn là khóa hoạt động
+    assert not user.totp_pending
+    assert site["store"].recovery_codes_left(user.id) == 0              # không cấp mã khôi phục mới
+    assert site["client"].get("/api/auth/me").status_code == 200        # phiên không bị đá
+    assert ("totp_changed", False) in audit_actions(site)
+    assert login(site, code=fresh_code(site)).status_code == 200        # app cũ đăng nhập được
 
 
 # ------------------------------------------------------------------ settings + ntfy
@@ -293,7 +396,10 @@ def test_ntfy_threshold_near_cap_pct_is_validated(tmp_path):
     base["notify"] = {"near_cap_pct": 80}
     assert validate_config({**base, "notify": {"near_cap_pct": 50}}).notify.near_cap_pct == 50
     assert validate_config(base).notify.near_cap_pct == 80            # mặc định 80%
-    for bad in (0, -1, 101, "80", True):
+    # 0 hợp lệ (U10 vòng 3 phán xử: "cảnh báo ngay khi có chi", khoảng 0..100
+    # gồm cả 0 — cùng luật với router/store/system.warn_pct).
+    assert validate_config({**base, "notify": {"near_cap_pct": 0}}).notify.near_cap_pct == 0
+    for bad in (-1, 101, "80", True):
         with pytest.raises(ConfigError):
             validate_config({**base, "notify": {"near_cap_pct": bad}})
     with pytest.raises(ConfigError):
@@ -493,7 +599,7 @@ def test_e2e_settings_spa_serves_and_api_answers(site):
 
 
 def test_e2e_built_bundle_contains_four_settings_sections():
-    """Bundle đã build phải chứa đúng 4 mục của trang Cài đặt (nhãn tiếng Việt)."""
+    """Bundle đã build phải chứa đủ các mục của trang Cài đặt (nhãn tiếng Việt)."""
     dist = ROOT / "web" / "dist"
     if not (dist / "index.html").is_file():
         pytest.skip("web/dist chưa build: cd web && npm run build")
@@ -506,7 +612,7 @@ def test_e2e_built_bundle_contains_four_settings_sections():
 @pytest.mark.skipif(os.environ.get("KITE_WEB_PAGES") != "1",
                     reason="KITE_WEB_PAGES=1 chạy trang trong trình duyệt (như test_web_pages.py)")
 def test_e2e_settings_page_shows_four_sections_in_browser(tmp_path):
-    """Mở trang Cài đặt trong Chromium thật: đăng nhập, thấy 4 mục, mở mục Tài khoản."""
+    """Mở trang Cài đặt trong Chromium thật: đăng nhập, thấy đủ các mục, mở mục Tài khoản."""
     import uvicorn
 
     dist = ROOT / "web" / "dist"
@@ -557,11 +663,18 @@ def test_e2e_settings_page_shows_four_sections_in_browser(tmp_path):
                 page.wait_for_url(f"{url}/settings")
                 page.evaluate("window.__kiteQuietFrames = 0")
                 page.wait_for_function("() => window.__kiteSettled()", polling="raf", timeout=15_000)
+                # Khung xương tải trang (Điểm 6, 03/12/2026) chạy bằng CSS thuần nên
+                # không sinh đột biến DOM: "settled" có thể đạt trong lúc chunk Cài đặt
+                # còn tải. Chờ skeleton biến mất và nội dung thật hiện rồi mới khẳng định.
+                page.wait_for_function(
+                    "() => !document.querySelector('.kite-skel')"
+                    " && (document.querySelector('main')?.innerText ?? '').includes('Tài khoản')",
+                    timeout=15_000)
                 main = page.locator("main").inner_text(timeout=5_000)
                 for section in SETTINGS_SECTIONS:
                     assert section in main, f"thiếu mục {section!r} trên trang Cài đặt"
-                # Mục con 2FA nằm trong mục Tài khoản.
-                assert "Đổi app 2FA" in main
+                # Mục con 2FA nằm trong mục Tài khoản (nút mở vòng xoay app xác thực).
+                assert "Đổi app xác thực" in main
                 # Mở mục Tài khoản: form đổi mật khẩu hiện đủ 4 ô (mật khẩu hiện tại/mới/nhập lại/mã 2FA).
                 # exact=True: "Mật khẩu mới" là chuỗi con của "Nhập lại mật khẩu mới", "Mã 2FA" là
                 # chuỗi con của "Mã 2FA hiện tại" ở mục 2FA — không exact sẽ dính 2 ô.

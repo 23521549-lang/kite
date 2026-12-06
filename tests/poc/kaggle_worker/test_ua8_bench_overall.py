@@ -58,7 +58,7 @@ SETTLE_SCRIPT = """(() => {
   window.fetch = (...args) => { running++; return fetch(...args).finally(() => { running-- }) }
   window.__kiteQuietFrames = 0
   window.__kiteSettled = () => {
-    window.__kiteQuietFrames = running === 0 ? window.__kiteQuietFrames + 1 : 0
+    window.__kiteQuietFrames = running === 0 && !document.querySelector('.kite-skel') ? window.__kiteQuietFrames + 1 : 0
     return window.__kiteQuietFrames >= 5
   }
 })()"""
@@ -95,9 +95,13 @@ def _seed(tmp_path: Path) -> None:
     assert bi.import_swebench(instance, tmp_path / "bench-tasks",
                               timeouts={"setup": 600, "test": 300},
                               repo_checkout=repo).ok
-    axes = {a: v for a, v in zip(bc.AXES, BOUNDARY_AXES)}
+    # Chuẩn Bench v2 (02/12/2026): điểm trục là tỉ lệ đạt, stamp v2 phải có
+    # axes_counts chống lưng mới được hiện điểm. Seed bằng counts tái tạo
+    # đúng điểm biên (tổng 1000 task/trục): 5,7/22,8/11,3/3,4/8,3/37,3/64,6/6,2.
+    counts = {a: {"passed": round(v * 10), "total": 1000}
+              for a, v in zip(bc.AXES, BOUNDARY_AXES)}
     record = bc.build_run_result(
-        axis_scores=axes,
+        axis_counts=counts,
         system_config={"worker": "kaggle-han", "model": "qwen3.6",
                        "harness": "poc/kaggle_worker/bench.py",
                        "harness2": "poc/kaggle_worker/harness2.py"},
@@ -110,7 +114,7 @@ def _seed(tmp_path: Path) -> None:
     (run_dir / "results.json").write_text(json.dumps({
         "started": "2026-11-29 10:00", "label": "run-ua8-kite",
         "models": {"qwen3.6": {"code": [{"id": "t1", "passed": True}], "v1": []}},
-        "criteria": {"criteria_version": "v1", "gate_set": "gate-v1", "runs": [record]},
+        "criteria": {"criteria_version": bc.CRITERIA_VERSION, "gate_set": "gate-v1", "runs": [record]},
     }, ensure_ascii=False), encoding="utf-8")
     ext_dir = tmp_path / "bench" / "run-ua8-ext"
     ext_dir.mkdir(parents=True)
@@ -196,8 +200,9 @@ def test_bench_axes_card_matches_history_for_boundary_run(server):
             page.wait_for_function("() => window.__kiteSettled()", polling="raf", timeout=20_000)
             main = page.locator("main")
             text = main.inner_text(timeout=5_000)
-            # Axes card: the first card holds the big overall + level badge.
-            card = main.locator(".bench-card").first
+            # Score card ("Điểm tổng & cấp độ") holds the big overall +
+            # level chip; the radar card is a separate card before it.
+            card = main.locator(".bench-card", has_text="Điểm tổng & cấp độ").first
             card_text = card.text_content() or ""
             assert "20,0%" in card_text, card_text
             assert "Mới có kinh nghiệm" in card_text, card_text
@@ -206,11 +211,13 @@ def test_bench_axes_card_matches_history_for_boundary_run(server):
             for expected in ("5,7%", "22,8%", "11,3%", "3,4%", "8,3%", "37,3%", "64,6%", "6,2%"):
                 assert expected in text, expected
             # Latest run = the external one: % + đúng/tổng only.
-            assert "50% · 1/2 task" in text, text
+            assert "1/2 task đúng · đạt 50%" in text, text
             # History: the same Kite run shows 20,0% + level 2.
             assert "20,0% · Mới có kinh nghiệm" in text, text
-            # Every set has its own enabled "Chạy bench" button.
-            buttons = page.get_by_role("button", name="Chạy bench")
+            # Every set has its own enabled "Chạy bench" button (exact
+            # name: the history reload button's aria-label also contains
+            # the words "chạy bench").
+            buttons = page.get_by_role("button", name="Chạy bench", exact=True)
             assert buttons.count() == 3
             for i in range(buttons.count()):
                 assert buttons.nth(i).is_enabled()

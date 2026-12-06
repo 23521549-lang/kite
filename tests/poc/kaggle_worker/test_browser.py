@@ -26,6 +26,35 @@ def test_only_kaggle_and_google_sign_in_open_in_the_main_frame():
         assert not allowed_url(bad), bad
 
 
+def test_opening_a_blocked_address_reports_the_block_in_status(tmp_path):
+    """A goto the guard refuses (e.g. the Google search URL the address bar
+    builds from keywords) must leave the block in status, like an in-page
+    blocked navigation does: the page shows "Đã chặn trang ngoài
+    kaggle.com: …" from status.blocked and pulls its optimistic tab back to
+    the page still on screen. Raising without recording the block stranded
+    the tab on the refused address with nothing readable (Pha 3 Việc 2-A)."""
+
+    async def scenario():
+        browser = KiteBrowser(tmp_path, kernels={})
+        seen: list[dict] = []
+
+        async def send(message):
+            seen.append(json.loads(message))
+
+        viewer = await browser.add_viewer(send)
+        try:
+            with pytest.raises(ValueError):
+                await browser.open("https://www.google.com/search?q=site%3Akaggle.com%20hello")
+            await asyncio.sleep(0.1)
+            return browser.blocked, seen
+        finally:
+            await browser.remove_viewer(viewer)
+
+    blocked, seen = asyncio.run(scenario())
+    assert blocked.startswith("https://www.google.com/search")
+    assert any(m["t"] == "status" and m["blocked"].startswith("https://www.google.com/search") for m in seen)
+
+
 def test_the_saved_session_is_encrypted_and_private(tmp_path):
     pytest.importorskip("cryptography")
     vault = Vault(tmp_path / "secrets" / "browser_key", tmp_path / "browser" / "kaggle.bin")
@@ -40,6 +69,28 @@ def test_the_saved_session_is_encrypted_and_private(tmp_path):
     assert vault.load() is None and vault.error
     vault.forget()
     assert not vault.data_file.exists()
+
+
+def test_vault_without_cryptography_reports_guidance_not_a_command(tmp_path, monkeypatch):
+    # Luật UI 6: lỗi thiếu gói hiện cho người dùng là câu hướng dẫn,
+    # không chứa lệnh cài đặt.
+    monkeypatch.setattr(Vault, "_aes", staticmethod(lambda key: None))
+    vault = Vault(tmp_path / "secrets" / "browser_key", tmp_path / "browser" / "kaggle.bin")
+    assert vault.save({"cookies": [], "origins": []}) is False
+    assert "thiếu gói cryptography" in vault.error and "gói còn thiếu" in vault.error
+    assert "pip install" not in vault.error
+
+
+def test_open_worker_without_notebook_reports_guidance_not_a_command(tmp_path):
+    async def scenario():
+        browser = KiteBrowser(tmp_path, kernels={})
+        with pytest.raises(ValueError) as exc:
+            await browser.open_worker("w1")
+        return str(exc.value)
+
+    message = asyncio.run(scenario())
+    assert "chưa có notebook" in message and "trang Worker" in message
+    assert "kite worker autostart" not in message and "--kernel" not in message
 
 
 def test_kite_clicks_only_when_the_owner_switched_it_on(tmp_path):
@@ -103,6 +154,31 @@ def test_the_websocket_needs_the_page_token_and_a_local_origin(tmp_path):
     assert first["workers"] == [{"id": "kaggle-han", "kernel": "hanle/kite-worker", "auto": False}]
     assert second["workers"][0]["auto"] is True and auto_click_on(tmp_path, "kaggle-han")
     assert not auto_click_on(tmp_path, "someone-else")                 # only workers with a notebook
+
+
+def test_the_websocket_non_ascii_token_is_403_not_500(tmp_path):
+    """Token ``k`` mang ký tự non-ASCII (kể cả byte surrogate/invalid UTF-8):
+    compare_digest(str, str) ném TypeError → phải là 403 sạch, không 500."""
+    async def scenario():
+        app, browser = browser_app(tmp_path)
+        async with TestClient(TestServer(app)) as client:
+            refused = []
+            for path in ("/kite/browser/ws?k=%C3%A9",        # é
+                         "/kite/browser/ws?k=%ED%A0%80",     # surrogate U+D800 dạng byte
+                         "/kite/browser/ws?k=%E2%98%83",     # ☃
+                         "/kite/browser/ws?k=%FF"):          # byte UTF-8 hỏng
+                try:
+                    await client.ws_connect(path)
+                except Exception as exc:
+                    refused.append(getattr(exc, "status", None))
+            ws = await client.ws_connect(f"/kite/browser/ws?k={browser.token}")
+            first = json.loads((await ws.receive(timeout=5)).data)
+            await ws.close()
+            return refused, first
+
+    refused, first = asyncio.run(scenario())
+    assert refused == [403, 403, 403, 403]
+    assert first["t"] == "status"
 
 
 # ---------------------------------------------------------------- autostart through the browser (fake browser)
@@ -199,7 +275,10 @@ def test_no_browser_installed_is_an_error_that_says_how_to_install_it(tmp_path):
 
         state = asyncio.run(scenario())
         assert state["state"] == "error"
-        assert ("pip install" in state["detail"]) if browser is None else ("Chromium" in state["detail"])
+        # Luật UI 6: detail hiện cho người dùng là câu hướng dẫn, không
+        # chứa lệnh cài đặt.
+        assert "pip install" not in state["detail"] and "playwright install" not in state["detail"]
+        assert ("cài trình duyệt cho Kite" in state["detail"]) if browser is None else ("Chromium" in state["detail"])
 
 
 def test_nobody_clicks_for_an_hour_then_kite_stops_waiting(tmp_path):

@@ -6,6 +6,7 @@ Connect registry), never invented."""
 
 from __future__ import annotations
 
+import datetime
 import json
 import sqlite3
 import time
@@ -147,9 +148,12 @@ def site(tmp_path):
 def test_cards_count_running_and_spend_from_the_ledger(site):
     cards = site["client"].get("/api/overview/cards").json()
     assert cards["running_tasks"] == 2          # LEASED + RUNNING; QUEUED waits, COMPLETED is done
+    assert cards["queued_tasks"] == 1           # the one QUEUED task, from the same ops list
     assert cards["pending_approval"] == 0
     assert cards["spend_today_usd"] == 0.5 and cards["spend_month_usd"] == 0.5
     assert cards["note"] is None
+    assert isinstance(cards["running_tasks"], int) and isinstance(cards["queued_tasks"], int)
+    assert isinstance(cards["spend_today_usd"], float) and isinstance(cards["spend_month_usd"], float)
 
 
 def test_pending_approval_counts_a_completed_task_with_an_unapplied_patch(site):
@@ -177,7 +181,8 @@ def test_pending_approval_counts_a_completed_task_with_an_unapplied_patch(site):
 
 def test_spend_by_brand_groups_the_ledger_month_by_brand(site):
     body = site["client"].get("/api/overview/spend-by-brand").json()
-    assert body["brands"] == [{"brand": "Kaggle", "month_usd": 0.5, "workers": ["kaggle-han"]}]
+    assert body["brands"] == [{"brand": "Kaggle", "today_usd": 0.5, "month_usd": 0.5,
+                               "workers": ["kaggle-han"]}]
     assert body["note"] is None
 
 
@@ -276,4 +281,112 @@ def test_spend_sqlite3_wins_over_journal_spend_lines(site):
     cards = site["client"].get("/api/overview/cards").json()
     assert cards["spend_today_usd"] == 3.0 and cards["spend_month_usd"] == 3.0
     brands = site["client"].get("/api/overview/spend-by-brand").json()["brands"]
-    assert brands == [{"brand": "Kaggle", "month_usd": 3.0, "workers": ["kaggle-han"]}]
+    assert brands == [{"brand": "Kaggle", "today_usd": 3.0, "month_usd": 3.0,
+                       "workers": ["kaggle-han"]}]
+
+
+def test_spend_by_brand_groups_a_deleted_worker_under_da_xoa(site):
+    """Spend của worker đã xóa khỏi config vẫn hiện, gom vào "Đã xóa" — tổng
+    theo hãng vẫn khớp tổng tháng, không lặng lẽ mất tiền (store đã làm vậy;
+    ở đây kiểm qua router + summary)."""
+    now = site["now"]
+    with open(site["path"] / "journal" / "spend.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"worker": "worker-da-xoa", "usd": 0.25, "ts": now}) + "\n")
+    brands = site["client"].get("/api/overview/spend-by-brand").json()["brands"]
+    assert brands == [
+        {"brand": "Kaggle", "today_usd": 0.5, "month_usd": 0.5, "workers": ["kaggle-han"]},
+        {"brand": "Đã xóa", "today_usd": 0.25, "month_usd": 0.25, "workers": []},
+    ]
+    cards = site["client"].get("/api/overview/cards").json()
+    assert cards["spend_today_usd"] == 0.75 and cards["spend_month_usd"] == 0.75
+    summary = site["client"].get("/api/overview/summary").json()
+    assert summary["spend_by_brand"] == brands
+
+
+def test_pending_approval_is_null_not_zero_when_the_scan_cannot_run(site):
+    """Không đọc được journal thì chờ duyệt là null (không biết), kèm ghi chú —
+    router không bịa 0. Các số lấy từ ops vẫn trả (running/queued)."""
+    def _boom():
+        raise RuntimeError("journal không đọc được")
+
+    site["ctx"].journal = _boom
+    cards = site["client"].get("/api/overview/cards").json()
+    assert cards["pending_approval"] is None
+    assert cards["note"] is not None and "chưa có dữ liệu thật" in cards["note"]
+    assert cards["running_tasks"] == 2 and cards["queued_tasks"] == 1
+
+
+def test_spend_is_bucketed_by_the_ledger_clock_not_the_app_clock(site):
+    """Đồng hồ sổ chi khác đồng hồ app: chi xếp ngày/tháng theo sổ chi
+    (``SpendLedger.clock``), không theo ``ctx.clock()``. Đổi ledger clock về
+    hôm qua (UTC) thì "hôm nay" đổi theo, tháng tính theo tháng của mốc sổ chi."""
+    now = site["now"]
+    ledger_now = now - 86400
+    site["ctx"]._ledger = SpendLedger(
+        [{"worker": "kaggle-han", "usd": 0.5, "ts": now},
+         {"worker": "kaggle-han", "usd": 7.0, "ts": now - 40 * 86400}],
+        clock=lambda: ledger_now,
+    )
+
+    def _ymd(ts):
+        moment = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+        return moment.year, moment.month, moment.day
+
+    today = _ymd(ledger_now)
+    expected_today = sum(usd for usd, ts in ((0.5, now), (7.0, now - 40 * 86400))
+                         if _ymd(ts) == today)
+    expected_month = sum(usd for usd, ts in ((0.5, now), (7.0, now - 40 * 86400))
+                         if _ymd(ts)[:2] == today[:2])
+    cards = site["client"].get("/api/overview/cards").json()
+    assert cards["spend_today_usd"] == round(expected_today, 4)
+    assert cards["spend_month_usd"] == round(expected_month, 4)
+    by_brand = {row["brand"]: row
+                for row in site["client"].get("/api/overview/spend-by-brand").json()["brands"]}
+    assert by_brand["Kaggle"]["month_usd"] == round(expected_month, 4)
+
+
+def test_all_eight_endpoints_require_auth(site):
+    """Mọi endpoint read-only đều qua ``auth(request)``: session chưa đăng nhập
+    thì 401, không endpoint nào lọt."""
+    def deny(request):
+        raise HTTPException(401, "chưa đăng nhập")
+
+    app = FastAPI()
+    app.include_router(create_router(site["ctx"], deny))
+    client = TestClient(app)
+    for path in ("/api/overview/cards", "/api/overview/spend-by-brand",
+                 "/api/overview/gpu-quota", "/api/overview/activity",
+                 "/api/overview/recent-tasks", "/api/overview/recent-events",
+                 "/api/overview/office", "/api/overview/summary"):
+        assert client.get(path).status_code == 401, path
+
+
+def test_no_endpoint_leaks_a_secret(site):
+    """Probe rò secret: token worker + Kaggle API token trong secrets của
+    fixture không được xuất hiện trong bất kỳ response nào của 8 endpoint,
+    cả dưới dạng giá trị lẫn tên khóa nhạy cảm."""
+    secrets = ["w" * 32, "KGAT_secret"]
+    forbidden_keys = {"api_key", "api-key", "secret", "password",
+                      "worker_token", "kaggle_api_token"}
+    paths = ["/api/overview/cards", "/api/overview/spend-by-brand",
+             "/api/overview/gpu-quota", "/api/overview/activity",
+             "/api/overview/recent-tasks", "/api/overview/recent-events",
+             "/api/overview/office", "/api/overview/summary"]
+
+    def _keys(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                yield key
+                yield from _keys(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                yield from _keys(value)
+
+    client = site["client"]
+    for path in paths:
+        body = client.get(path)
+        assert body.status_code == 200, path
+        for secret in secrets:
+            assert secret not in body.text, f"secret rò qua {path}"
+        found = {key for key in _keys(body.json()) if str(key).lower() in forbidden_keys}
+        assert not found, f"khóa nhạy cảm {found} qua {path}"

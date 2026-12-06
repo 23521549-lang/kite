@@ -50,7 +50,11 @@ def make_ops(tmp_path: Path, client) -> KiteOps:
     return KiteOps(validate_config(_raw_config(tmp_path)),
                    db_path=tmp_path / "state" / "scheduler.sqlite3",
                    state_dir=tmp_path / "state", allowed_roots=[tmp_path], connect=connect,
-                   gateway_status=lambda: {"workers": []},
+                   # bench_start's worker gate (V5-8): a ready worker serving the config's
+                   # models, so these tests exercise the leased/running gates, not (a).
+                   gateway_status=lambda: {"workers": [{"worker_id": "kaggle-han", "alive": True,
+                                                         "draining": False,
+                                                         "models": ["qwen3.6", "devstral"]}]},
                    spawn=lambda cmd, log: spawned.append(cmd))
 
 

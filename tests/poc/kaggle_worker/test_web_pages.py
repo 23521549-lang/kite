@@ -27,14 +27,24 @@ TABS = ("chat", "environments", "workers", "browser", "connect", "knowledge", "b
         "settings", "")
 # Route ẩn khỏi nav nhưng vẫn phải mở được không lỗi JS.
 HIDDEN_ROUTES = ("workspace", "tasks")
-# Counts the page's fetches; the page has settled once none ran for a few frames in a row.
+# Counts the page's fetches; the page has settled once none ran for a few frames in a row AND
+# no loading spinner is visible. The spinner half matters since the routes became lazy chunks
+# (React.lazy in App.tsx): a dynamic import() does not go through window.fetch, so fetch-quiet
+# alone fires while the Suspense fallback (Center + Loader, no text) is still up and the page
+# chunk has not rendered yet. A visible Loader is the app's own "not loaded yet" signal — both
+# for the lazy chunk (Suspense fallback) and for page data (the Loading component) — so settled
+# means: chunk in, data in, nothing spinning.
 SETTLE_SCRIPT = """(() => {
   let running = 0
   const fetch = window.fetch
   window.fetch = (...args) => { running++; return fetch(...args).finally(() => { running-- }) }
   window.__kiteQuietFrames = 0
   window.__kiteSettled = () => {
-    window.__kiteQuietFrames = running === 0 ? window.__kiteQuietFrames + 1 : 0
+    const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e)
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' }
+    const scope = document.querySelector('main') || document.body
+    const loading = [...scope.querySelectorAll('[class*="Loader"], [class*="loader"], .kite-skel')].some(vis)
+    window.__kiteQuietFrames = running === 0 && !loading ? window.__kiteQuietFrames + 1 : 0
     return window.__kiteQuietFrames >= 5
   }
 })()"""
@@ -48,7 +58,7 @@ def server(tmp_path):
     from poc.kaggle_worker.web.app import WebContext, create_app
     from poc.kaggle_worker.web.db import Store, connect, sqlite_url
     from tests.poc.kaggle_worker.test_launcher import raw_config
-    from tests.poc.kaggle_worker.test_web import NOW, PASSWORD, SECRET, FakeGateway, FakeOps
+    from tests.poc.kaggle_worker.test_web import NOW, PASSWORD, SECRET, FakeGateway, FakeOps, browser_http_factory
 
     dist = ROOT / "web" / "dist"
     assert (dist / "index.html").is_file(), "build the page first: cd web && npm ci && npm run build"
@@ -61,8 +71,13 @@ def server(tmp_path):
     sealer = sec.Sealer(tmp_path / "secrets" / "web_key")
     store.create_user("han", sec.hash_password(PASSWORD), sealer.seal(SECRET))
     # Plain http on localhost: the session cookie without the Secure flag (its name changes with it).
-    ctx = WebContext(config_path, store, sealer, ops_factory=lambda _config: FakeOps(), gateway=FakeGateway(),
-                     clock=lambda: NOW, events_every=0.05, secure_cookies=False, dist=dist)
+    gateway = FakeGateway()
+    ctx = WebContext(config_path, store, sealer, ops_factory=lambda _config: FakeOps(), gateway=gateway,
+                     clock=lambda: NOW, events_every=0.05, secure_cookies=False, dist=dist,
+                     # Tab Trình duyệt mở trình duyệt khi mount: socket màn
+                     # hình nối tới upstream giả của gateway này, không
+                     # đóng 4503 vì gateway 8787 không chạy (V2-10).
+                     http_factory=browser_http_factory(gateway))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]

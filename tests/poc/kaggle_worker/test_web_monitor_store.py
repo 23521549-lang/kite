@@ -8,6 +8,7 @@ against the code that already computes the same numbers: ``SpendLedger.spent``,
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -134,6 +135,23 @@ def test_relay_token_cost_cached_price_and_window(tmp_path):
 
 
 # ------------------------------------------------------------------ Kaggle + RunPod
+def test_kaggle_usage_seven_day_window_boundary():
+    """Biên cửa sổ 7 ngày lăn: chạy đúng 7 ngày trước vẫn tính, 7 ngày + 1 giây trước
+    thì không (cùng biên ``ts < since`` của monitor._kaggle_used_seconds); record
+    không có ts dùng được thì tính (luật Kaggle: đếm chứ không bỏ lặng)."""
+    records = [
+        {"worker": "kaggle-han", "run_s": 3600.0, "ts": NOW - 7 * 86400},       # đúng biên: tính
+        {"worker": "kaggle-han", "run_s": 9999.0, "ts": NOW - 7 * 86400 - 1},   # quá biên 1s: bỏ
+        {"worker": "kaggle-han", "run_s": 100.0},                               # không ts: tính
+        {"worker": "kaggle-han", "run_s": 50.0, "ts": "không-phải-số"},         # không ts: tính
+        {"worker": "other", "run_s": 777.0, "ts": NOW},                         # worker khác: bỏ
+    ]
+    got = ms.kaggle_usage(records, "kaggle-han", 108000, NOW)
+    assert got["used_gpu_seconds"] == 3750.0
+    assert got["remaining_gpu_seconds"] == 104250.0
+    assert got["pct_used"] == 3.5
+
+
 def test_kaggle_usage_matches_monitor_helper(tmp_path):
     journal = _journal(tmp_path)
     records = journal.read("gateway")
@@ -142,6 +160,51 @@ def test_kaggle_usage_matches_monitor_helper(tmp_path):
                    "remaining_gpu_seconds": 102600.0, "pct_used": 5.0, "used_source": "journal"}
     assert monitor_mod._kaggle_used_seconds(journal, "kaggle-han", NOW - 7 * 86400) == 5400.0
     assert ms.kaggle_usage(records, "kaggle-han", 0, NOW)["pct_used"] is None
+
+
+def test_kaggle_run_s_non_numeric_skipped(tmp_path):
+    """Hồi quy (giam-sat-rev FIX-3): ``run_s`` chuỗi/list/dict/bool từng vỡ
+    ``TypeError`` ở ``monitor._kaggle_used_seconds`` (``run_s or 0`` cộng thẳng)
+    và ở ``monitor_store.kaggle_usage`` (cùng mẫu lỗi, rev phát hiện ở store).
+    Nay cả hai bỏ qua dòng hỏng kiểu, chỉ cộng ``run_s`` số — cùng luật
+    ``overview_store._kaggle_used_seconds`` (tong-quan-db)."""
+    journal = _journal(tmp_path)
+    journal.write("gateway", {"worker": "kaggle-han", "run_s": "3600", "ts": NOW})
+    journal.write("gateway", {"worker": "kaggle-han", "run_s": [1800], "ts": NOW})
+    journal.write("gateway", {"worker": "kaggle-han", "run_s": {"s": 60}, "ts": NOW})
+    journal.write("gateway", {"worker": "kaggle-han", "run_s": True, "ts": NOW})
+    journal.write("gateway", {"worker": "kaggle-han", "run_s": None, "ts": NOW})
+    assert monitor_mod._kaggle_used_seconds(journal, "kaggle-han", NOW - 7 * 86400) == 5400.0
+    records = journal.read("gateway")
+    assert ms.kaggle_usage(records, "kaggle-han", 108000, NOW)["used_gpu_seconds"] == 5400.0
+
+
+def test_runpod_cost_drops_records_without_a_usable_timestamp(tmp_path):
+    """Hồi quy: runpod_cost từng cộng cả record pod không có ts (luật "đếm" của Kaggle),
+    trong khi monitor._runpod_hours_month bỏ nó (journal.read since → ts mặc định 0).
+    Nay store theo đúng monitor.py: không có ts dùng được thì bỏ."""
+    spend = _spend_store(tmp_path)
+    records = [
+        {"worker": "runpod", "kind": "pod", "hours": 2.5, "ts": NOW},
+        {"worker": "runpod", "kind": "pod", "hours": 1.5},                       # không ts: bỏ
+        {"worker": "runpod", "kind": "pod", "hours": 3.0, "ts": "không-phải-số"},  # bỏ
+        {"worker": "runpod", "kind": "pod", "hours": 9.0, "ts": LAST_MONTH},      # tháng trước: bỏ
+    ]
+    got = ms.runpod_cost(records, spend.records(), "runpod", price_hour=0.79, now=NOW)
+    assert got["running_hours_month"] == 2.5
+    assert got["estimated_usd"] == round(2.5 * 0.79, 4)
+    spend.close()
+    # Cùng luật ở monitor.py, trên journal thật có một dòng pod viết tay không có ts:
+    journal = Journal(tmp_path / "journal2")
+    journal.write("spend", {"worker": "runpod", "kind": "pod", "hours": 2.5, "ts": NOW})
+    path = tmp_path / "journal2" / "spend.jsonl"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"worker": "runpod", "kind": "pod", "hours": 1.5},
+                            ensure_ascii=False) + "\n")
+    assert monitor_mod._runpod_hours_month(
+        journal, "runpod", monitor_mod._month_start_utc(NOW)) == 2.5
+    assert ms.runpod_cost(journal.read("spend"), [], "runpod",
+                          price_hour=0.79, now=NOW)["running_hours_month"] == 2.5
 
 
 def test_runpod_hours_and_cost_match_monitor_helper(tmp_path):
@@ -177,6 +240,19 @@ def test_worker_cost_combines_the_three_sections(tmp_path):
     spend.close()
 
 
+def test_worker_cost_relay_kind_has_no_kaggle_or_runpod_section(tmp_path):
+    journal = _journal(tmp_path)
+    spend = _spend_store(tmp_path)
+    relay = ms.worker_cost("openrouter", "openai", spend_records=spend.records(),
+                           journal_gateway=journal.read("gateway"),
+                           journal_spend=journal.read("spend"),
+                           price_in=0.25, price_out=2.0, now=NOW)
+    assert relay["spend"] == {"today_usd": 0.5, "month_usd": 2.0}
+    assert relay["relay"]["tokens"]["prompt_tokens"] == 1_100_000
+    assert relay["kaggle"] is None and relay["runpod"] is None
+    spend.close()
+
+
 # ------------------------------------------------------------------ health history
 def test_record_health_replay_is_ignored_not_duplicated(store):
     assert store.record_health("gateway", ok=True, latency_ms=42.0, ts=NOW) is True
@@ -184,6 +260,24 @@ def test_record_health_replay_is_ignored_not_duplicated(store):
     history = store.health_history("gateway")
     assert len(history) == 1 and history[0]["ok"] is True and history[0]["latency_ms"] == 42.0
     assert history[0]["at"].startswith("2026-11-23")
+
+
+def test_health_history_since_and_limit_keep_newest(store):
+    for i in range(5):
+        store.record_health("gateway", ok=True, latency_ms=float(10 + i), ts=NOW - 40 + i * 10)
+    assert [h["ts"] for h in store.health_history("gateway", limit=2)] == [NOW - 10, NOW]
+    assert [h["ts"] for h in store.health_history("gateway", since=NOW - 15)] == [NOW - 10, NOW]
+    assert store.health_history("gateway", since=NOW + 1) == []
+
+
+def test_record_health_default_status_follows_ok(store):
+    store.record_health("gateway", ok=True, latency_ms=12.0, ts=NOW)
+    store.record_health("web", ok=False, ts=NOW)
+    assert store.latest_health("gateway")["status"] == "ok"
+    assert store.latest_health("web")["status"] == "lỗi"
+    assert store.latest_health("web")["latency_ms"] is None
+    store.record_health("gateway", ok=False, latency_ms=99.0, status="cảnh báo", ts=NOW + 1)
+    assert store.latest_health("gateway")["status"] == "cảnh báo"
 
 
 def test_health_history_is_oldest_first_and_latest_is_newest(store):

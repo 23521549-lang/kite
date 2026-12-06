@@ -42,7 +42,7 @@ SETTLE_SCRIPT = """(() => {
   window.fetch = (...args) => { running++; return fetch(...args).finally(() => { running-- }) }
   window.__kiteQuietFrames = 0
   window.__kiteSettled = () => {
-    window.__kiteQuietFrames = running === 0 ? window.__kiteQuietFrames + 1 : 0
+    window.__kiteQuietFrames = running === 0 && !document.querySelector('.kite-skel') ? window.__kiteQuietFrames + 1 : 0
     return window.__kiteQuietFrames >= 5
   }
 })()"""

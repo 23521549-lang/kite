@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import os
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -146,7 +148,7 @@ def stub_github_env(monkeypatch):
         done = subprocess.run(["git", "clone", "--quiet", url, str(dest)],
                               capture_output=True, text=True)
         if done.returncode != 0:
-            raise GitHubEnvError("git clone lỗi: " + (done.stderr or done.stdout).strip()[-200:])
+            raise GitHubEnvError("Không tìm thấy repo — kiểm tra lại URL và quyền truy cập.")
         return Path(dest)
 
     def pull_with_pat(repo_path, pat_path, sealer=None):
@@ -154,9 +156,37 @@ def stub_github_env(monkeypatch):
                          "sealer": sealer is not None}
         return "newhead123"
 
+    def git_failure_message(output, action):
+        # Mirror of github_env.git_failure_message (output: str, action: str):
+        # classify raw git output into an honest VN message by error kind;
+        # never echo the output itself (paths/URLs, and never a PAT).
+        text = (output or "").lower()
+        if any(s in text for s in ("repository not found", "not found", "does not exist",
+                                    "couldn't find remote ref", "no such",
+                                    "could not read from remote",
+                                    "does not appear to be a git repository")):
+            return "Không tìm thấy repo — kiểm tra lại URL và quyền truy cập."
+        if any(s in text for s in ("authentication failed", "permission denied", "403", "401",
+                                    "invalid username or password", "could not read username")):
+            return "Không truy cập được repo — kiểm tra lại PAT và quyền của PAT."
+        if any(s in text for s in ("could not resolve host", "connection", "timed out",
+                                    "network is unreachable", "failed to connect")):
+            return "Không kết nối được tới máy chủ Git — kiểm tra mạng rồi thử lại."
+        if any(s in text for s in ("not possible to fast-forward", "divergent",
+                                    "non-fast-forward", "would be overwritten")):
+            return "Repo trên máy đã lệch khỏi bản trên GitHub nên không đồng bộ tự động được."
+        if action == "clone":
+            return "Không clone được repo — kiểm tra lại URL rồi thử lại."
+        if action == "pull":
+            return "Không đồng bộ được repo — thử lại sau."
+        if action == "fetch":
+            return "Không kiểm tra được bản mới — kiểm tra mạng rồi thử lại."
+        return "Không chạy được thao tác Git — thử lại sau."
+
     module.GitHubEnvError = GitHubEnvError
     module.clone_with_pat = clone_with_pat
     module.pull_with_pat = pull_with_pat
+    module.git_failure_message = git_failure_message
     monkeypatch.setitem(sys.modules, "poc.kaggle_worker.github_env", module)
     return calls
 
@@ -196,6 +226,64 @@ def test_local_env_card_and_counts(site):
     assert card["session_count"] == 1 and card["task_count"] == 1 and card["lesson_count"] == 1
     assert card["has_pat"] is False and card["managed_clone"] is False
     assert card["recent_commits"] and "init" in card["recent_commits"][0]
+
+
+def test_env_card_carries_node_count(site):
+    """GAP 4: the card carries node_count, so the page needs no extra
+    GET .../context per card; the number agrees with the Context tab's
+    symbols.total, and stays None (never a fabricated 0) without a graph
+    — or with a graph that cannot be read, which must not fail the card."""
+    make_repo(site["path"] / "sample")
+    env = make_env(site, name="demo", path=site["path"] / "sample")
+    assert site["client"].get(f"/api/environments/{env['id']}").json()["node_count"] is None
+    graph_dir = site["path"] / "codemap" / env["id"] / "graphify-out"
+    graph_dir.mkdir(parents=True)
+    graph = {"nodes": [
+        {"id": "n1", "label": "alpha", "source_file": "a.py", "source_location": "a.py:10"},
+        {"id": "n2", "label": "beta()", "source_file": "a.py", "source_location": "a.py:20"},
+        {"id": "n3", "label": "Gamma", "source_file": "b.py", "source_location": "b.py:5",
+         "_callable_class": True},
+    ], "links": []}
+    (graph_dir / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+    card = site["client"].get(f"/api/environments/{env['id']}").json()
+    assert card["node_count"] == 3
+    listed = [e for e in list_envs(site) if e["id"] == env["id"]][0]
+    assert listed["node_count"] == 3
+    context = site["client"].get(f"/api/environments/{env['id']}/context").json()
+    assert context["codemap"]["symbols"]["total"] == card["node_count"]
+    assert list_envs(site)[0]["node_count"] is None  # Default: no repo, no graph
+    (graph_dir / "graph.json").write_text("{ không phải json", encoding="utf-8")
+    assert site["client"].get(f"/api/environments/{env['id']}").json()["node_count"] is None
+
+
+def test_env_card_carries_codemap_built_at(site):
+    """SYN: the card carries codemap_built_at, so dropping the per-card
+    GET .../context does not lose the footer's "Codemap cập nhật DD/MM".
+    Same source as env_context.codemap_status: meta built_at first, then
+    graph mtime; None (never a fabricated date) without a graph — or with
+    a graph that cannot be read, which must not fail the card."""
+    make_repo(site["path"] / "sample")
+    env = make_env(site, name="demo", path=site["path"] / "sample")
+    assert site["client"].get(f"/api/environments/{env['id']}").json()["codemap_built_at"] is None
+    graph_dir = site["path"] / "codemap" / env["id"] / "graphify-out"
+    graph_dir.mkdir(parents=True)
+    graph = {"nodes": [
+        {"id": "n1", "label": "alpha", "source_file": "a.py", "source_location": "a.py:10"},
+    ], "links": []}
+    graph_path = graph_dir / "graph.json"
+    graph_path.write_text(json.dumps(graph), encoding="utf-8")
+    card = site["client"].get(f"/api/environments/{env['id']}").json()
+    assert card["codemap_built_at"] == pytest.approx(graph_path.stat().st_mtime)
+    listed = [e for e in list_envs(site) if e["id"] == env["id"]][0]
+    assert listed["codemap_built_at"] == pytest.approx(graph_path.stat().st_mtime)
+    meta_dir = site["path"] / "codemap" / env["id"]
+    (meta_dir / "meta.json").write_text(json.dumps({"status": "ready", "built_at": 12345.0}),
+                                         encoding="utf-8")
+    assert site["client"].get(f"/api/environments/{env['id']}").json()["codemap_built_at"] == 12345.0
+    assert list_envs(site)[0]["codemap_built_at"] is None  # Default: no repo, no graph
+    graph_path.write_text("{ không phải json", encoding="utf-8")
+    (meta_dir / "meta.json").unlink()
+    assert site["client"].get(f"/api/environments/{env['id']}").json()["codemap_built_at"] is None
 
 
 # ------------------------------------------------------------------ GAP 1: create by URL only
@@ -276,6 +364,40 @@ def test_sync_public_repo_without_pat_pulls_plain_git(site):
     assert git("rev-parse", "HEAD", path=dest).stdout.strip() == new_head
 
 
+def test_sync_public_repo_without_pat_failure_is_clear_400(site):
+    """GAP 2, chiều lỗi: public repo mất upstream thì sync trả 400 với
+    thông báo rõ ràng — không 500, không traceback, env vẫn còn nguyên."""
+    make_repo(site["path"] / "origin")
+    url = f"file://{site['path'] / 'origin'}"
+    env = make_env(site, name="pub", url=url)
+    shutil.rmtree(site["path"] / "origin")
+    response = site["client"].post(f"/api/environments/{env['id']}/sync")
+    assert response.status_code == 400, response.text
+    # Chữ lỗi trung thực theo loại lỗi (luật UI): upstream mất -> "Không tìm
+    # thấy repo", không lộ stderr thô/đường dẫn máy ra UI.
+    assert "Không tìm thấy repo" in response.text
+    assert "git pull lỗi" not in response.text
+    assert str(site["path"]) not in response.text
+    assert "Traceback" not in response.text
+    assert env["id"] in [e["id"] for e in list_envs(site)]
+    assert site["client"].get(f"/api/environments/{env['id']}").status_code == 200
+
+
+def test_sync_public_repo_without_pat_reclones_when_folder_gone(site):
+    """GAP 2, nhánh còn lại: thư mục clone bị xóa thì sync clone lại từ
+    đầu bằng git thường (không PAT), vẫn 200."""
+    make_repo(site["path"] / "origin")
+    url = f"file://{site['path'] / 'origin'}"
+    env = make_env(site, name="pub", url=url)
+    dest = Path(env["path"])
+    assert (dest / "README.md").is_file()
+    shutil.rmtree(dest)
+    response = site["client"].post(f"/api/environments/{env['id']}/sync")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "result": "cloned"}
+    assert (dest / "README.md").is_file()
+
+
 def test_sync_with_pat_uses_pull_with_pat(site, stub_github_env):
     make_repo(site["path"] / "sample")
     env = make_env(site, name="demo", path=site["path"] / "sample",
@@ -321,6 +443,24 @@ def test_delete_local_env_never_touches_the_repo_folder(site):
     assert response.json() == {"ok": True, "clone_removed": False}
     assert (site["path"] / "sample" / ".git").is_dir()
     assert (site["path"] / "sample" / "README.md").is_file()
+
+
+def test_delete_symlinked_clone_never_touches_target(site):
+    """GAP 3, chiều thứ hai ở tầng router: một env trỏ vào clone qua
+    symlink (resolve ra ngoài <state>/envs) thì DELETE chỉ gỡ row — thư
+    mục đích và chính symlink đều còn nguyên."""
+    real = site["path"] / "real-repo"
+    real.mkdir()
+    (real / "keep.txt").write_text("giữ lại", encoding="utf-8")
+    link_parent = site["path"] / "envs" / "clone-abcdef123457"
+    link_parent.mkdir(parents=True)
+    os.symlink(real, link_parent / "repo", target_is_directory=True)
+    repo_id = site["store"].add_repo("linked", str(link_parent / "repo"), "")
+    response = site["client"].delete(f"/api/environments/{repo_id}")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "clone_removed": False}
+    assert (real / "keep.txt").is_file() and os.path.islink(link_parent / "repo")
+    assert str(repo_id) not in [e["id"] for e in list_envs(site)]
 
 
 def test_delete_blocked_by_active_session_then_task(site):

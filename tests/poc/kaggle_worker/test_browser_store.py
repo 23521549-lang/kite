@@ -9,10 +9,27 @@ from types import SimpleNamespace
 
 import pytest
 
+from poc.kaggle_worker.browser import Vault
 from poc.kaggle_worker.web.browser_store import BrowserStore, MAX_HISTORY, MAX_TABS
 
 KERNELS = {"kaggle-han": "hanle/kite-worker", "kaggle-an": "anle/kite-helper"}
 EDITOR = "https://www.kaggle.com/code/hanle/kite-worker/edit"
+SECRET_COOKIE = "KAGGLEID-bi-mat-9f3k-7QwZ"
+SAVED_SESSION = {
+    "cookies": [
+        {
+            "name": "KAGGLEID",
+            "value": SECRET_COOKIE,
+            "domain": ".kaggle.com",
+            "path": "/",
+            "expires": -1,
+            "httpOnly": True,
+            "secure": True,
+            "sameSite": "Lax",
+        }
+    ],
+    "origins": [{"origin": "https://www.kaggle.com", "localStorage": []}],
+}
 
 
 def store(tmp_path, **kw):
@@ -251,3 +268,131 @@ def test_a_state_file_containing_a_secret_key_is_rejected(tmp_path):
                                             "saved_at": 0.0, "password": "khong-bao-gio-luu"},
                                   "tabs": [], "active_tab_id": None, "notebook": None}))
     assert BrowserStore(tmp_path, kernels=KERNELS).load()["status"] == "stopped"
+
+
+def test_encrypted_session_never_writes_the_cookie_secret_to_disk(tmp_path):
+    """Phiên mã hóa: cookie thật chỉ nằm trong kaggle.bin đã mã hóa — quét mọi file
+    dưới state_dir không thấy giá trị secret, nhưng Vault.load() vẫn đọc lại được."""
+    s = store(tmp_path)
+    assert s.vault.save(SAVED_SESSION) is True
+    assert (tmp_path / "browser" / "kaggle.bin").exists()
+    leaked = [
+        str(p)
+        for p in tmp_path.rglob("*")
+        if p.is_file() and SECRET_COOKIE.encode() in p.read_bytes()
+    ]
+    assert leaked == []
+    fresh = Vault(
+        tmp_path / "secrets" / "browser_key", tmp_path / "browser" / "kaggle.bin"
+    )
+    assert fresh.load() == SAVED_SESSION
+    s.mark_logged_in("kaggle-han")
+    assert SECRET_COOKIE not in json.dumps(s.snapshot(), ensure_ascii=False)
+    assert SECRET_COOKIE not in s.file.read_text(encoding="utf-8")
+    assert s.snapshot()["vault_present"] is True
+
+
+def test_forget_login_deletes_a_real_encrypted_session(tmp_path):
+    """forget sau khi lưu phiên thật bằng Vault (không phải byte giả): kaggle.bin mất,
+    Vault.load() về None — phiên thật sự đã xóa, không chỉ cờ login. Ghi chú cho người
+    dùng ("đã xóa phiên đăng nhập...") nằm ở tầng gọi: WS logout gửi note qua
+    browser.py, HTTP forget hiện chuỗi i18n browser.forget-login-done ở FE."""
+    s = store(tmp_path)
+    assert s.vault.save(SAVED_SESSION) is True
+    s.mark_logged_in("kaggle-han")
+    s.open_notebook("hanle/kite-worker", "kaggle-han")
+    assert s.forget_login()["login"]["logged_in"] is False
+    assert not (tmp_path / "browser" / "kaggle.bin").exists()
+    fresh = Vault(
+        tmp_path / "secrets" / "browser_key", tmp_path / "browser" / "kaggle.bin"
+    )
+    assert fresh.load() is None
+    assert (
+        s.load()["notebook"] is None and s.load()["tabs"]
+    )  # lịch sử tab (địa chỉ) còn lại
+    assert s.forget_login()["login"]["logged_in"] is False
+
+
+def test_hide_keeps_the_session_and_stop_keeps_the_saved_login(tmp_path):
+    """hide chỉ dừng screencast (store: status hidden, login + notebook + kaggle.bin còn
+    nguyên); stop dừng thật nhưng close() đã lưu session trước nên login + kaggle.bin
+    vẫn còn — mở lại trang khôi phục đúng chỗ cũ. Sync từ browser giả cũng giữ lại."""
+    s = store(tmp_path)
+    assert s.vault.save(SAVED_SESSION) is True
+    s.mark_logged_in("kaggle-han")
+    s.open_notebook("hanle/kite-worker", "kaggle-han")
+    hidden = s.set_status("hidden")
+    assert hidden["status"] == "hidden" and hidden["login"]["logged_in"] is True
+    assert (
+        hidden["notebook"] is not None
+        and (tmp_path / "browser" / "kaggle.bin").exists()
+    )
+    stopped = s.set_status("stopped")
+    assert stopped["status"] == "stopped" and stopped["login"]["logged_in"] is True
+    assert (
+        stopped["notebook"] is not None
+        and (tmp_path / "browser" / "kaggle.bin").exists()
+    )
+    running = s.sync_from_browser(
+        SimpleNamespace(page=object(), viewers={object()}, url="")
+    )["status"]
+    hidden_now = s.sync_from_browser(
+        SimpleNamespace(page=object(), viewers=set(), url="")
+    )["status"]
+    stopped_now = s.sync_from_browser(
+        SimpleNamespace(page=None, viewers=set(), url="")
+    )["status"]
+    assert (running, hidden_now, stopped_now) == ("running", "hidden", "stopped")
+    assert s.load()["login"]["logged_in"] is True and s.load()["notebook"] is not None
+
+
+def test_allowed_url_at_the_store_layer_is_kaggle_plus_google_sign_in_only(tmp_path):
+    """allowed_url ở tầng store (dùng chung luật browser.py): kaggle.com mọi subdomain +
+    đúng host accounts.google.com được mở; google.com, mail.google.com, hậu tố
+    .evil.com và mẹo userinfo đều bị chặn; load() cũng từ chối state đã lưu chứa URL ngoài."""
+    s = store(tmp_path)
+    tab = s.open_tab()
+    for url in (
+        "https://accounts.google.com/signin/v2/identifier",
+        "https://accounts.google.com/o/oauth2/auth",
+        "https://sub.kaggle.com/code/x/y",
+    ):
+        s.navigate_tab(tab["id"], url)
+    current = next(t for t in s.load()["tabs"] if t["id"] == tab["id"])
+    assert current["url"] == "https://sub.kaggle.com/code/x/y"
+    for url in (
+        "http://www.kaggle.com/",
+        "https://google.com/",
+        "https://www.google.com/",
+        "https://mail.google.com/",
+        "https://www.kaggle.com.evil.com/",
+        "https://accounts.google.com.evil.com/",
+        "https://kaggle.com@evil.io/",
+        "https://accounts.google.com@evil.io/",
+        "ftp://www.kaggle.com/",
+    ):
+        with pytest.raises(ValueError):
+            s.navigate_tab(tab["id"], url)
+    s.file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "status": "running",
+                "login": {"logged_in": False, "worker_id": "", "saved_at": 0.0},
+                "tabs": [
+                    {
+                        "id": "tab-1",
+                        "view": "home",
+                        "url": "https://example.com/",
+                        "history": ["https://example.com/"],
+                        "history_index": 0,
+                    }
+                ],
+                "active_tab_id": "tab-1",
+                "notebook": None,
+            }
+        )
+    )
+    recovered = BrowserStore(tmp_path, kernels=KERNELS).load()
+    assert recovered["status"] == "stopped"
+    assert all("example.com" not in t["url"] for t in recovered["tabs"])

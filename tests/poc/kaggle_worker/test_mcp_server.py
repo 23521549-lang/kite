@@ -822,8 +822,11 @@ def test_update_kite_plan_is_cached_within_ttl(monkeypatch, tmp_path):
     assert len(calls) == 2, "het TTL phai fetch lai ke hoach moi"
 
 
-def test_update_kite_plan_error_is_not_cached(monkeypatch, tmp_path):
-    """Ke hoach loi (fetch hong) khong duoc cache: lan sau phai thu lai ngay."""
+def test_update_kite_plan_error_is_cached_briefly(monkeypatch, tmp_path):
+    """Viec 8: ke hoach loi tam thoi (fetch hong) cache 60s de trang Cai dat khong
+    tra ~2s fetch moi lan mo khi mang loi; het TTL thi thu lai, va refresh=True
+    (nut Kiem tra) ep fetch moi ngay. Loi no_upstream la cau hinh nhanh, khong
+    tu het, nen cache 600s nhu ket qua thanh cong."""
     now = [1_000_000.0]
     ops = _ops_with_clock(tmp_path, now)
     calls = []
@@ -836,4 +839,33 @@ def test_update_kite_plan_error_is_not_cached(monkeypatch, tmp_path):
     monkeypatch.setattr("poc.kaggle_worker.stack.in_compose", lambda: False)
     assert asyncio.run(ops.update_kite(False))["error"].startswith("git fetch lỗi")
     assert asyncio.run(ops.update_kite(False))["error"].startswith("git fetch lỗi")
-    assert len(calls) == 2, "bao loi khong duoc cache"
+    assert len(calls) == 1, "loi tam thoi phai duoc cache trong TTL ngan"
+    now[0] += 61  # qua TTL loi 60s
+    asyncio.run(ops.update_kite(False))
+    assert len(calls) == 2, "het TTL loi phai fetch lai"
+    asyncio.run(ops.update_kite(False, refresh=True))
+    assert len(calls) == 3, "refresh phai ep fetch moi bat ke cache"
+
+
+def test_update_kite_no_upstream_error_is_cached_like_success(monkeypatch, tmp_path):
+    """Viec 8: nhanh khong theo doi nhanh nao tren GitHub la loi cau hinh — deploy
+    do tra loi nay moi lan va truoc day khong bao gio cache, nen trang Cai dat
+    ton 1,9-2,3s moi lan mo. Cache 600s; refresh van ep fetch moi."""
+    now = [1_000_000.0]
+    ops = _ops_with_clock(tmp_path, now)
+    calls = []
+
+    def fake_plan_no_upstream():
+        calls.append(1)
+        return {"error": "nhánh hiện tại không theo dõi nhánh nào trên GitHub",
+                "error_code": "no_upstream"}
+
+    monkeypatch.setattr("poc.kaggle_worker.update.plan", fake_plan_no_upstream)
+    monkeypatch.setattr("poc.kaggle_worker.stack.in_compose", lambda: False)
+    first = asyncio.run(ops.update_kite(False))
+    second = asyncio.run(ops.update_kite(False))
+    assert first == second and first["error_code"] == "no_upstream"
+    assert len(calls) == 1, "no_upstream phai duoc cache trong TTL 600s"
+    now[0] += 601
+    asyncio.run(ops.update_kite(False))
+    assert len(calls) == 2, "het TTL phai fetch lai"

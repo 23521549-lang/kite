@@ -110,6 +110,10 @@ class FakePage:
         self.main_frame = FakeFrame()
         self._handlers: dict[str, object] = {}
         self.goto_urls: list[str] = []
+        self.viewport_sizes: list[dict] = []
+
+    async def set_viewport_size(self, size: dict) -> None:
+        self.viewport_sizes.append(size)
 
     def on(self, event: str, handler: object) -> None:
         self._handlers[event] = handler
@@ -223,6 +227,67 @@ def test_open_browser_endpoint_opens_the_workers_notebook(tmp_path):
     assert starts == 1                                    # one Chromium for the whole session
 
 
+def test_a_failed_navigation_shows_a_friendly_error_and_keeps_the_target_url(tmp_path, monkeypatch, capsys):
+    """A goto that fails the way a dead network fails (Chromium lands on its
+    ``chrome-error://`` page, Playwright raises with a ``Call log:``): the
+    status carries a short Vietnamese sentence and the target address — the
+    raw exception goes to the log only — and stopping the browser clears
+    the error so the sign-in card does not keep showing it."""
+    async def failing_goto(self, url, *, wait_until=None, timeout=None):
+        self.goto_urls.append(url)
+        self.main_frame.url = "chrome-error://chromewebdata/"
+        handler = self._handlers.get("framenavigated")
+        if handler is not None:
+            handler(self.main_frame)
+        raise RuntimeError(f"Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at {url} "
+                           "Call log: - navigating to the page")
+
+    monkeypatch.setattr(FakePage, "goto", failing_goto)
+
+    async def scenario():
+        app, browser, _fake = gateway_app(tmp_path)
+        async with TestClient(TestServer(app)) as client:
+            status, body = await post_open(client, {"worker": "kaggle-han"})
+            page = await client.get("/kite/browser/status")
+            shown = await page.json()
+            stop_status, stopped = await post_open(client, {"stop": True})
+            return status, body, shown, stop_status, stopped
+
+    status, body, shown, stop_status, stopped = asyncio.run(scenario())
+    assert status == 200 and body["open"] is True
+    assert body["error"] == ("Không mở được trang — kiểm tra kết nối mạng "
+                             "của máy Kite rồi thử lại")
+    assert "net::" not in body["error"] and "Call log" not in body["error"]
+    assert body["url"] == EDITOR and shown["url"] == EDITOR     # the target, not chrome-error://
+    assert "ERR_TUNNEL_CONNECTION_FAILED" in capsys.readouterr().err   # the detail is in the log
+    assert stop_status == 200 and stopped["error"] == "" and stopped["url"] == ""
+
+
+def test_a_successful_open_clears_a_previous_navigation_error(tmp_path, monkeypatch):
+    """The first goto fails, the retry succeeds: the old error must not stick."""
+    original_goto = FakePage.goto
+    attempts = []
+
+    async def flaky_goto(self, url, *, wait_until=None, timeout=None):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED")
+        return await original_goto(self, url, wait_until=wait_until, timeout=timeout)
+
+    monkeypatch.setattr(FakePage, "goto", flaky_goto)
+
+    async def scenario():
+        app, _browser, _fake = gateway_app(tmp_path)
+        async with TestClient(TestServer(app)) as client:
+            _first_status, first = await post_open(client, {"worker": "kaggle-han"})
+            _second_status, second = await post_open(client, {"worker": "kaggle-han"})
+            return first, second
+
+    first, second = asyncio.run(scenario())
+    assert "Không mở được trang" in first["error"]
+    assert second["error"] == "" and second["url"] == EDITOR
+
+
 def test_open_browser_endpoint_defaults_to_kaggle_home(tmp_path):
     async def scenario():
         app, _browser, _fake = gateway_app(tmp_path)
@@ -315,22 +380,31 @@ def test_allowed_url_stays_narrow_kaggle_plus_google_sign_in_only():
 
     assert KAGGLE_HOSTS == ("kaggle.com",)
     assert SIGN_IN_HOSTS == ("accounts.google.com",)
-    for good in (HOME, EDITOR, SIGN_IN,
-                 "https://kaggle.com/",
-                 "https://code.kaggle.com/code/x/edit",
-                 "https://accounts.google.com/"):
+    for good in (
+        HOME,
+        EDITOR,
+        SIGN_IN,
+        "https://kaggle.com/",
+        "https://code.kaggle.com/code/x/edit",
+        "https://accounts.google.com/",
+    ):
         assert allowed_url(good), good
-    for bad in ("https://google.com/",          # bare google.com: search stays blocked, by decision
-                "https://www.google.com/",
-                "https://www.google.com/search?q=site%3Akaggle.com+kaggle",
-                "https://mail.google.com/",
-                "https://drive.google.com/",
-                "https://docs.google.com/",
-                "https://example.com/",
-                "https://kaggle.com.evil.io/",
-                "https://evilkaggle.com/",
-                "http://www.kaggle.com/",       # http, not https
-                "file:///etc/passwd"):
+    for bad in (
+        "https://google.com/",  # bare google.com: search stays blocked, by decision
+        "https://www.google.com/",
+        "https://www.google.com/search?q=site%3Akaggle.com+kaggle",
+        "https://mail.google.com/",
+        "https://drive.google.com/",
+        "https://docs.google.com/",
+        "https://accounts.google.com.evil.com/",  # a suffix of the sign-in host is not the host
+        "https://mail.accounts.google.com/",  # a subdomain of it is not the host either
+        "https://accounts.google.com@evil.io/",  # userinfo trick: the host is evil.io
+        "https://example.com/",
+        "https://kaggle.com.evil.io/",
+        "https://evilkaggle.com/",
+        "http://www.kaggle.com/",  # http, not https
+        "file:///etc/passwd",
+    ):
         assert not allowed_url(bad), bad
 
 
@@ -353,6 +427,110 @@ def test_close_stops_the_browser_and_saves_the_session(tmp_path):
     assert saves >= 1                                             # the session was saved before closing
 
 
+def test_stop_alias_closes_the_browser_for_real(tmp_path):
+    """``{"stop": true}`` is the same explicit stop as ``{"close": true}`` — the router
+    sends ``stop`` (``test_browser_api.py``), the page sends ``close`` over the socket,
+    and the gateway must close Chromium for real on either."""
+    async def scenario():
+        app, browser, fake = gateway_app(tmp_path)
+        async with TestClient(TestServer(app)) as client:
+            await post_open(client, {"worker": "kaggle-han"})
+            stopped = await post_open(client, {"stop": True})
+            return stopped, browser.is_open, fake.handle.closed, fake.playwright.stopped
+
+    (status, body), is_open, handle_closed, stopped = asyncio.run(scenario())
+    assert status == 200 and body["open"] is False and body["background"] is False
+    assert not is_open and handle_closed and stopped
+
+
+def test_hide_stops_only_the_screencast_and_close_stops_chromium(tmp_path):
+    """Hide vs stop, through the screen socket with a fake Chromium: ``{t: "hide"}`` stops
+    the screencast (``Page.stopScreencast``) while Chromium, the page and the saved session
+    keep running in the background — a new viewer starts the screencast again on the same
+    page — and only ``{t: "close"}`` closes Chromium for real."""
+
+    async def scenario():
+        app, browser, fake = gateway_app(tmp_path)
+        async with TestClient(TestServer(app)) as client:
+            await post_open(client, {"worker": "kaggle-han"})
+            cdp = fake.handle.context.cdp
+
+            # 30s, not 5s: on the shared VM (load >90 with parallel lanes)
+            # the in-process socket round-trip starved past 5s and this test
+            # timed out with the hide broadcast arriving 0.1s later at
+            # normal load (V2-10 probe) — patience, not a weaker assertion.
+            async def next_status(ws):
+                for _ in range(10):
+                    message = json.loads((await ws.receive(timeout=30)).data)
+                    if message.get("t") == "status":
+                        return message
+                raise AssertionError("no status from the socket")
+
+            ws = await client.ws_connect(f"/kite/browser/ws?k={browser.token}")
+            first = await next_status(ws)
+            assert first["open"] is True
+            assert ("Page.startScreencast" in [m for m, _ in cdp.sent])
+            await ws.send_str(json.dumps({"t": "hide"}))
+            hidden = await next_status(ws)
+            hidden_cast = [m for m, _ in cdp.sent]
+            hidden_closed = fake.handle.closed
+            await ws.close()
+            ws = await client.ws_connect(f"/kite/browser/ws?k={browser.token}")
+            shown = await next_status(ws)
+            shown_cast = [m for m, _ in cdp.sent]
+            await ws.send_str(json.dumps({"t": "close"}))
+            closed = await next_status(ws)
+            await ws.close()
+            return (hidden, hidden_cast, hidden_closed, shown, shown_cast, closed,
+                    fake.handle.closed, fake.playwright.stopped, browser.is_open)
+
+    (hidden, hidden_cast, hidden_closed, shown, shown_cast, closed,
+     handle_closed, stopped, is_open) = asyncio.run(scenario())
+    assert hidden["open"] is True and hidden["background"] is True
+    assert "Page.stopScreencast" in hidden_cast and hidden_closed is False
+    # The viewer is back, so the browser is watched again: background clears.
+    assert shown["open"] is True and shown["background"] is False
+    assert shown_cast.count("Page.startScreencast") == 2   # the new viewer resumes the cast
+    assert closed["open"] is False and closed["background"] is False
+    assert handle_closed and stopped and not is_open
+
+
+def test_resize_command_fits_the_remote_viewport_height_to_the_frame(tmp_path):
+    """Pha 2: the owner's frame sends ``{t: "resize", h}`` so the remote page
+    fills the frame (demo fit) instead of a fixed 1280x800 leaving a black
+    band. Width stays 1280, height clamps to 400..2000, a same-height resize
+    is a no-op, junk heights are ignored, and the screencast restarts so
+    frames carry the new height."""
+
+    async def scenario():
+        app, browser, fake = gateway_app(tmp_path)
+        async with TestClient(TestServer(app)) as client:
+            await post_open(client, {"worker": "kaggle-han"})
+            page = fake.handle.context.pages[0]
+            cdp = fake.handle.context.cdp
+            ws = await client.ws_connect(f"/kite/browser/ws?k={browser.token}")
+            await ws.receive(timeout=30)
+            casts_before = [m for m, _ in cdp.sent].count("Page.startScreencast")
+            await ws.send_str(json.dumps({"t": "resize", "h": 840}))
+            await ws.send_str(json.dumps({"t": "resize", "h": 840}))  # no-op: same height
+            await ws.send_str(json.dumps({"t": "resize", "h": 99999}))  # clamps to 2000
+            await ws.send_str(json.dumps({"t": "resize", "h": "tall"}))  # junk: ignored
+            # A status round-trip proves the commands above were processed in order.
+            await ws.send_str(json.dumps({"t": "hide"}))
+            for _ in range(10):
+                message = json.loads((await ws.receive(timeout=30)).data)
+                if message.get("t") == "status":
+                    break
+            await ws.close()
+            return page.viewport_sizes, browser.viewport, [m for m, _ in cdp.sent], casts_before
+
+    sizes, viewport, sent, casts_before = asyncio.run(scenario())
+    assert sizes == [{"width": 1280, "height": 840}, {"width": 1280, "height": 2000}]
+    assert viewport == (1280, 2000)
+    assert sent.count("Page.startScreencast") == casts_before + 2  # restarted per real resize
+    assert sent.count("Page.stopScreencast") >= 2
+
+
 # ------------------------------------------------------------------ forgetting the login, and no password on disk
 def test_forget_login_deletes_the_saved_session(tmp_path):
     async def scenario():
@@ -361,11 +539,11 @@ def test_forget_login_deletes_the_saved_session(tmp_path):
             await post_open(client, {"worker": "kaggle-han"})
             assert (tmp_path / "browser" / "kaggle.bin").is_file()
             ws = await client.ws_connect(f"/kite/browser/ws?k={browser.token}")
-            first = json.loads((await ws.receive(timeout=5)).data)
+            first = json.loads((await ws.receive(timeout=30)).data)
             await ws.send_str(json.dumps({"t": "logout"}))
             notes = []
             for _ in range(10):
-                message = json.loads((await ws.receive(timeout=5)).data)
+                message = json.loads((await ws.receive(timeout=30)).data)
                 notes.append(message)
                 if message.get("t") == "note":
                     break
@@ -438,7 +616,7 @@ def test_the_browser_websocket_drives_open_and_close(tmp_path):
 
             async def next_status():
                 for _ in range(10):
-                    message = json.loads((await ws.receive(timeout=5)).data)
+                    message = json.loads((await ws.receive(timeout=30)).data)
                     seen.append(message)
                     if message.get("t") == "status":
                         return message
@@ -515,22 +693,45 @@ def test_web_open_browser_reports_a_down_gateway(site):
 
 
 def test_web_browser_websocket_rejects_a_signed_out_session(site):
+    """A signed-out screen socket closes cleanly with 4401 and its reason:
+    the handler accepts first, then closes (closing before accept makes
+    uvicorn answer the handshake with HTTP 403, which the browser reports
+    as an abnormal 1006 plus a console error — the page's 4401 handling,
+    "session over, do not retry", would never see its code)."""
+    from starlette.testclient import WebSocketDenialResponse
+    from starlette.websockets import WebSocketDisconnect
+
     client = site["client"]
-    with pytest.raises(Exception):
+    try:
         with client.websocket_connect("/api/browser/ws",
                                       headers={"origin": "https://testserver"}) as ws:
             ws.receive_text()                                    # the server closes with 4401
+    except WebSocketDisconnect as exc:
+        assert not isinstance(exc, WebSocketDenialResponse), \
+            f"handshake denied with HTTP {exc.status_code}: {exc.text}"
+        assert exc.code == 4401 and "đăng nhập" in exc.reason
+    else:
+        pytest.fail("expected the server to close the socket with 4401")
 
 
 def test_web_browser_websocket_reports_a_down_gateway(site):
+    """4502 means exactly one thing: the gateway did not answer at all. The page
+    maps it to "Gateway không trả lời" — that claim is only honest for a gateway
+    that is truly unreachable, never for a browser that merely has not started."""
+    from starlette.websockets import WebSocketDisconnect
+
     signed_in(site)
     client = site["client"]
     cookie = f"__Host-kite={client.cookies.get('__Host-kite')}"
     site["gateway"].down = True
-    with pytest.raises(Exception):
+    try:
         with client.websocket_connect("/api/browser/ws", headers={"origin": "https://testserver",
                                                                   "cookie": cookie}) as ws:
             ws.receive_text()                                    # the server closes with 4502
+    except WebSocketDisconnect as exc:
+        assert exc.code == 4502
+    else:
+        pytest.fail("expected the server to close the socket with 4502")
 
 
 class UnconfiguredBrowserGateway:
@@ -549,9 +750,10 @@ class UnconfiguredBrowserGateway:
 
 
 def test_web_browser_websocket_reports_an_unconfigured_browser(site):
-    """The live gateway 404s /kite/browser/token when no browser session exists; the proxy must
-    still close with 4502 (like the down-gateway case), not die mid-handshake — the browser
-    reports a mid-handshake death as a failed WebSocket handshake (console error on the tab)."""
+    """The live gateway 404s /kite/browser/token when its browser was never created; the proxy must
+    still close cleanly, not die mid-handshake — the browser reports a mid-handshake death as a
+    failed WebSocket handshake (console error on the tab). The close code is 4503, not 4502: the
+    gateway answered, so the page must say the browser has not started, not blame the gateway."""
     from starlette.testclient import WebSocketDenialResponse
     from starlette.websockets import WebSocketDisconnect
 
@@ -570,15 +772,80 @@ def test_web_browser_websocket_reports_an_unconfigured_browser(site):
     try:
         with client.websocket_connect("/api/browser/ws", headers={"origin": "https://testserver",
                                                                   "cookie": cookie}) as ws:
-            ws.receive_text()                                    # the server closes with 4502
+            ws.receive_text()                                    # the server closes with 4503
     except WebSocketDisconnect as exc:
         # A denial is an HTTP error mid-handshake (the bug): the browser logs it as a failed
-        # WebSocket handshake. A clean close carries code 4502.
+        # WebSocket handshake. A clean close carries code 4503 (gateway answered,
+        # browser not started) — 4502 is reserved for a gateway that never answers.
         assert not isinstance(exc, WebSocketDenialResponse), \
             f"handshake denied with HTTP {exc.status_code}: {exc.text}"
-        assert exc.code == 4502
+        assert exc.code == 4503
     else:
-        pytest.fail("expected the server to close the socket with 4502")
+        pytest.fail("expected the server to close the socket with 4503")
+
+
+class GarbledTokenGateway:
+    """A gateway whose token route answers valid JSON of the wrong shape (a
+    list, an empty token): the screen is not ready, so the proxy must close
+    cleanly with 4503 — never die with a TypeError mid-handshake."""
+
+    def __init__(self, inner, reply):
+        self.inner = inner
+        self.reply = reply
+
+    async def __call__(self, method, path, body):
+        if path == "/kite/browser/token":
+            return self.reply
+        return await self.inner(method, path, body)
+
+
+def test_web_browser_websocket_reports_a_garbled_token_reply(site):
+    from starlette.testclient import WebSocketDenialResponse
+    from starlette.websockets import WebSocketDisconnect
+
+    from poc.kaggle_worker.web import security as sec
+    from poc.kaggle_worker.web.app import WebContext, create_app
+
+    for reply in (["not-a-dict"], {"token": ""}, {"token": 42}, {}):
+        site["clock"]["now"] += 40     # a fresh TOTP window per login (no replay)
+        ctx = WebContext(site["path"] / "config.json", site["store"],
+                         sec.Sealer(site["path"] / "secrets" / "web_key"),
+                         ops_factory=lambda _config: site["ops"],
+                         gateway=GarbledTokenGateway(site["gateway"], reply),
+                         clock=lambda: site["clock"]["now"], events_every=0.05)
+        client = FastAPIClient(create_app(ctx), base_url="https://testserver")
+        response = login({"client": client, "clock": site["clock"]})
+        assert response.status_code == 200, response.text
+        cookie = "; ".join(f"{c.name}={c.value}" for c in client.cookies.jar)
+        try:
+            with client.websocket_connect("/api/browser/ws", headers={"origin": "https://testserver",
+                                                                      "cookie": cookie}) as ws:
+                ws.receive_text()                                    # the server closes with 4503
+        except WebSocketDisconnect as exc:
+            assert not isinstance(exc, WebSocketDenialResponse), \
+                f"handshake denied with HTTP {exc.status_code}: {exc.text}"
+            assert exc.code == 4503 and "token" in exc.reason, reply
+        else:
+            pytest.fail(f"expected the server to close the socket with 4503 for {reply!r}")
+
+
+def test_ws_close_reason_and_gateway_error_text_stay_honest():
+    """The close reason travels in one control frame (≤123 bytes UTF-8, cut
+    on a character boundary), and the reason behind a gateway failure is
+    the gateway's own message — never a dict repr, whatever shape the
+    error body took."""
+    from poc.kaggle_worker.web.app import _gateway_error_text, _ws_close_reason
+
+    long_vietnamese = _ws_close_reason("ế" * 100)
+    assert len(long_vietnamese.encode("utf-8")) <= 123
+    assert _ws_close_reason("a" * 123) == "a" * 123
+    assert _ws_close_reason("") == ""
+    assert _gateway_error_text(ValueError({"error": {"message": "hỏng rồi"}})) == "hỏng rồi"
+    assert _gateway_error_text(ValueError("trình duyệt chưa mở")) == "trình duyệt chưa mở"
+    assert _gateway_error_text(KeyError("token")) == "gateway không trả token của trình duyệt"
+    for exc in (ValueError({"error": {"message": 123}}), ValueError({"weird": [1, 2]}), ValueError()):
+        text = _gateway_error_text(exc)
+        assert "{" not in text and text == "gateway trả lỗi không rõ", text
 
 
 class FakeUpstream:
@@ -683,12 +950,12 @@ def test_the_browser_page_end_to_end_without_chromium(tmp_path):
             status, opened = await post_open(client, {"worker": "kaggle-han"})
             assert status == 200 and opened["open"] is True and opened["url"] == EDITOR
             ws = await client.ws_connect(f"/kite/browser/ws?k={browser.token}")
-            first = json.loads((await ws.receive(timeout=5)).data)
+            first = json.loads((await ws.receive(timeout=30)).data)
             assert first["t"] == "status" and first["open"] is True
             await ws.send_str(json.dumps({"t": "close"}))
             closed = None
             for _ in range(10):
-                message = json.loads((await ws.receive(timeout=5)).data)
+                message = json.loads((await ws.receive(timeout=30)).data)
                 if message.get("t") == "status" and message.get("open") is False:
                     closed = message
                     break
@@ -701,6 +968,84 @@ def test_the_browser_page_end_to_end_without_chromium(tmp_path):
     assert not (tmp_path / "browser" / "kaggle.bin").exists()
 
 
+def test_kaggle_screen_opens_the_real_browser_on_mount():
+    """Opening the screen — the Trình duyệt page, the Kaggle create modal's frame,
+    or a worker's browser modal — starts Kite's real Chromium on kaggle.com when it
+    is not already open, instead of leaving the owner on a mock sign-in card that
+    can never sign in. With no worker it goes through POST /api/browser/open; with
+    a worker it opens that worker's notebook; an already-open browser is left on
+    the page it shows (no surprise navigation away from a half-done sign-in)."""
+    screen = (ROOT / "web" / "src" / "components" / "KaggleScreen.tsx").read_text(encoding="utf-8")
+    api = (ROOT / "web" / "src" / "pages" / "Browser.api.ts").read_text(encoding="utf-8")
+    assert "export async function openBrowser" in api
+    assert "post('/api/browser/open'" in api
+    assert "export async function fetchBrowserStatus" in api
+    assert "get('/api/browser/status')" in api
+    assert "openBrowser" in screen and "fetchBrowserStatus" in screen
+    mount = screen.split("Mở trình duyệt thật ngay khi khung hiện", 1)[1].split("const pos =", 1)[0]
+    assert "useEffect" in mount and "s.open" in mount          # already open: leave the page alone
+    assert "openWorkerBrowser(worker)" in mount
+    assert "openBrowser()" in mount
+
+
+def test_disconnect_message_distinguishes_gateway_down_from_browser_not_started():
+    """4502 (gateway never answered) is the only code that may say "Gateway không
+    trả lời"; 4503 (gateway answered, browser not started) says so plainly."""
+    screen = (ROOT / "web" / "src" / "components" / "KaggleScreen.tsx").read_text(encoding="utf-8")
+    vi = (ROOT / "web" / "src" / "i18n" / "vi.ts").read_text(encoding="utf-8")
+    en = (ROOT / "web" / "src" / "i18n" / "en.ts").read_text(encoding="utf-8")
+    assert "m.code === 4502" in screen and "workers.kaggle.gateway-down" in screen
+    assert "m.code === 4503" in screen and "workers.kaggle.browser-not-started" in screen
+    assert '"workers.kaggle.browser-not-started"' in vi and '"workers.kaggle.browser-not-started"' in en
+    assert '"workers.kaggle.opening"' in vi and '"workers.kaggle.opening"' in en
+
+
+def test_kaggle_create_step1_shows_the_minted_token_value_and_seven_datasets():
+    """Demo step 1 "Cấu hình Kaggle": two columns — the Dataset box (7 links) and
+    the Secrets box on the left, the real browser frame on the right. The Secrets
+    box shows the token minted for this creation (its value, copyable by icon),
+    never a masked placeholder; the footer is Hủy + Tiếp tục."""
+    form = (ROOT / "web" / "src" / "pages" / "WorkerForm.tsx").read_text(encoding="utf-8")
+    api = (ROOT / "web" / "src" / "pages" / "Workers.api.ts").read_text(encoding="utf-8")
+    css = (ROOT / "web" / "src" / "pages" / "Workers.css").read_text(encoding="utf-8")
+    vi = (ROOT / "web" / "src" / "i18n" / "vi.ts").read_text(encoding="utf-8")
+    en = (ROOT / "web" / "src" / "i18n" / "en.ts").read_text(encoding="utf-8")
+    step1 = form.split("step === 1 ? (", 1)[1].split(") : step === 2 ? (", 1)[0]
+    assert "kaggle-step1-grid" in step1 and "kaggle-browser-frame" in step1
+    assert "<KaggleScreen />" in step1
+    assert "KAGGLE_DATASETS.map" in step1
+    assert "Kaggle Secrets ·" in step1 and 'workers-mono">KITE_WORKER_TOKEN' in step1
+    assert "value={token ?? ''}" in step1                       # the minted value itself, shown
+    assert 'type="password"' not in step1                       # never masked in the Secrets box
+    # B2 (Pha 3 Việc 2-B): the modal's visible strings go through i18n — the
+    # source pins the keys, vi.ts keeps the demo wording, en.ts translates it.
+    assert "t('workers.kaggle-create.copy-token')" in step1     # icon-only copy for the value
+    assert "t('workers.cancel')" in step1 and "t('workers.kaggle-create.continue')" in step1
+    assert "t('workers.kaggle-create.step-configure')" in form
+    assert "t('workers.kaggle-create.step-details')" in form
+    assert '"workers.kaggle-create.copy-token": "Sao chép token"' in vi
+    assert '"workers.cancel": "Hủy"' in vi and '"workers.kaggle-create.continue": "Tiếp tục"' in vi
+    assert '"workers.kaggle-create.step-configure": "Cấu hình Kaggle"' in vi
+    assert '"workers.kaggle-create.step-details": "Điền thông tin worker"' in vi
+    assert '"workers.kaggle-create.continue": "Continue"' in en
+    assert '"workers.kaggle-create.step-configure": "Configure Kaggle"' in en
+    datasets = api.split("KAGGLE_DATASETS", 1)[1].split("].map", 1)[0]
+    assert datasets.count("'kite-") == 7, datasets
+    assert "grid-template-columns: minmax(0, 330px) minmax(0, 1fr)" in css
+
+
+def test_kaggle_screen_resends_resize_when_the_browser_becomes_ready():
+    """B1 (Pha 3 Việc 2-B): opening the Kaggle create modal while the Kite
+    browser was still closed left a persistent 42px black band — the resize
+    sent at mount reached the gateway before Chromium was ready and was
+    dropped, and the first frame (1280x800, the initial frameSize) never
+    re-ran the effect. The resize effect must re-run when the socket
+    connects, the browser opens, and the first frame arrives, so the
+    missing resize is sent again once it can take effect."""
+    screen = (ROOT / "web" / "src" / "components" / "KaggleScreen.tsx").read_text(encoding="utf-8")
+    resize = screen.split("const resizeTimer", 1)[1].split("// Mở trình duyệt thật ngay khi khung hiện", 1)[0]
+    assert "sendBrowser({ t: 'resize', h: wantH })" in resize
+    assert "[frameSize, connected, hasFrame, status?.open]" in resize
 # ------------------------------------------------------------------ the new page (front end + new routes)
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -735,13 +1080,17 @@ def test_the_new_page_has_a_forget_login_button_calling_the_router():
     assert "export async function forgetBrowserLogin" in api
     assert "post('/api/browser/forget', { confirm: true })" in api
     assert "forgetBrowserLogin" in screen
-    assert "confirm(t('workers.kaggle.forget-login-confirm'))" in screen
+    # Pha 2: the ask is the demo-styled confirm modal (setConfirmKind), not
+    # the browser's native confirm(); the modal body is the same i18n text.
+    assert "setConfirmKind('forget')" in screen
+    assert "t('workers.kaggle.forget-login-confirm')" in screen
+    assert "confirm(t('workers.kaggle.forget-login-confirm'))" not in screen
     assert "t('workers.kaggle.forget-login')" in screen
     assert "t('browser.forget-login-done')" in screen
     assert '"browser.forget-login-done"' in vi and '"browser.forget-login-done"' in en
     # The button is in the not-connected overlay, not in the tab bar or the address toolbar:
     # between the browserOff overlay branch and the blank-tab overlay branch.
-    overlay = screen.split("{browserOff ? (", 1)[1].split(") : showNewTab ? (", 1)[0]
+    overlay = screen.split("browserOff ? (", 1)[1].split(") : showNewTab ? (", 1)[0]
     assert "forgetLogin" in overlay and "workers.kaggle.forget-login" in overlay
     tabbar = screen.split('className="kite-browser__tabbar"', 1)[1].split(
         'className="kite-browser__toolbar"', 1)[0]
@@ -785,7 +1134,7 @@ def test_the_new_page_flow_end_to_end_without_chromium(tmp_path):
             await ws.send_str(json.dumps({"t": "stop"}))    # explicit stop: Chromium closes for real
             stopped = None
             for _ in range(10):
-                message = json.loads((await ws.receive(timeout=5)).data)
+                message = json.loads((await ws.receive(timeout=30)).data)
                 if message.get("t") == "status" and message.get("open") is False:
                     stopped = message
                     break

@@ -257,3 +257,103 @@ def test_secretary_reports_read_from_real_files(tmp_path):
     assert "Báo cáo 28/11" in load_secretary_report(state_dir, "2026-11-28")
     assert load_secretary_report(state_dir, "2026-11-30") is None
     assert load_secretary_report(state_dir, "khong-phai-ngay") is None
+
+
+# ------------------------------------------------------------------ hợp đồng với router (lane chat-db, REDO-100)
+def test_lead_worker_error_messages_match_router_sync_contract(chat, db_path):
+    """Router (``chat_api.py``) rẽ nhánh theo đúng chữ trong StoreError:
+    chỉ ``"is not registered"`` mới kích hoạt đồng bộ config -> store rồi
+    thử lại đúng 1 lần; các lỗi khác đi thẳng tới ``_lead_error``
+    (404/409). Store phải giữ nguyên đúng các chuỗi này."""
+    with pytest.raises(StoreError, match="does not exist"):
+        chat.set_lead_worker("no-such-session", "worker-a")
+    with pytest.raises(StoreError, match="is not registered"):
+        chat.set_lead_worker("sess-1", "no-such-worker")
+    store = SQLiteSchedulerStore(db_path)
+    store.register_worker(_worker(worker_id="worker-off", enabled=False))
+    store.close()
+    with pytest.raises(StoreError, match="is disabled"):
+        chat.set_lead_worker("sess-1", "worker-off")
+    store = SQLiteSchedulerStore(db_path)
+    store.set_chat_session_status("sess-1", "archived")
+    store.close()
+    with pytest.raises(StoreError, match="is archived, not active"):
+        chat.set_lead_worker("sess-1", "worker-a")
+
+
+def test_recorded_snapshot_shape_tiers_total_cap_and_share(db_path, chat, tmp_path):
+    """Snapshot ghi ra có đủ shape 3 tầng + tổng + trần để router/FE đối
+    chiếu: ``total == repo + session + task``, ``share`` cộng lại bằng 1,
+    ``method`` ghi rõ không phải tokenizer thật."""
+    store = SQLiteSchedulerStore(db_path)
+    store.enqueue(_task(payload_json='{"goal":"' + "p" * 28 + '"}'))  # 39 ký tự -> 10 token
+    store.close()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".kite.md").write_text("x" * 400, encoding="utf-8")  # 100 token ước lượng
+    recorded = chat.record_context_snapshot("sess-1", repo_path=repo, now=NOW)
+    for key in ("repo_tokens", "session_tokens", "task_tokens", "total_tokens",
+                "cap_tokens", "has_real_data", "method", "share", "over_cap"):
+        assert key in recorded, key
+    assert recorded["repo_tokens"] == 100 and recorded["task_tokens"] == 10
+    assert recorded["total_tokens"] == (recorded["repo_tokens"]
+                                        + recorded["session_tokens"]
+                                        + recorded["task_tokens"])
+    assert recorded["cap_tokens"] == CONTEXT_CAP_TOKENS
+    assert recorded["over_cap"] is False
+    assert recorded["share"]["repo"] == pytest.approx(100 / recorded["total_tokens"])
+    assert sum(recorded["share"].values()) == pytest.approx(1.0)
+    assert "not a model tokenizer" in recorded["method"]
+    # Đọc lại qua latest_context_snapshot: cùng shape (tầng + tổng + trần).
+    latest = chat.latest_context_snapshot("sess-1")
+    assert latest is not None
+    assert latest["total_tokens"] == recorded["total_tokens"]
+    assert latest["cap_tokens"] == CONTEXT_CAP_TOKENS
+    assert latest["has_real_data"] is True
+
+
+def test_list_chat_plans_read_has_no_side_effects(tmp_path, db_path):
+    """Đường đọc kế hoạch của store: không tạo file, không đổi mtime, không
+    đổi row lịch — đối tác store của test router
+    ``test_plan_read_endpoints_have_no_side_effects``."""
+    state_dir = tmp_path / "state"
+    (state_dir / "plans").mkdir(parents=True)
+    plan = state_dir / "plans" / "a.md"
+    plan.write_text("# Kế hoạch A\n", encoding="utf-8")
+    schedules = ScheduleStore(db_path)
+    schedules.create(plan_path="plans/a.md", kind="weekly", run_at="09:00",
+                     weekdays=(1, 3), now=NOW)
+    schedules.create(plan_path="plans/khong-co.md", kind="daily", run_at="00:30", now=NOW)
+    before_mtime = plan.stat().st_mtime_ns
+    before = [schedule.to_dict() for schedule in schedules.list()]
+    first = list_chat_plans(schedules, state_dir=state_dir)
+    second = list_chat_plans(schedules, state_dir=state_dir)
+    after = [schedule.to_dict() for schedule in schedules.list()]
+    schedules.close()
+    assert first == second
+    assert after == before
+    assert plan.stat().st_mtime_ns == before_mtime
+    assert sorted(p.name for p in (state_dir / "plans").iterdir()) == ["a.md"]
+    assert not (state_dir / "plans" / "khong-co.md").exists()
+
+
+def test_context_snapshot_and_lead_store_no_secret_text(db_path, chat):
+    """Snapshot chỉ lưu số đếm token + cờ, không lưu nội dung payload; bảng
+    lead chỉ lưu id — secret gieo trong payload task không được xuất hiện ở
+    bất kỳ đâu trong hai bảng của store (cũng như trong dict trả về)."""
+    secret = "SECRET-PLANTED-7f3a9c1e5b"
+    store = SQLiteSchedulerStore(db_path)
+    store.enqueue(_task(payload_json='{"goal":"dùng key ' + secret + '"}'))
+    store.close()
+    chat.record_context_snapshot("sess-1", now=NOW)
+    chat.set_lead_worker("sess-1", "worker-a", "model-a")
+    db = sqlite3.connect(db_path)
+    try:
+        dump = "\n".join(
+            str(row) for table in ("chat_context_snapshots", "chat_session_lead")
+            for row in db.execute(f"SELECT * FROM {table}").fetchall())
+    finally:
+        db.close()
+    assert secret not in dump
+    assert secret not in str(chat.get_lead_worker("sess-1"))
+    assert secret not in str(chat.latest_context_snapshot("sess-1"))

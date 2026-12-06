@@ -92,7 +92,7 @@ def stub_github_env(monkeypatch):
         done = subprocess.run(["git", "clone", "--quiet", url, str(dest)],
                               capture_output=True, text=True)
         if done.returncode != 0:
-            raise GitHubEnvError("git clone lỗi: " + (done.stderr or done.stdout).strip()[-200:])
+            raise GitHubEnvError("Không tìm thấy repo — kiểm tra lại URL và quyền truy cập.")
         return Path(dest)
 
     def pull_with_pat(repo_path, pat_path, sealer=None):
@@ -102,9 +102,37 @@ def stub_github_env(monkeypatch):
             raise GitHubEnvError("pull boom")
         return "newhead123"
 
+    def git_failure_message(output, action):
+        # Mirror of github_env.git_failure_message (output: str, action: str):
+        # classify raw git output into an honest VN message by error kind;
+        # never echo the output itself (paths/URLs, and never a PAT).
+        text = (output or "").lower()
+        if any(s in text for s in ("repository not found", "not found", "does not exist",
+                                    "couldn't find remote ref", "no such",
+                                    "could not read from remote",
+                                    "does not appear to be a git repository")):
+            return "Không tìm thấy repo — kiểm tra lại URL và quyền truy cập."
+        if any(s in text for s in ("authentication failed", "permission denied", "403", "401",
+                                    "invalid username or password", "could not read username")):
+            return "Không truy cập được repo — kiểm tra lại PAT và quyền của PAT."
+        if any(s in text for s in ("could not resolve host", "connection", "timed out",
+                                    "network is unreachable", "failed to connect")):
+            return "Không kết nối được tới máy chủ Git — kiểm tra mạng rồi thử lại."
+        if any(s in text for s in ("not possible to fast-forward", "divergent",
+                                    "non-fast-forward", "would be overwritten")):
+            return "Repo trên máy đã lệch khỏi bản trên GitHub nên không đồng bộ tự động được."
+        if action == "clone":
+            return "Không clone được repo — kiểm tra lại URL rồi thử lại."
+        if action == "pull":
+            return "Không đồng bộ được repo — thử lại sau."
+        if action == "fetch":
+            return "Không kiểm tra được bản mới — kiểm tra mạng rồi thử lại."
+        return "Không chạy được thao tác Git — thử lại sau."
+
     module.GitHubEnvError = GitHubEnvError
     module.clone_with_pat = clone_with_pat
     module.pull_with_pat = pull_with_pat
+    module.git_failure_message = git_failure_message
     monkeypatch.setitem(sys.modules, "poc.kaggle_worker.github_env", module)
     return calls
 
@@ -200,10 +228,11 @@ def test_create_local_path_validation(site):
     # Ngoài thư mục được phép (FakeOps chỉ cho tmp_path).
     assert client.post("/api/environments", json={"name": "a", "path": "/outside/repo"},
                        headers=headers).status_code == 400
-    # Tạo được: trùng tên thì server phải từ chối 4xx, không tạo row thứ hai.
+    # Tạo được: trùng tên là xung đột trạng thái 409 (environments_api.py),
+    # không tạo row thứ hai.
     first = make_env(site, headers, name="demo", path=good)
     dup = client.post("/api/environments", json={"name": "demo", "path": good}, headers=headers)
-    assert dup.status_code in (400, 409), dup.text
+    assert dup.status_code == 409, dup.text
     assert _env_ids(client, headers).count(first["id"]) == 1
 
 
@@ -218,6 +247,27 @@ def test_create_repo_duplicate_name_is_409(site):
     assert first.status_code == 200, first.text
     dup = client.post("/api/repos", json={"name": "demo", "path": good}, headers=headers)
     assert dup.status_code == 409, dup.text
+
+
+def test_create_repo_case_variant_and_credential_url_are_refused(site):
+    """U8: POST /api/repos dùng cùng cổng với trang Môi trường — trùng tên
+    khác hoa thường là 409, URL nhúng credential là 400, và GET /api/repos
+    không bao giờ trả credential trong URL."""
+    headers = signed_in(site)
+    client = site["client"]
+    make_repo(site["path"] / "sample")
+    good = str(site["path"] / "sample")
+    first = client.post("/api/repos", json={"name": "Demo", "path": good}, headers=headers)
+    assert first.status_code == 200, first.text
+    variant = client.post("/api/repos", json={"name": "demo", "path": good}, headers=headers)
+    assert variant.status_code == 409, variant.text
+    leaky = client.post("/api/repos", headers=headers,
+                        json={"name": "leaky", "path": good,
+                              "url": "https://user:CANARYU8@github.com/x/y"})
+    assert leaky.status_code == 400, leaky.text
+    assert "CANARYU8" not in leaky.text
+    listed = client.get("/api/repos", headers=headers)
+    assert "CANARYU8" not in listed.text
 
 
 def test_create_local_path_with_url_keeps_github_kind(site):
