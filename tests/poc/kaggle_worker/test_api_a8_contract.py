@@ -217,7 +217,13 @@ def make_a8_site(tmp_path: Path) -> dict:
 
 @pytest.fixture
 def site(tmp_path):
-    return make_a8_site(tmp_path)
+    # Vào TestClient bằng with để vòng lặp sự kiện sống xuyên các request:
+    # không vào thì mỗi request một portal riêng, task nền làm mới trạng thái
+    # Tổng quan (stale-while-revalidate) bị hủy khi portal đóng — CI chậm
+    # thua cuộc đua này và số chi không bao giờ cập nhật.
+    built = make_a8_site(tmp_path)
+    with built["client"]:
+        yield built
 
 
 def signed_in(site: dict) -> dict:
@@ -574,10 +580,19 @@ def test_a8_alert_create_threshold_matrix(site):
     assert next(r for r in page["alerts"]["rules"] if r["id"] == dead["id"])["value"] is None
 
 
-def test_a8_alert_delete_and_check_contract(site):
+def test_a8_alert_delete_and_check_contract(site, monkeypatch):
     """DELETE: id lạ 404, id tốt 200 đúng hình; check: body lạ 400, {} và
     không body chạy; bắn đúng một lần ở lần vượt, lặng khi còn trên ngưỡng,
     bắn lại sau khi tụt xuống rồi vượt lại."""
+    # Kênh ntfy của fixture là URL thật: máy có mạng gửi được thì notified
+    # thành True, máy bị chặn mạng thì False — khóa kênh gửi hỏng để ca
+    # "bắn nhưng chưa gửi được" xác định ở mọi môi trường.
+    from poc.kaggle_worker import notify
+
+    def _send_fails(*args, **kwargs):
+        raise RuntimeError("ntfy không gửi được trong test")
+
+    monkeypatch.setattr(notify, "send", _send_fails)
     headers = signed_in(site)
     _error(site["client"].delete("/api/monitor/alerts/khong-co", headers=headers), 404)
     _error(site["client"].delete("/api/monitor/alerts/%20", headers=headers), 404)

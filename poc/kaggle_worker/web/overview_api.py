@@ -83,6 +83,7 @@ routers. Where a real source is missing the field is ``None`` with a
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections import Counter
 from pathlib import Path
@@ -422,6 +423,8 @@ def create_router(ctx: Any, auth: Callable[[Request], Any], audit: Any = None) -
                     raise
                 # Keep serving the last good state; stamp it so a failing
                 # refresh retries at most every 2s instead of every request.
+                # Log it: a refresh that keeps failing must not fail silently.
+                logging.getLogger(__name__).exception("overview state refresh failed")
                 _shared["at"] = time.monotonic()
                 return _shared["state"], _shared["ledger"]
             _shared.update(state=state, ledger=ledger, at=time.monotonic())

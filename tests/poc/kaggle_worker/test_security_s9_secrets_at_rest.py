@@ -424,7 +424,8 @@ def test_stack_config_writers_0600_and_temp_symlink_safe(tmp_path):
     config_path = state / "config.yaml"
     target = tmp_path / "outside.txt"
     _plant_symlink_temp(config_path, target)
-    report = stack.init_config(config_path, public="https://example.test")
+    # home mặc định là /var/lib/kite/home — CI chạy không phải root nên truyền home tạm
+    report = stack.init_config(config_path, public="https://example.test", home=tmp_path / "home")
     assert report["written"] is True
     _assert_target_untouched(target)
     assert _mode(config_path) == 0o600

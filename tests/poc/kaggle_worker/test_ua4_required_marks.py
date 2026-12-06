@@ -94,7 +94,8 @@ def server(tmp_path):
     from tests.poc.kaggle_worker.test_web import NOW, PASSWORD, SECRET, FakeGateway, FakeOps
 
     dist = ROOT / "web" / "dist"
-    assert (dist / "index.html").is_file(), "build the page first: cd web && npm run build"
+    if not (dist / "index.html").is_file():
+        pytest.skip("web/dist chưa build — job tests của CI không build trang; chạy sau npm run build")
     chat_dir = tmp_path / "kite-chat"
     chat_dir.mkdir()
     (chat_dir / "opencode.json").write_text("{}\n")
