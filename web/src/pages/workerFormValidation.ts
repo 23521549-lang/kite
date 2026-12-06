@@ -5,7 +5,7 @@
 // sai; mỗi hàm trả mã lỗi (hoặc null khi hợp lệ), form ánh xạ mã sang
 // khóa i18n workers.form.error.* / workers.muse.error.*.
 //
-// Luật khớp với backend (poc/kaggle_worker/web/workers.py):
+// Luật khớp với backend (src/kite/web/workers.py):
 // - Tên hiển thị: bắt buộc khi tạo, tối đa 100 ký tự, và phải slugify
 //   được thành id khớp ^[a-z][a-z0-9-]{1,62}$ (SLUG_RE ở WorkerForm).
 // - Model: bắt buộc cho API/RunPod/Muse; Muse chỉ nhận bản Standard

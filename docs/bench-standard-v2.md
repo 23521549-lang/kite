@@ -7,11 +7,11 @@
 > đổi sau v2 cũng phải qua version mới (mục 8), không sửa lặng lẽ tài liệu
 > này: đổi ngưỡng, đổi công thức, đổi trường bắt buộc, đổi tập bài gác cổng.
 >
-> Mã thi hành đặc tả này: `poc/kaggle_worker/bench_criteria.py` (khung tiêu
-> chí: 8 trục, công thức, thang Dreyfus), `poc/kaggle_worker/bench_standard.py`
-> (validator `task.yaml`), `poc/kaggle_worker/bench_importers.py` (gán trục
-> lúc nhập TB/SWE), `poc/kaggle_worker/cli.py` (`write_bench_criteria`
-> — driver đóng dấu lần chạy), `poc/kaggle_worker/web/bench_store.py` +
+> Mã thi hành đặc tả này: `src/kite/bench_criteria.py` (khung tiêu
+> chí: 8 trục, công thức, thang Dreyfus), `src/kite/bench_standard.py`
+> (validator `task.yaml`), `src/kite/bench_importers.py` (gán trục
+> lúc nhập TB/SWE), `src/kite/cli.py` (`write_bench_criteria`
+> — driver đóng dấu lần chạy), `src/kite/web/bench_store.py` +
 > `bench_api.py` (lưu và phơi kết quả). Tài liệu này là văn bản con người đọc
 > được của đúng các module đó — chỗ nào hai bên lệch nhau thì **code là chuẩn
 > sau cùng cho máy, tài liệu này là chuẩn sau cùng cho người đọc**, và lệch
@@ -410,7 +410,7 @@ và mang nhãn kết quả ngoài, không bao giờ được quy đổi thành �
 
 ## 7. Khung tiêu chí — điểm trục, tổng, mức Dreyfus
 
-Mã thi hành: `poc/kaggle_worker/bench_criteria.py`
+Mã thi hành: `src/kite/bench_criteria.py`
 (`CRITERIA_VERSION = "v2"`).
 
 ### 7.1 Điểm một trục trong một lần chạy
@@ -583,8 +583,8 @@ Mỗi lần chạy đóng dấu một bản ghi trong `criteria.runs[]` của
   "run_id": "bench-20261202-2100-qwen3.6",
   "started": "2026-12-02 21:00",
   "system_config": {"worker": "kaggle-han", "model": "qwen3.6",
-                    "harness": "poc/kaggle_worker/bench.py",
-                    "harness2": "poc/kaggle_worker/harness2.py"},
+                    "harness": "src/kite/bench.py",
+                    "harness2": "src/kite/harness2.py"},
   "network": {"mode": "offline", "hosts": []},
   "axes": {"Coding": 100.0, "Phân tích": 100.0, "Suy luận": 66.7,
            "Tốc độ": 66.7, "Đúng việc": 33.3, "Chi phí": 33.3,
@@ -721,14 +721,14 @@ của `bench_criteria.radar_data(axis_scores)` — trục chưa đủ dữ liệ
 Ví dụ:
 
 ```python
-from poc.kaggle_worker import bench_criteria as bc
+from kite import bench_criteria as bc
 
 record = bc.build_run_result(
     axis_counts={"Coding": {"passed": 3, "total": 3},
                  "Trí nhớ": {"passed": 2, "total": 2}},
     system_config={"worker": "kaggle-han", "model": "qwen3.6",
-                   "harness": "poc/kaggle_worker/bench.py",
-                   "harness2": "poc/kaggle_worker/harness2.py"})
+                   "harness": "src/kite/bench.py",
+                   "harness2": "src/kite/harness2.py"})
 # record["axes"]["Coding"] == 100.0
 # record["axes"]["Trí nhớ"] is None  (insufficient: 2 < 3 task)
 # record["overall"] == 100.0 ; record["overall_axes"] == 1

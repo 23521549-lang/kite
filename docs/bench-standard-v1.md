@@ -4,8 +4,8 @@
 > (mục 7), không sửa lặng lẽ tài liệu này: đổi ngưỡng, đổi công thức, đổi
 > trường bắt buộc, đổi tập bài gác cổng.
 >
-> Mã thi hành đặc tả này: `poc/kaggle_worker/bench_standard.py` (validator)
-> và `poc/kaggle_worker/bench_criteria.py` (khung tiêu chí). Tài liệu này là
+> Mã thi hành đặc tả này: `src/kite/bench_standard.py` (validator)
+> và `src/kite/bench_criteria.py` (khung tiêu chí). Tài liệu này là
 > văn bản con người đọc được của đúng hai module đó — chỗ nào hai bên lệch
 > nhau thì **code là chuẩn sau cùng cho máy, tài liệu này là chuẩn sau cùng
 > cho người đọc**, và lệch đó là một lỗi phải sửa (báo agent trưởng Gói 7),
@@ -207,7 +207,7 @@ chung; bench có mạng **không vào tập gác cổng** (mục 8).
 
 ## 6. Khung tiêu chí — điểm, overall, mức Dreyfus
 
-Mã thi hành: `poc/kaggle_worker/bench_criteria.py`
+Mã thi hành: `src/kite/bench_criteria.py`
 (`CRITERIA_VERSION = "v1"`).
 
 ### 6.1 Điểm theo bài (0–100)
@@ -325,8 +325,8 @@ Mỗi lần chạy đóng dấu (hàm `bench_criteria.make_run_stamp`):
   "system_config": {
     "worker": "kaggle-han",
     "model": "qwen3.6",
-    "harness": "poc/kaggle_worker/bench.py",
-    "harness2": "poc/kaggle_worker/harness2.py"
+    "harness": "src/kite/bench.py",
+    "harness2": "src/kite/harness2.py"
   },
   "network": {"mode": "offline", "hosts": []}
 }
@@ -369,8 +369,8 @@ ghi thêm khi chạy bench v1:
         "criteria_version": "v1",
         "gate_set": "gate-v1",
         "system_config": {"worker": "kaggle-han", "model": "qwen3.6",
-                          "harness": "poc/kaggle_worker/bench.py",
-                          "harness2": "poc/kaggle_worker/harness2.py"},
+                          "harness": "src/kite/bench.py",
+                          "harness2": "src/kite/harness2.py"},
         "network": {"mode": "offline", "hosts": []},
         "tasks": [
           {"task_id": "C1-bugfix", "axes": ["Coding"], "score": 100.0},
@@ -457,15 +457,15 @@ việc hiển thị của worker (c), dữ liệu thì lấy từ hai bản ghi 
 Ví dụ:
 
 ```python
-from poc.kaggle_worker import bench_criteria as bc
+from kite import bench_criteria as bc
 
 record = bc.build_run_result(
     axis_scores={"Coding": 82.5, "Phân tích": 70.0, "Suy luận": 68.0,
                  "Tốc độ": 75.0, "Đúng việc": 80.0, "Chi phí": 90.0,
                  "Ổn định": 100.0, "Trí nhớ": 60.0},
     system_config={"worker": "kaggle-han", "model": "qwen3.6",
-                   "harness": "poc/kaggle_worker/bench.py",
-                   "harness2": "poc/kaggle_worker/harness2.py"})
+                   "harness": "src/kite/bench.py",
+                   "harness2": "src/kite/harness2.py"})
 # record["overall"] == 78.2 ; record["level"]["level"] == 4
 annotated, official = bc.annotate_runs([record, record2, record3], gate_set="gate-v1")
 # official == {"overall": ..., "official": True/False, "runs": 3, ...}

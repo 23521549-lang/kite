@@ -1,6 +1,6 @@
 // Page-local API for the Knowledge page (web/src/pages/Knowledge.tsx).
 //
-// REAL back end: the knowledge-tree router (poc/kaggle_worker/web/knowledge_api.py),
+// REAL back end: the knowledge-tree router (src/kite/web/knowledge_api.py),
 // backed by the single source of truth web/knowledge_store.py — one tree rooted
 // at "kite" (<state>/kite: Kiến thức/<chủ đề>/...md, Bài học/<repo>/...md)
 // with its SQLite index.

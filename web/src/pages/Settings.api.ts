@@ -1,8 +1,8 @@
 // Trang Cài đặt — gọi API thật của Kite, không sửa web/src/api.ts.
 //
-// Endpoint THẬT (đã đọc từ poc/kaggle_worker/web/app.py, workers.py,
+// Endpoint THẬT (đã đọc từ src/kite/web/app.py, workers.py,
 // monitor.py, monitor_alerts.py ở base b488932, cộng router mới
-// poc/kaggle_worker/web/settings_api.py — mount vào app.py ở lane tích hợp):
+// src/kite/web/settings_api.py — mount vào app.py ở lane tích hợp):
 //   GET  /api/settings            {ntfy, gateway, version, state_dir, confirm_codes_on_web}
 //   POST /api/settings/ntfy/test
 //   POST /api/auth/password       {current, new, code} — code là mã 2FA 6 số, mật khẩu >= 12 ký tự

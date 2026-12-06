@@ -110,7 +110,7 @@ export const deleteWorker = (id: string) => del(`/api/workers/${encodeURICompone
 export const testProvider = (body: Record<string, unknown>) => post<Record<string, any>>('/api/providers/test', body)
 
 // ------------------------------------------------------------------ Kaggle (token cấp trước khi tạo)
-// Contract thật trong poc/kaggle_worker/web/workers_api.py +
+// Contract thật trong src/kite/web/workers_api.py +
 // web/workers.py (mint_kaggle_token):
 //   POST /api/workers/kaggle/token → {worker_token, next}
 //                                  token chỉ hiện một lần, chỉ lưu SHA-256
@@ -191,7 +191,7 @@ export function workerPendingFromApi(w: WorkerRowExt, gatewayReachable: boolean)
 }
 
 // ------------------------------------------------------------------ Muse (Meta)
-// Contract thật trong poc/kaggle_worker/web/workers_api.py + muse_sidecar.py:
+// Contract thật trong src/kite/web/workers_api.py + muse_sidecar.py:
 //   POST /api/workers/muse/login  → chạy --meta-login nền (202, lũy đẳng:
 //                                  đang chạy thì không chạy lại)
 //   GET  /api/workers/muse/login  → {state, login_url, user_code, detail?}

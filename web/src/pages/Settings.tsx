@@ -478,7 +478,7 @@ const Account = memo(function Account() {
 function Sessions() {
   const t = useT()
   const me = useKite((s) => s.me)
-  // BE list_sessions (poc/kaggle_worker/web/db.py) trả {id, created_at,
+  // BE list_sessions (src/kite/web/db.py) trả {id, created_at,
   // last_seen, ip, agent}; type Me.sessions trong api.ts ghi user_agent —
   // đọc cả hai tên, không sửa type dùng chung.
   const sessions = (me?.sessions ?? []) as Array<{ ip?: string; agent?: string; user_agent?: string; last_seen?: number }>

@@ -8,7 +8,7 @@
 // parameterized messages are preserved. In VI the original string is
 // returned verbatim. Machine output with no rule stays verbatim (the BE
 // error contract is untouched — translation happens at display points).
-// Samples below are verbatim BE f-strings (poc/kaggle_worker/web/*.py)
+// Samples below are verbatim BE f-strings (src/kite/web/*.py)
 // with realistic parameter values filled in.
 
 import { describe, it } from 'node:test'

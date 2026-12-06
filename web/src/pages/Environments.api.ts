@@ -1,6 +1,6 @@
 // Trang Môi trường — helper API riêng của trang (không sửa web/src/api.ts).
 //
-// Endpoint thật đã có trên back end (poc/kaggle_worker/web/app.py):
+// Endpoint thật đã có trên back end (src/kite/web/app.py):
 //   GET    /api/environments                        -> { environments: EnvCard[] }
 //          Mỗi card đã có branch/head/clean/last_sync/session_count/
 //          task_count/lesson_count/spend_month_usd (trang này KHÔNG hiện chi).

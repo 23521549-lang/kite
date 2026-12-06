@@ -51,13 +51,13 @@
 # Sửa code đã làm ở lane này (30/11/2026, để gỡ vi phạm bắc cầu đầu tiên cổng
 # tìm được — `chat_store -> secretary -> cli -> web.app`):
 # - `_kite_executable()` (chỉ dùng sys/shutil/Path) chuyển từ `cli.py` sang
-#   module mới `poc/kaggle_worker/kite_executable.py`; `cli.py` import lại
+#   module mới `src/kite/kite_executable.py`; `cli.py` import lại
 #   (alias `_kite_executable`, 4 chỗ gọi không đổi), `secretary.py:330` import
 #   từ module mới thay vì `from .cli import _kite_executable`. Core không còn
 #   import entry point `cli` ở chỗ này nữa.
 [importlinter]
 root_packages =
-    poc.kaggle_worker
+    kite
 include_external_packages = True
 
 # C1: store (tầng trạng thái/DB) không import TRỰC TIẾP tầng HTTP (router/app).
@@ -71,31 +71,31 @@ name = store không import router hay app
 type = forbidden
 allow_indirect_imports = True
 source_modules =
-    poc.kaggle_worker.web.bench_store
-    poc.kaggle_worker.web.browser_store
-    poc.kaggle_worker.web.chat_store
-    poc.kaggle_worker.web.connect_store
-    poc.kaggle_worker.web.environments_store
-    poc.kaggle_worker.web.knowledge_store
-    poc.kaggle_worker.web.monitor_store
-    poc.kaggle_worker.web.overview_store
-    poc.kaggle_worker.web.settings_store
-    poc.kaggle_worker.web.workers_store
+    kite.web.bench_store
+    kite.web.browser_store
+    kite.web.chat_store
+    kite.web.connect_store
+    kite.web.environments_store
+    kite.web.knowledge_store
+    kite.web.monitor_store
+    kite.web.overview_store
+    kite.web.settings_store
+    kite.web.workers_store
 forbidden_modules =
-    poc.kaggle_worker.web.app
-    poc.kaggle_worker.web.bench_api
-    poc.kaggle_worker.web.browser_api
-    poc.kaggle_worker.web.chat_api
-    poc.kaggle_worker.web.connect_api
-    poc.kaggle_worker.web.environments_api
-    poc.kaggle_worker.web.knowledge_api
-    poc.kaggle_worker.web.monitor_api
-    poc.kaggle_worker.web.overview_api
-    poc.kaggle_worker.web.schedules_api
-    poc.kaggle_worker.web.secretary_api
-    poc.kaggle_worker.web.settings_api
-    poc.kaggle_worker.web.workers_api
-    poc.kaggle_worker.web.workspace_api
+    kite.web.app
+    kite.web.bench_api
+    kite.web.browser_api
+    kite.web.chat_api
+    kite.web.connect_api
+    kite.web.environments_api
+    kite.web.knowledge_api
+    kite.web.monitor_api
+    kite.web.overview_api
+    kite.web.schedules_api
+    kite.web.secretary_api
+    kite.web.settings_api
+    kite.web.workers_api
+    kite.web.workspace_api
 broken_contract_guidance =
     Store giữ trạng thái/DB, không biết gì về HTTP: router gọi store, không bao
     giờ ngược lại. Cần một thứ từ router thì thứ đó thuộc về store hoặc helper
@@ -111,33 +111,33 @@ name = router không import router khác
 type = forbidden
 allow_indirect_imports = True
 source_modules =
-    poc.kaggle_worker.web.bench_api
-    poc.kaggle_worker.web.browser_api
-    poc.kaggle_worker.web.chat_api
-    poc.kaggle_worker.web.connect_api
-    poc.kaggle_worker.web.environments_api
-    poc.kaggle_worker.web.knowledge_api
-    poc.kaggle_worker.web.monitor_api
-    poc.kaggle_worker.web.overview_api
-    poc.kaggle_worker.web.schedules_api
-    poc.kaggle_worker.web.secretary_api
-    poc.kaggle_worker.web.settings_api
-    poc.kaggle_worker.web.workers_api
-    poc.kaggle_worker.web.workspace_api
+    kite.web.bench_api
+    kite.web.browser_api
+    kite.web.chat_api
+    kite.web.connect_api
+    kite.web.environments_api
+    kite.web.knowledge_api
+    kite.web.monitor_api
+    kite.web.overview_api
+    kite.web.schedules_api
+    kite.web.secretary_api
+    kite.web.settings_api
+    kite.web.workers_api
+    kite.web.workspace_api
 forbidden_modules =
-    poc.kaggle_worker.web.bench_api
-    poc.kaggle_worker.web.browser_api
-    poc.kaggle_worker.web.chat_api
-    poc.kaggle_worker.web.connect_api
-    poc.kaggle_worker.web.environments_api
-    poc.kaggle_worker.web.knowledge_api
-    poc.kaggle_worker.web.monitor_api
-    poc.kaggle_worker.web.overview_api
-    poc.kaggle_worker.web.schedules_api
-    poc.kaggle_worker.web.secretary_api
-    poc.kaggle_worker.web.settings_api
-    poc.kaggle_worker.web.workers_api
-    poc.kaggle_worker.web.workspace_api
+    kite.web.bench_api
+    kite.web.browser_api
+    kite.web.chat_api
+    kite.web.connect_api
+    kite.web.environments_api
+    kite.web.knowledge_api
+    kite.web.monitor_api
+    kite.web.overview_api
+    kite.web.schedules_api
+    kite.web.secretary_api
+    kite.web.settings_api
+    kite.web.workers_api
+    kite.web.workspace_api
 broken_contract_guidance =
     Router của trang này không dùng router của trang khác: cần logic dùng chung
     thì đặt ở store/helper của trang đó hoặc module dùng chung, rồi cả hai
@@ -161,37 +161,37 @@ name = router chỉ import store của chính trang mình
 type = forbidden
 allow_indirect_imports = True
 source_modules =
-    poc.kaggle_worker.web.bench_api
-    poc.kaggle_worker.web.browser_api
-    poc.kaggle_worker.web.chat_api
-    poc.kaggle_worker.web.connect_api
-    poc.kaggle_worker.web.environments_api
-    poc.kaggle_worker.web.knowledge_api
-    poc.kaggle_worker.web.monitor_api
-    poc.kaggle_worker.web.overview_api
-    poc.kaggle_worker.web.settings_api
+    kite.web.bench_api
+    kite.web.browser_api
+    kite.web.chat_api
+    kite.web.connect_api
+    kite.web.environments_api
+    kite.web.knowledge_api
+    kite.web.monitor_api
+    kite.web.overview_api
+    kite.web.settings_api
 forbidden_modules =
-    poc.kaggle_worker.web.bench_store
-    poc.kaggle_worker.web.browser_store
-    poc.kaggle_worker.web.chat_store
-    poc.kaggle_worker.web.connect_store
-    poc.kaggle_worker.web.environments_store
-    poc.kaggle_worker.web.knowledge_store
-    poc.kaggle_worker.web.monitor_store
-    poc.kaggle_worker.web.overview_store
-    poc.kaggle_worker.web.settings_store
-    poc.kaggle_worker.web.workers_store
+    kite.web.bench_store
+    kite.web.browser_store
+    kite.web.chat_store
+    kite.web.connect_store
+    kite.web.environments_store
+    kite.web.knowledge_store
+    kite.web.monitor_store
+    kite.web.overview_store
+    kite.web.settings_store
+    kite.web.workers_store
 unmatched_ignore_imports_alerting = warn
 ignore_imports =
-    poc.kaggle_worker.web.bench_api -> poc.kaggle_worker.web.bench_store
-    poc.kaggle_worker.web.browser_api -> poc.kaggle_worker.web.browser_store
-    poc.kaggle_worker.web.chat_api -> poc.kaggle_worker.web.chat_store
-    poc.kaggle_worker.web.connect_api -> poc.kaggle_worker.web.connect_store
-    poc.kaggle_worker.web.environments_api -> poc.kaggle_worker.web.environments_store
-    poc.kaggle_worker.web.knowledge_api -> poc.kaggle_worker.web.knowledge_store
-    poc.kaggle_worker.web.monitor_api -> poc.kaggle_worker.web.monitor_store
-    poc.kaggle_worker.web.overview_api -> poc.kaggle_worker.web.overview_store
-    poc.kaggle_worker.web.settings_api -> poc.kaggle_worker.web.settings_store
+    kite.web.bench_api -> kite.web.bench_store
+    kite.web.browser_api -> kite.web.browser_store
+    kite.web.chat_api -> kite.web.chat_store
+    kite.web.connect_api -> kite.web.connect_store
+    kite.web.environments_api -> kite.web.environments_store
+    kite.web.knowledge_api -> kite.web.knowledge_store
+    kite.web.monitor_api -> kite.web.monitor_store
+    kite.web.overview_api -> kite.web.overview_store
+    kite.web.settings_api -> kite.web.settings_store
 broken_contract_guidance =
     Mỗi trang có đúng một cặp router/store của mình. Router cần trạng thái của
     trang khác thì đọc qua store của mình hoặc qua helper dùng chung — không
@@ -209,16 +209,16 @@ name = store không import FastAPI
 type = forbidden
 allow_indirect_imports = True
 source_modules =
-    poc.kaggle_worker.web.bench_store
-    poc.kaggle_worker.web.browser_store
-    poc.kaggle_worker.web.chat_store
-    poc.kaggle_worker.web.connect_store
-    poc.kaggle_worker.web.environments_store
-    poc.kaggle_worker.web.knowledge_store
-    poc.kaggle_worker.web.monitor_store
-    poc.kaggle_worker.web.overview_store
-    poc.kaggle_worker.web.settings_store
-    poc.kaggle_worker.web.workers_store
+    kite.web.bench_store
+    kite.web.browser_store
+    kite.web.chat_store
+    kite.web.connect_store
+    kite.web.environments_store
+    kite.web.knowledge_store
+    kite.web.monitor_store
+    kite.web.overview_store
+    kite.web.settings_store
+    kite.web.workers_store
 forbidden_modules =
     fastapi
 broken_contract_guidance =

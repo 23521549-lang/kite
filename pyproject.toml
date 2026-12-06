@@ -68,11 +68,12 @@ ui = [
 ]
 
 [project.scripts]
-kite = "poc.kaggle_worker.cli:console_main"
-kite-worker = "poc.kaggle_worker.cli:console_main"
+kite = "kite.cli:console_main"
+kite-worker = "kite.cli:console_main"
 
 [tool.setuptools.packages.find]
-include = ["poc*"]
+where = ["src"]
+include = ["kite*"]
 namespaces = true
 
 # Ruff for the mistakes that are bugs, not style: pyflakes (F: unused or undefined names, a

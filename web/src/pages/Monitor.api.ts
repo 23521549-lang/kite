@@ -8,7 +8,7 @@
 //     bảng gộp chi phí/ngưỡng/cảnh báo + trần chi phí toàn hệ gộp trong
 //     trường `limits` (khối system + progress cùng hình dạng endpoint limits
 //     của trang Cài đặt — trang này không gọi endpoint đó riêng nữa,
-//     poc/kaggle_worker/web/monitor_api.py + web/system_limits.py)
+//     src/kite/web/monitor_api.py + web/system_limits.py)
 //   GET /api/monitor/services — 11 dịch vụ ĐÃ chuẩn hóa (status theo từ vựng
 //     FE, id 'kaggle-browser', last_error là chuỗi, uptime_seconds từ
 //     uptime_ms thô — số thật ở Postgres, null ở dịch vụ chưa có nguồn)

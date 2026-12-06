@@ -5,14 +5,14 @@
 //     chưa có worker (gateway mở Chromium rồi tới trang chủ Kaggle), trả về
 //     trạng thái; trang gọi ngay khi mount, rồi mới nối WebSocket (WS cần
 //     trình duyệt đã mở mới có token/màn hình). Route do lane V2-2 thêm vào
-//     poc/kaggle_worker/web/browser_api.py; FE code theo hợp đồng này.
+//     src/kite/web/browser_api.py; FE code theo hợp đồng này.
 //   GET /api/browser/status — trạng thái hiện tại (open/background/url/…);
 //     trang hỏi trước khi mở: đang mở thì để yên trang đang hiện, không
 //     điều hướng bất ngờ khỏi phiên đăng nhập đang dở.
 //   POST /api/workers/{id}/browser — mở notebook của worker Kaggle (mở Chromium
-//     phía gateway rồi đi tới trang sửa notebook); xem poc/kaggle_worker/web/app.py.
+//     phía gateway rồi đi tới trang sửa notebook); xem src/kite/web/app.py.
 //   WebSocket /api/browser/ws — khung hình JPEG + trạng thái của trình duyệt Kite,
-//     nhận lại chuột/bàn phím/điều hướng; xem poc/kaggle_worker/browser.py.
+//     nhận lại chuột/bàn phím/điều hướng; xem src/kite/browser.py.
 //     BE đóng WS bằng 4502 khi gateway không trả lời, 4503 khi gateway trả
 //     lời nhưng trình duyệt chưa khởi động, kèm lý do thật trong close
 //     reason. Client dùng chung dưới đây phân loại nguyên nhân mất kết nối
@@ -26,7 +26,7 @@
 // lane riêng bổ sung (FE không tự sửa BE):
 //   1. Tìm kiếm Google: resolveAddress() dưới đây biến từ khóa thành trang kết
 //      quả Google (site:kaggle.com …), nhưng allowed_url() trong
-//      poc/kaggle_worker/browser.py CHỈ cho kaggle.com và accounts.google.com —
+//      src/kite/browser.py CHỈ cho kaggle.com và accounts.google.com —
 //      www.google.com vẫn bị chặn (BE trả status.blocked và FE hiện đúng câu
 //      "Đã chặn trang ngoài kaggle.com: …"). Đây là QUYẾT ĐỊNH GIỮ HẸP của
 //      parent (wave 2): KHÔNG mở google.com; tìm kiếm Google trong demo chỉ là

@@ -1,6 +1,6 @@
 // Chat page API (web/src/pages/Chat.api.ts).
 //
-// Real back-end endpoints (read from poc/kaggle_worker/web/app.py,
+// Real back-end endpoints (read from src/kite/web/app.py,
 // web/schedules_api.py and web/secretary_api.py on 2026-11-29) are used
 // through the shared helpers in ../api (imported, never copied). Anything
 // the back end does NOT provide yet is declared here as a typed contract
@@ -27,7 +27,7 @@ import { translate, type DictKey } from '../i18n'
 export type { EnvironmentRow, ScheduleRow, SecretaryReport }
 
 // ---------------------------------------------------------------- lead agent (BE chuẩn, wave 2)
-// Contract BE lead-agent (poc/kaggle_worker/web/chat_api.py) làm chuẩn:
+// Contract BE lead-agent (src/kite/web/chat_api.py) làm chuẩn:
 // Agent trưởng = 1 worker, chọn theo tên worker, lưu trên máy chủ theo
 // session Kite. FE không còn contract lead-worker POST riêng.
 export type LeadAgent = {

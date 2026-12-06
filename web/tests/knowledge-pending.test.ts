@@ -19,7 +19,7 @@
 // text), tab switching keeping each tab's selection, pending/file deep
 // links opening the right tab with the selected row revealed, and
 // arrow-key tab navigation — is locked by the Playwright e2e in
-// tests/poc/kaggle_worker/test_knowledge_page_e2e.py (rewritten for the
+// tests/kite/test_knowledge_page_e2e.py (rewritten for the
 // 2-tab design by lane k1-test-e2e).
 
 import { describe, it } from 'node:test'

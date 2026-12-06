@@ -31,7 +31,7 @@ jobs:
         run: python -m pip install -e ".[test,web]" -c requirements.lock
 
       - name: Check bootstrap shell syntax
-        run: bash -n poc/kaggle_worker/bootstrap.sh
+        run: bash -n src/kite/bootstrap.sh
 
       # requirements.lock must still be what pyproject.toml resolves to (the same uv as `make lock`).
       - name: Lock file is current
@@ -55,7 +55,7 @@ jobs:
           lint-imports .importlinter
 
       - name: Run test suite
-        run: python -m pytest tests/poc/kaggle_worker -q -p no:cacheprovider
+        run: python -m pytest tests/kite -q -p no:cacheprovider
 
   # The web page type-checks and builds (Node.js from the same wheel as the ui extra and the image).
   web:
@@ -75,7 +75,7 @@ jobs:
           npm run build
 
   # The built page in a real browser (Playwright's Chromium): sign in, open every tab, fail on a JavaScript
-  # error. The back end is the test suite's fake one (tests/poc/kaggle_worker/test_web_pages.py).
+  # error. The back end is the test suite's fake one (tests/kite/test_web_pages.py).
   web-pages:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -97,7 +97,7 @@ jobs:
       - name: Open every tab
         env:
           KITE_WEB_PAGES: "1"
-        run: python -m pytest tests/poc/kaggle_worker/test_web_pages.py -q -p no:cacheprovider
+        run: python -m pytest tests/kite/test_web_pages.py -q -p no:cacheprovider
 
   # The deployment files: Compose config, shell scripts, Terraform.
   deploy:

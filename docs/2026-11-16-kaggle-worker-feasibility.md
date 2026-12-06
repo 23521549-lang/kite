@@ -29,13 +29,13 @@ This is the first implementation plan only: the critical Kaggle worker feasibili
 
 ## Proposed file structure
 
-- `poc/kaggle_worker/README.md` — exact manual setup, launch, status, stop, and cleanup steps for the throwaway prototype.
-- `poc/kaggle_worker/kernel-metadata.json` — Kaggle notebook/script metadata; no credentials.
-- `poc/kaggle_worker/worker.py` — minimal Qwen load/inference probe and task-loop experiment.
-- `poc/kaggle_worker/protocol.py` — provider-neutral worker lifecycle types used by the probe.
-- `poc/kaggle_worker/controller.py` — on-demand lifecycle orchestration, idle stop, and state transitions.
-- `tests/poc/kaggle_worker/test_controller.py` — fake-provider lifecycle and failure/recovery tests; never contacts Kaggle.
-- `tests/poc/kaggle_worker/test_checkpoint.py` — checkpoint serialization and recovery tests; never contacts Kaggle.
+- `src/kite/README.md` — exact manual setup, launch, status, stop, and cleanup steps for the throwaway prototype.
+- `src/kite/kernel-metadata.json` — Kaggle notebook/script metadata; no credentials.
+- `src/kite/worker.py` — minimal Qwen load/inference probe and task-loop experiment.
+- `src/kite/protocol.py` — provider-neutral worker lifecycle types used by the probe.
+- `src/kite/controller.py` — on-demand lifecycle orchestration, idle stop, and state transitions.
+- `tests/kite/test_controller.py` — fake-provider lifecycle and failure/recovery tests; never contacts Kaggle.
+- `tests/kite/test_checkpoint.py` — checkpoint serialization and recovery tests; never contacts Kaggle.
 - `docs/architecture/kaggle-worker-feasibility.md` — measured result, capability matrix, quota observations, and go/no-go decision.
 
 Credentials are supplied at runtime through the Kaggle credential mechanism on the AWS host and Kaggle Secrets where required. The probe must redact credential-bearing environment values and command output.
@@ -61,9 +61,9 @@ Credentials are supplied at runtime through the Kaggle credential mechanism on t
 ### Task 2: Define and test the provider-neutral lifecycle controller
 
 **Files:**
-- Create: `poc/kaggle_worker/protocol.py`
-- Create: `poc/kaggle_worker/controller.py`
-- Create: `tests/poc/kaggle_worker/test_controller.py`
+- Create: `src/kite/protocol.py`
+- Create: `src/kite/controller.py`
+- Create: `tests/kite/test_controller.py`
 
 **Interfaces:**
 - `WorkerProvider.start(task_id: str) -> str` returns a provider session ID.
@@ -77,14 +77,14 @@ Credentials are supplied at runtime through the Kaggle credential mechanism on t
 - [x] **Step 2: Add failing tests for session reuse and stop behavior.** Assert two requests in one active task use one session; `pause`, completion, cancellation, and idle timeout call `stop` exactly once or safely retry it.
 - [x] **Step 3: Add failing tests for startup timeout and worker failure.** Assert a timed-out/failed worker returns a resumable error and does not lose the task ID or checkpoint reference.
 - [x] **Step 4: Implement the minimal state machine and fake provider.** Keep provider I/O out of controller state logic so later Kaggle API changes do not alter CLI behavior.
-- [x] **Step 5: Run only the focused local tests.** Run `python -m pytest tests/poc/kaggle_worker/test_controller.py -q`; expected result: all fake-provider lifecycle tests pass without network access or Kaggle credentials.
+- [x] **Step 5: Run only the focused local tests.** Run `python -m pytest tests/kite/test_controller.py -q`; expected result: all fake-provider lifecycle tests pass without network access or Kaggle credentials.
 
 ### Task 3: Test checkpoint persistence and recovery across a worker replacement
 
 **Files:**
-- Create: `poc/kaggle_worker/checkpoint.py`
-- Create: `tests/poc/kaggle_worker/test_checkpoint.py`
-- Modify: `poc/kaggle_worker/controller.py`
+- Create: `src/kite/checkpoint.py`
+- Create: `tests/kite/test_checkpoint.py`
+- Modify: `src/kite/controller.py`
 
 **Interfaces:**
 - `TaskCheckpoint` records task ID, task contract, plan, completed and pending steps, repo path, branch, Git HEAD, changed-file list, last tool result, model/provider ID, and timestamp.
@@ -96,16 +96,16 @@ Credentials are supplied at runtime through the Kaggle credential mechanism on t
 - [x] **Step 2: Add failing tests for invalid/stale checkpoint state.** Reject malformed schema and report repository HEAD mismatch without overwriting repository files.
 - [x] **Step 3: Implement the checkpoint model and atomic persistence.** Use a versioned JSON schema and write-then-rename in the same filesystem.
 - [x] **Step 4: Add a worker replacement test.** Stop fake worker A, instantiate a fresh controller, load the saved checkpoint, start worker B, and verify the resumed request includes task state but no dependency on A's in-memory context.
-- [x] **Step 5: Run the focused checkpoint/controller tests.** Run `python -m pytest tests/poc/kaggle_worker/test_checkpoint.py tests/poc/kaggle_worker/test_controller.py -q`; expected result: all local tests pass.
+- [x] **Step 5: Run the focused checkpoint/controller tests.** Run `python -m pytest tests/kite/test_checkpoint.py tests/kite/test_controller.py -q`; expected result: all local tests pass.
 
 ### Task 4: Build the Kaggle Qwen inference probe using the verified interface
 
 **Files:**
-- Create: `poc/kaggle_worker/kernel-metadata.json`
-- Create: `poc/kaggle_worker/worker.py`
-- Create: `poc/kaggle_worker/README.md`
-- Modify: `poc/kaggle_worker/protocol.py`
-- Create or modify: `poc/kaggle_worker/kaggle_provider.py` only if Task 1 verified an official request/response mechanism.
+- Create: `src/kite/kernel-metadata.json`
+- Create: `src/kite/worker.py`
+- Create: `src/kite/README.md`
+- Modify: `src/kite/protocol.py`
+- Create or modify: `src/kite/kaggle_provider.py` only if Task 1 verified an official request/response mechanism.
 
 **Interfaces:**
 - `KaggleWorkerProvider.start(task_id: str) -> str`
@@ -217,6 +217,6 @@ Created `docs/architecture/kaggle-worker-feasibility.md` with a capability matri
 
 ## Local provider prototype update (2026-11-16)
 
-Implemented the fake-provider controller and versioned durable checkpoint path. Controller tests cover lazy start/reuse, serialized requests, timeout/failure cleanup, pause-before-stop, and idle stopping. Checkpoint tests cover typed round-trip, strict schema/version validation (including rejecting boolean schema version), invalid list items, stale Git HEAD rejection without touching files, atomic replacement failure preserving the last valid checkpoint, and recovery by stopping fake provider A, creating a fresh controller with provider B, and resuming from the saved task state without persisting a Kaggle session ID. Focused command pytest -q tests/poc/kaggle_worker/test_checkpoint.py tests/poc/kaggle_worker/test_controller.py passed **18 tests**. This validates local orchestration behavior only; no Kaggle provider adapter or AWS-to-Kaggle interactive invocation was tested.
+Implemented the fake-provider controller and versioned durable checkpoint path. Controller tests cover lazy start/reuse, serialized requests, timeout/failure cleanup, pause-before-stop, and idle stopping. Checkpoint tests cover typed round-trip, strict schema/version validation (including rejecting boolean schema version), invalid list items, stale Git HEAD rejection without touching files, atomic replacement failure preserving the last valid checkpoint, and recovery by stopping fake provider A, creating a fresh controller with provider B, and resuming from the saved task state without persisting a Kaggle session ID. Focused command pytest -q tests/kite/test_checkpoint.py tests/kite/test_controller.py passed **18 tests**. This validates local orchestration behavior only; no Kaggle provider adapter or AWS-to-Kaggle interactive invocation was tested.
 
 

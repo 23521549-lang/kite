@@ -1,6 +1,6 @@
 // Connect page API (trang Connect, UI rebuild).
 //
-// Endpoint thật Gói 5 (đã có trong BE `poc/kaggle_worker/web/connect.py`,
+// Endpoint thật Gói 5 (đã có trong BE `src/kite/web/connect.py`,
 // mount ở app.py):
 //   GET  /api/connect/inventory
 //   POST /api/connect/mcp | /api/connect/skills            (tạo, mặc định tắt)
@@ -11,7 +11,7 @@
 //   DELETE /api/connect/{mcp|skills}/{id}
 //   GET  /api/connect/platforms                            (chỉ đọc, 4 mục cố định)
 //
-// Endpoint mở rộng (`poc/kaggle_worker/web/connect_api.py`, đã mount vào
+// Endpoint mở rộng (`src/kite/web/connect_api.py`, đã mount vào
 // app.py ở wave tích hợp, trước route catch-all):
 //   PUT  /api/connect/mcp/{id}          {name?, kind?, config?, auth_secret?}
 //        (config GỘP với config cũ; đổi mã chạy thì BE tự vô hiệu lần quét

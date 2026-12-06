@@ -25,7 +25,7 @@ import {
 import './Monitor.css'
 
 // Cạnh dự phòng khi BE chưa trả cạnh (9.7): BẢN SAO NGUYÊN VĂN 18 cạnh có
-// hướng của BE (poc/kaggle_worker/web/monitor_api.py: EDGES, chỉ đổi id
+// hướng của BE (src/kite/web/monitor_api.py: EDGES, chỉ đổi id
 // 'kaggle_browser' → 'kaggle-browser' như normalizeMonitorPage) — KHÔNG tự
 // bịa thêm cạnh nào. BE trả về thì dùng cạnh BE; BE chưa trả (endpoint chưa
 // có / trả rỗng) thì dùng danh sách này để bản đồ không bao giờ mất hết cạnh.

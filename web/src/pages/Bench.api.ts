@@ -1,6 +1,6 @@
 // Bench — API riêng của trang Bench (không sửa web/src/api.ts).
 //
-// Endpoint BE thật — router mới poc/kaggle_worker/web/bench_api.py
+// Endpoint BE thật — router mới src/kite/web/bench_api.py
 // (ĐÃ mount vào app.py ở wave tích hợp: include_router(create_bench_router)
 // trong create_app, trước catch-all /{path:path}):
 //   GET  /api/bench/sets               -> { sets: BenchSet[] }
@@ -43,7 +43,7 @@
 // tên endpoint thiếu thay vì chạy chui rồi gán nhãn sai.
 //
 // Quy ước điểm (chuẩn thống nhất v2, Thuận duyệt 02/12/2026;
-// poc/kaggle_worker/bench_criteria.py):
+// src/kite/bench_criteria.py):
 //   * Mỗi task gắn đúng 1 trục chính lúc nhập/tạo; điểm trục = tỉ lệ task
 //     đạt của trục đó. Trục có <3 task (axes_status insufficient/no_tasks)
 //     là "chưa đủ dữ liệu" — điểm null, không hiện 0 hay số giả.

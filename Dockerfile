@@ -123,7 +123,7 @@ RUN if [ "$BROWSER" = 1 ]; then \
 COPY . /opt/kite
 COPY --from=ui /src/web/dist /opt/kite/web/dist
 RUN .venv/bin/pip install --no-cache-dir --no-deps -e /opt/kite \
- && .venv/bin/python -m compileall -q /opt/kite/poc \
+ && .venv/bin/python -m compileall -q /opt/kite/src \
  && chmod -R a+rX /opt/kite \
  && if [ -d /opt/ms-playwright ]; then chmod -R a+rX /opt/ms-playwright; fi
 

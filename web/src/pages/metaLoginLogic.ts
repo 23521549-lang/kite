@@ -3,7 +3,7 @@
 // KnowledgePending.ts). Hook useMetaLogin.ts bọc logic này với fetch +
 // hẹn giờ; MetaGuideBox trong WorkerForm.tsx chỉ hiển thị.
 //
-// Contract máy chủ (poc/kaggle_worker/web/workers_api.py + muse_sidecar.py):
+// Contract máy chủ (src/kite/web/workers_api.py + muse_sidecar.py):
 //   POST /api/workers/muse/login        → 202 {state, login_url, user_code, detail?}
 //                                          (lũy đẳng: lượt đang chạy thì trả lượt đó)
 //   GET  /api/workers/muse/login        → {state, login_url, user_code, detail?}

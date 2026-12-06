@@ -1,7 +1,7 @@
 .PHONY: bootstrap doctor bootstrap-infra lock
 
 bootstrap:
-	bash poc/kaggle_worker/bootstrap.sh
+	bash src/kite/bootstrap.sh
 
 doctor:
 	./.venv/bin/kite --config "$${KITE_DATA_DIR:-/var/lib/kite}/kite/config.yaml" doctor
