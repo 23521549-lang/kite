@@ -853,7 +853,9 @@ def test_d2_parallel_threads_same_code_only_one_applies(tmp_path):
     assert git_out(repo, "rev-parse", "HEAD") == live["head"]
     assert confirmation_record(live, apply_code)["used"] is True
     loser = next(detail for kind, detail in results if kind == "refused")
-    assert loser.startswith("KiteToolError"), loser                # a clean refusal, never a bare 500-path error
+    # a clean refusal, never a bare 500-path error; ApplyConflictError (a KiteToolError) when the
+    # loser's git apply runs after the winner already wrote the file
+    assert loser.startswith(("KiteToolError", "ApplyConflictError")), loser
 
 
 

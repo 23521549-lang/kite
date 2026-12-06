@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from poc.kaggle_worker.journal import Journal
+from poc.kaggle_worker.journal import Journal, iso
 from poc.kaggle_worker.relay import RelaySpec, SpendLedger
 from poc.kaggle_worker.spend_ledger import SpendStore
 from poc.kaggle_worker.web import monitor as monitor_mod
@@ -259,7 +259,7 @@ def test_record_health_replay_is_ignored_not_duplicated(store):
     assert store.record_health("gateway", ok=False, latency_ms=999.0, ts=NOW) is False
     history = store.health_history("gateway")
     assert len(history) == 1 and history[0]["ok"] is True and history[0]["latency_ms"] == 42.0
-    assert history[0]["at"].startswith("2026-11-23")
+    assert history[0]["at"] == iso(NOW)  # local time, as journal.iso writes it
 
 
 def test_health_history_since_and_limit_keep_newest(store):
@@ -382,7 +382,7 @@ def test_record_alert_and_filters(store):
                                value=85.0, threshold=80.0,
                                message="Worker openrouter: chi phí ngày 85.0% đã vượt ngưỡng 80.0%.",
                                ts=NOW)
-    assert first is not None and first["at"].startswith("2026-11-23")
+    assert first is not None and first["at"] == iso(NOW)  # local time, as journal.iso writes it
     assert first["worker_id"] == "openrouter" and first["service"] is None
     assert first["level"] == "warning" and first["value"] == 85.0
     # Same firing replayed: ignored, not a second row.

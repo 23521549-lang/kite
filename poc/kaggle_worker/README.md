@@ -24,7 +24,7 @@ python -m poc.kaggle_worker.cli task cancel <task-id>
 
 Operator config is schema-versioned YAML or JSON. `kite provider validate` validates references without resolving secret values; `kite provider refresh` reports providers as unknown until a live adapter is registered, never starts provider workloads, and never enables one. `kite setup --secret-name <NAME>` captures one local value without echoing it and writes a `file:` reference under the config directory with mode `0600`. `kite doctor` checks that Kite really works on this machine (systemd services, gateway and connected workers or their autostart state, Temporal reachable, Kite's ports not listening on public addresses, Docker with the sandbox image and internal network, secret files present and 0600, free disk, graphify, OpenCode, the Kaggle CLI when autostart is on) and prints the command to run for each problem; `--json` for scripts, exit code 1 when something fails. Temporal workflow commands are `kite workflow start|status|pause|resume|cancel`; start takes the pinned task inputs and the other actions accept a workflow ID. Set `--config <path>` before the command to select a config file.
 
-The `kaggle` adapter is a disabled config stub. Validation and refresh do not invoke Kaggle. `kite provider enable` intentionally fails until an actual adapter implementation and its policy/interaction review are installed; entering a token alone does not make Kaggle execution available.
+The `kaggle` provider adapter is validation-only: `kite provider enable` refuses it. Kaggle runs as a pull worker instead (`kite worker add`, then the notebook or autostart), with its token and quota kept per worker.
 
 `task add` only queues a pinned task. `task prepare` checks that the source repo is clean and at the pinned HEAD, creates a sibling Git worktree on the task branch, and writes an initial checkpoint beside the SQLite state. Repeating it resumes the matching workspace even if the original checkout later advances. It does not register or start a model provider. To validate a result file and print a review bundle:
 
@@ -46,10 +46,10 @@ Tests use fake clocks, fake providers, and temporary local SQLite/checkpoint fil
 
 ## Ubuntu EC2 bootstrap
 
-Use a fresh Ubuntu 22.04/24.04 EC2 host. Attach/mount persistent EBS storage at `/var/lib/kite` (or set `KITE_DATA_DIR` to its mount path) with at least 20 GiB free. Configure Git access to the private repository before cloning. The bootstrap installs missing system prerequisites, Docker Engine/Compose from Docker's official apt repository, uv with Python 3.12, the project dependencies from `requirements.txt`, OpenCode, and the pinned Harness² checkout. No AWS resources or permissions are changed by this repository.
+Use a fresh Ubuntu 22.04/24.04 EC2 host. Attach/mount persistent EBS storage at `/var/lib/kite` (or set `KITE_DATA_DIR` to its mount path) with at least 20 GiB free. The repository is public, so cloning needs no Git credentials. The bootstrap installs missing system prerequisites, Docker Engine/Compose from Docker's official apt repository, uv with Python 3.12, the project dependencies from `requirements.txt`, OpenCode, and the pinned Harness² checkout. No AWS resources or permissions are changed by this repository.
 
 ```sh
-git clone https://github.com/<OWNER>/<PRIVATE_REPOSITORY>.git kite-coding-agent
+git clone https://github.com/23521549-lang/kite.git kite-coding-agent
 cd kite-coding-agent
 KITE_DATA_DIR=/var/lib/kite bash poc/kaggle_worker/bootstrap.sh
 ./.venv/bin/kite --config /var/lib/kite/kite/config.yaml setup
@@ -66,7 +66,7 @@ When a local credential is ready, capture it without terminal echo and keep the 
 ./.venv/bin/kite --config /var/lib/kite/kite/config.yaml setup --secret-name KAGGLE_TOKEN
 ```
 
-This only stores the value locally with mode `0600`; it does not configure or enable Kaggle. Kaggle remains a validation-only schema stub until the supported notebook request/response, cancellation, quota and credentials path is implemented and reviewed. `provider validate` checks the schema and registered adapter metadata; `provider refresh` invokes only registered adapters named in config and reports unregistered adapters as unknown; `provider enable` requires a registered live implementation. New adapter IDs can be registered in code without changing the config/task schema. After an adapter package is installed and configured, use:
+This only stores the value locally with mode `0600`; it does not configure or enable Kaggle. The `kaggle` provider adapter stays validation-only (`provider enable` refuses it); Kaggle runs as a pull worker instead (`kite worker add`, then the notebook or autostart). `provider validate` checks the schema and registered adapter metadata; `provider refresh` invokes only registered adapters named in config and reports unregistered adapters as unknown; `provider enable` requires a registered live implementation. New adapter IDs can be registered in code without changing the config/task schema. After an adapter package is installed and configured, use:
 
 ```sh
 ./.venv/bin/kite --config /var/lib/kite/kite/config.yaml provider validate
