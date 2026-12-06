@@ -13,9 +13,10 @@
 //
 // Endpoint mở rộng (`poc/kaggle_worker/web/connect_api.py`, đã mount vào
 // app.py ở wave tích hợp, trước route catch-all):
-//   PUT  /api/connect/mcp/{id}          {name?, config?, auth_secret?}
+//   PUT  /api/connect/mcp/{id}          {name?, kind?, config?, auth_secret?}
 //        (config GỘP với config cũ; đổi mã chạy thì BE tự vô hiệu lần quét
-//        cũ: last_scan=None, enabled=False)
+//        cũ: last_scan=None, enabled=False; `kind` đổi loại tại chỗ theo
+//        cùng cơ chế đặt lại quét đó)
 //   PUT  /api/connect/skills/{id}       {name?, path?, scanner?} (như trên)
 //   GET  /api/connect/mcp/{id} | /skills/{id}
 //   POST /api/connect/skills/upload     multipart, chỉ field `file` (.md/.zip);
@@ -45,6 +46,7 @@ import {
   ApiError,
   createConnectMcp,
   createConnectSkill,
+  defaultMcpServerCommand,
   del,
   deleteConnectMcp,
   deleteConnectSkill,
@@ -57,6 +59,7 @@ import {
   getConnectMcpScan,
   getConnectPlatforms,
   getConnectSkillScan,
+  invalidateApiCache,
   mcpCreatePayload,
   post,
   put,
@@ -114,11 +117,8 @@ export function isMissingEndpointError(e: unknown): boolean {
 // endpoint tiến độ từng bước. 3 bước dưới đây là tiến độ hiển thị phía client
 // trong lúc chờ POST /scan trả về - không phải 3 lần quét riêng.
 export type ScanStepId = 'read' | 'vuln' | 'lock'
-export const SCAN_STEPS: { id: ScanStepId; label: string }[] = [
-  { id: 'read', label: 'Đọc mã nguồn và cấu hình' },
-  { id: 'vuln', label: 'Quét lỗ hổng đã biết' },
-  { id: 'lock', label: 'Kiểm tra lock và tính toàn vẹn' },
-]
+// Nhãn bước nằm ở từ điển i18n (connect.scan.step.*) — file này chỉ giữ id.
+export const SCAN_STEPS: { id: ScanStepId }[] = [{ id: 'read' }, { id: 'vuln' }, { id: 'lock' }]
 
 // ------------------------------------------------------------------ skill file
 export type SkillFileMeta = { name: string; description: string; version: string }
@@ -177,6 +177,14 @@ export function formatEnvVars(env: Record<string, string> | undefined): string {
     .join('\n')
 }
 
+/** F1: tên key env thành các dòng `KEY=` (giá trị để trống) cho modal Sửa —
+ * giá trị env là secret niêm phong, BE không bao giờ trả về nên FE không
+ * điền sẵn giá trị được; ô trống = giữ nguyên (xem `updateConnectMcp`). */
+export function formatEnvKeys(keys: readonly string[] | undefined | null): string {
+  if (!keys) return ''
+  return keys.map((k) => `${k}=`).join('\n')
+}
+
 // ------------------------------------------------------- MCP create with env
 // BE lưu nguyên `config` gửi lên (chỉ kiểm tra `config.command` là danh sách
 // lệnh); `config.env` được lưu theo cùng config đó nhưng runtime stdio hiện
@@ -216,19 +224,181 @@ export async function uploadConnectSkill(file: File): Promise<SkillUploadResult>
         : `HTTP ${res.status}`
     throw new ApiError(res.status, msg, data)
   }
+  // Tải lên đi qua fetch thô (ngoài api()) nên tự vô hiệu cache Connect để
+  // lần reload() ngay sau đó thấy skill mới.
+  invalidateApiCache('/api/connect/')
   return data as SkillUploadResult
 }
 
 // ------------------------------------------------------------------- update
 // BE lane: PUT /api/connect/mcp/{id} {name?, config?, auth_secret?} và
 // PUT /api/connect/skills/{id} {name?, path?, scanner?}. Config MCP được GỘP
-// với config cũ nên FE gửi đủ config (kể cả env, kể cả env rỗng để xóa biến
-// đã bỏ). Đổi mã chạy thì BE tự vô hiệu lần quét cũ (last_scan=None,
-// enabled=False) nên FE quyết định quét lại từ last_scan trả về.
+// với config cũ nên FE gửi đủ config (kể cả env; path mã nguồn gửi tường
+// minh kể cả "" để gỡ — xem mcpUpdateConfig). Đổi mã chạy thì BE tự vô
+// hiệu lần quét cũ (last_scan=None, enabled=False) nên FE quyết định quét
+// lại từ last_scan trả về.
+// F1 — env là secret niêm phong như auth header: BE chỉ trả tên key
+// (`env_keys`), không bao giờ trả giá trị; modal Sửa vì thế chỉ hiện `KEY=`
+// với ô giá trị trống. PUT gộp `config.env` lên env cũ: dòng có giá trị mới
+// thì thay, dòng để trống hoặc key không có trong dict thì GIỮ NGUYÊN giá
+// trị cũ (xóa dòng không gỡ biến). Muốn gỡ hẳn một biến thì xóa MCP rồi
+// tạo lại. Sửa env riêng không vô hiệu lần quét cũ.
 // Fallback khi BE trả 404/405 (router mở rộng chưa có ở bản triển khai cũ):
 // tạo mới -> quét mới -> xóa cũ.
-export type McpUpdateBody = McpCreateFullBody
+export type McpUpdateBody = McpCreateFullBody & {
+  /** Kind gửi tường minh trong PUT để đổi loại tại chỗ (BE đặt lại quét
+   * + tắt mục khi kind đổi). Mục `local` cũ giữ nguyên 'local' — gửi
+   * 'source' thay nó cũng tính là đổi kind và bắt quét lại oan. Vắng mặt
+   * = không gửi kind, BE giữ kind cũ. */
+  put_kind?: 'local' | 'source' | 'package' | 'remote'
+}
 export type SkillUpdateBody = SkillCreateBody
+
+// ------------------------------------------------- nhận diện lệnh npx/uvx
+// MCP chạy bằng `npx`/`uvx` là gói tải từ registry, không phải mã nguồn
+// trên đĩa: khai dạng Local thì quét luôn fail `source-missing` vì không
+// có thư mục mã nguồn. Form dùng các hàm dưới để gợi ý chuyển sang loại
+// Package và điền sẵn gói/phiên bản/tham số tách được từ lệnh. Luật tên
+// gói + phiên bản ghim tuyệt đối khớp `validate_package_spec` phía BE;
+// lệnh không ghim version thì version để trống — chủ tự điền, gợi ý
+// không tự bịa version.
+export type ParsedPackageCommand = {
+  ecosystem: 'npm' | 'pypi'
+  runner: 'npx' | 'uvx'
+  packageName: string
+  /** Phiên bản ghim tuyệt đối tách được từ lệnh; '' khi lệnh không ghim. */
+  version: string
+  /** Tham số còn lại sau tên gói (vd thư mục cho phép). */
+  args: string[]
+}
+
+const EXACT_VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/
+const NPM_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/
+const PYPI_NAME_RE = /^([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$/
+
+export function isExactPackageVersion(version: string): boolean {
+  return EXACT_VERSION_RE.test(version)
+}
+
+export function isValidPackageName(ecosystem: 'npm' | 'pypi', name: string): boolean {
+  return ecosystem === 'npm' ? NPM_NAME_RE.test(name) : PYPI_NAME_RE.test(name)
+}
+
+function parseNpmSpec(spec: string): { name: string; version: string } {
+  const at = spec.startsWith('@') ? spec.indexOf('@', 1) : spec.indexOf('@')
+  if (at <= 0) return { name: spec, version: '' }
+  const version = spec.slice(at + 1)
+  return { name: spec.slice(0, at), version: isExactPackageVersion(version) ? version : '' }
+}
+
+function parsePypiSpec(spec: string): { name: string; version: string } {
+  const eq = spec.indexOf('==')
+  const namePart = (eq >= 0 ? spec.slice(0, eq) : spec.split(/[<>=!~]/)[0] ?? '').split('[')[0] ?? ''
+  const version = eq >= 0 ? spec.slice(eq + 2).trim() : ''
+  return { name: namePart, version: isExactPackageVersion(version) ? version : '' }
+}
+
+/** Tách một lệnh chạy thành gói npm/PyPI khi lệnh bắt đầu bằng npx/uvx.
+ * `tokens` là toàn bộ token của lệnh (lệnh chạy + tham số đã tách dòng ở
+ * form gộp lại). Trả null khi không phải lệnh gói hoặc tên gói không hợp
+ * lệ — form khi đó không hiện gợi ý. */
+export function parsePackageCommand(tokens: string[]): ParsedPackageCommand | null {
+  const parts = tokens.map((t) => t.trim()).filter(Boolean)
+  if (parts.length < 2) return null
+  const runner = (parts[0]?.split(/[\\/]/).pop() ?? '').replace(/\.cmd$/i, '').toLowerCase()
+  if (runner !== 'npx' && runner !== 'uvx') return null
+  const rest = parts.slice(1)
+  let spec: string | null = null
+  // Spec đến qua cờ gói (--from/-p/--package): token không-cờ ngay sau
+  // spec là lệnh entry chạy từ gói, không phải tham số của server.
+  let specViaFlag = false
+  const tail: string[] = []
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i] as string
+    if (spec !== null) {
+      tail.push(tok)
+      continue
+    }
+    if (runner === 'npx') {
+      if (tok === '-c' || tok === '--call') return null
+      if (tok === '-p' || tok === '--package') {
+        spec = rest[i + 1] ?? null
+        if (spec === null) return null
+        specViaFlag = true
+        i += 1
+        continue
+      }
+      if (tok.startsWith('--package=')) {
+        spec = tok.slice('--package='.length)
+        specViaFlag = true
+        continue
+      }
+    } else {
+      if (tok === '--from') {
+        spec = rest[i + 1] ?? null
+        if (spec === null) return null
+        specViaFlag = true
+        i += 1
+        continue
+      }
+      if (tok.startsWith('--from=')) {
+        spec = tok.slice('--from='.length)
+        specViaFlag = true
+        continue
+      }
+      // Cờ uvx có giá trị đi kèm: bỏ qua cả giá trị để không đọc nhầm
+      // thành tên gói.
+      if (['--with', '--python', '-p', '--index', '--index-url', '--extra-index-url', '--find-links', '--constraint', '--requirements'].includes(tok)) {
+        i += 1
+        continue
+      }
+    }
+    if (tok.startsWith('-')) continue
+    spec = tok
+  }
+  if (!spec) return null
+  const ecosystem = runner === 'npx' ? 'npm' : 'pypi'
+  // Extras PyPI (pkg[extra]==ver) không mang sang được form Package —
+  // gợi ý sẽ lặng lẽ rơi extras nên không gợi ý (chủ điền tay).
+  if (ecosystem === 'pypi' && spec.includes('[')) return null
+  const { name, version } = ecosystem === 'npm' ? parseNpmSpec(spec) : parsePypiSpec(spec)
+  if (!isValidPackageName(ecosystem, name)) return null
+  let args = tail
+  if (specViaFlag && tail.length > 0 && !(tail[0] as string).startsWith('-')) {
+    // Tách token entry khỏi args: lệnh mặc định của form Package
+    // (uvx <gói>==<ver> / npx -y <gói>@<ver>) đã chạy entry mặc định của
+    // gói, nên entry trùng entry mặc định thì bỏ khỏi args. Entry khác
+    // entry mặc định thì form không biểu diễn được — không gợi ý sai,
+    // chủ chuyển tay (cùng stance với lệnh nhiều cờ phức tạp).
+    const entry = tail[0] as string
+    const isDefaultEntry = ecosystem === 'pypi'
+      ? entry.toLowerCase().replace(/[-_.]+/g, '-') === name.toLowerCase().replace(/[-_.]+/g, '-')
+      : entry === name || entry === (name.startsWith('@') ? name.split('/')[1] : name)
+    if (!isDefaultEntry) return null
+    args = tail.slice(1)
+  }
+  return { ecosystem, runner, packageName: name, version, args }
+}
+
+/** Tham số của server đã lưu trong `config.server_command` (lệnh mặc
+ * định + tham số): cắt bỏ phần lệnh chạy gói ở đầu, phần còn lại là
+ * tham số để điền sẵn form Sửa. */
+export function packageArgsFromServerCommand(
+  ecosystem: 'npm' | 'pypi',
+  packageName: string,
+  version: string,
+  serverCommand: string[] | null | undefined,
+): string[] {
+  if (!serverCommand || serverCommand.length === 0) return []
+  // Parse trước: dạng --from/-p có token entry sau spec mà cắt theo
+  // specToken sẽ để entry lọt vào args của form Sửa.
+  const parsed = parsePackageCommand(serverCommand)
+  if (parsed && parsed.packageName === packageName) return parsed.args
+  const specToken = ecosystem === 'npm' ? `${packageName}@${version}` : `${packageName}==${version}`
+  const at = serverCommand.indexOf(specToken)
+  if (at >= 0) return serverCommand.slice(at + 1)
+  return parsed?.args ?? []
+}
 
 function missingEndpoint(e: unknown): boolean {
   return isMissingEndpointError(e)
@@ -236,7 +406,20 @@ function missingEndpoint(e: unknown): boolean {
 
 function mcpUpdateConfig(body: McpUpdateBody): Record<string, unknown> {
   const config = { ...mcpCreatePayload(body).config }
-  if (body.kind === 'source') config.env = body.env ?? {}
+  if (body.kind === 'source' || body.kind === 'package') config.env = body.env ?? {}
+  // F2: PUT gộp config với config cũ nên vắng key `path` là BE giữ path cũ
+  // (và kiểm lại is_dir). Caller khai tường minh thì gửi nguyên văn, kể cả
+  // "" để gỡ path; không khai (undefined) thì không đụng.
+  if (body.kind === 'source' && body.source_path !== undefined) config.path = body.source_path
+  if (body.kind === 'package') {
+    // PUT gộp config: `server_command` cũ (gói/version cũ) còn dính nếu
+    // không ghi đè. Luôn gửi lệnh mặc định + tham số hiện tại để lần quét
+    // sau chạy đúng gói/version/tham số mới, kể cả khi tham số đã xóa hết.
+    config.server_command = [
+      ...defaultMcpServerCommand(body.ecosystem ?? 'npm', body.package_name ?? '', body.version ?? ''),
+      ...(body.args ?? []),
+    ]
+  }
   return config
 }
 
@@ -248,6 +431,9 @@ export async function updateConnectMcp(
     const payload = mcpCreatePayload(body)
     const item = await put<ConnectMcpItem>(`/api/connect/mcp/${encodeURIComponent(id)}`, {
       name: body.name,
+      // Đổi loại tại chỗ: BE validate theo kind đích, đặt lại quét và tắt
+      // mục cho tới khi quét đạt. Vắng `put_kind` thì không gửi kind.
+      ...(body.put_kind ? { kind: body.put_kind } : {}),
       config: mcpUpdateConfig(body),
       ...(payload.auth_secret ? { auth_secret: payload.auth_secret } : {}),
     })
@@ -368,9 +554,21 @@ const CATALOGUE_PLATFORM_IDS = new Set(['github', 'ntfy', 'drive', 'docs'])
  * GET /platforms/custom theo đúng id, không đẩy trùng mục. Khi router mở
  * rộng chưa có ở bản triển khai cũ, danh sách custom 404 nên chỉ trả
  * catalogue; cờ bật/tắt và lần kiểm gần nhất cũng chỉ có khi router mới đã
- * mount (GET /platforms/{id} gộp phần đã lưu). */
-export async function getConnectPlatformsView(): Promise<ConnectPlatformView[]> {
-  const inv = await getConnectInventory()
+ * mount (GET /platforms/{id} gộp phần đã lưu).
+ *
+ * Song song hóa (Việc 8, lane perf-fe): inventory + danh sách custom gọi
+ * cùng lúc, chi tiết các platform catalogue gọi song song — trước đây là
+ * chuỗi 5 hop nối tiếp (inventory -> custom -> 4 lần GET từng platform).
+ * `inventory` truyền vào từ trang để một lượt mở trang chỉ gọi inventory
+ * đúng một lần. */
+export async function getConnectPlatformsView(inventory?: ConnectInventory): Promise<ConnectPlatformView[]> {
+  const [inv, customs] = await Promise.all([
+    inventory ? Promise.resolve(inventory) : getConnectInventory(),
+    getConnectPlatformsCustom().catch((e: unknown) => {
+      if (isMissingEndpointError(e)) return null
+      throw e
+    }),
+  ])
   const views: ConnectPlatformView[] = inv.platforms.map((p) => ({
     id: p.id,
     name: p.name,
@@ -380,8 +578,7 @@ export async function getConnectPlatformsView(): Promise<ConnectPlatformView[]> 
     enabled: false,
     detail: p.detail ?? null,
   }))
-  try {
-    const customs = await getConnectPlatformsCustom()
+  if (customs) {
     for (const c of customs) {
       const existing = views.find((v) => v.id === c.id)
       if (existing) {
@@ -402,19 +599,20 @@ export async function getConnectPlatformsView(): Promise<ConnectPlatformView[]> 
         lastCheck: c.last_check ?? null,
       })
     }
-    for (const v of views) {
-      if (v.source !== 'catalogue') continue
-      try {
-        const full = await getConnectPlatform(v.id)
-        v.enabled = (full as ConnectPlatformCustom).enabled ?? false
-        v.lastCheck = (full as ConnectPlatformCustom).last_check ?? null
-        v.apiUrl = (full as ConnectPlatformCustom).config?.api_url ?? null
-      } catch {
-        // Router mới chưa có ở bản triển khai cũ: giữ cờ tắt + không có lần kiểm.
-      }
-    }
-  } catch (e) {
-    if (!isMissingEndpointError(e)) throw e
+    await Promise.all(
+      views
+        .filter((v) => v.source === 'catalogue')
+        .map(async (v) => {
+          try {
+            const full = await getConnectPlatform(v.id)
+            v.enabled = (full as ConnectPlatformCustom).enabled ?? false
+            v.lastCheck = (full as ConnectPlatformCustom).last_check ?? null
+            v.apiUrl = (full as ConnectPlatformCustom).config?.api_url ?? null
+          } catch {
+            // Router mới chưa có ở bản triển khai cũ: giữ cờ tắt + không có lần kiểm.
+          }
+        }),
+    )
   }
   return views
 }

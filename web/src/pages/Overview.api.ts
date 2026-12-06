@@ -11,11 +11,34 @@
 // (measured from gateway.jsonl over the rolling 7 days, against
 // quota.gpu_seconds) — no string parsing on this side at all.
 import { get, type Overview, type WorkerRow } from '../api'
+import { requireArrayField, requireRecordField } from '../responseShapeLogic'
 
+/** Nhịp poll của trang Tổng quan (Việc 4): chỉ thẻ số liệu (cards — rẻ,
+ * trạng thái dùng chung SWR phía BE) giữ 10s. Dữ liệu chính (/api/overview)
+ * poll 30s vì thay đổi trạng thái worker/gateway đã được WS đẩy và trang
+ * tải lại theo chữ ký status (gatewayStatusSignature). Từ V4-10 cả hai
+ * nhịp do một bộ hẹn giờ 10s duy nhất trong Overview.tsx lái (cards mỗi
+ * tick, chính mỗi 3 tick; làm mới theo WS gộp cards theo mốc 3s và đặt
+ * lại hẹn giờ) — không còn hai chu kỳ độc lập tải trùng /overview/cards.
+ * Phần phụ đổi chậm
+ * poll thưa hơn và chỉ bắt đầu tải sau khi dữ liệu chính về (trì hoãn ở
+ * Overview.tsx): chi theo hãng 30s (số tháng), quota GPU 60s (cửa sổ 7
+ * ngày), sự kiện gần đây 60s (WS là nguồn chính, poll chỉ gieo hạt + bù
+ * khoảng đứt WS). Trước đây cả năm endpoint cùng poll 10s + bắn đồng thời
+ * lúc vào trang. */
 export const OVERVIEW_POLL_MS = 10000
+export const OVERVIEW_MAIN_POLL_MS = 30000
+export const BRAND_SPEND_POLL_MS = 30000
+export const GPU_QUOTA_POLL_MS = 60000
+export const RECENT_EVENTS_POLL_MS = 60000
 export const CHAT_INFO_POLL_MS = 15000
 
-export const getOverview = () => get<Overview>('/api/overview')
+export const getOverview = async (): Promise<Overview> => {
+  const data = await get<Overview>('/api/overview')
+  requireArrayField(data, 'workers')
+  requireRecordField(data, 'spend')
+  return data
+}
 export const getChatInfo = () => get<{ busy?: number }>('/api/chat/info')
 
 /** One Kaggle worker's GPU quota, in seconds — computed by the back end. */
@@ -41,6 +64,43 @@ export type GpuQuota = {
 /** The back end's parsed GPU quota (404 until the overview router is
  *  mounted — the caller then simply has no quota data, no bar is drawn). */
 export const getGpuQuota = () => get<GpuQuota>('/api/overview/gpu-quota')
+
+/** One journal event as GET /api/overview/recent-events returns it
+ * (newest first, at most 14): the store's `recent_events` over
+ * gateway.jsonl. `ts` is epoch seconds; `at` is the ISO timestamp. The
+ * record carries no `tool`/`event`/`detail`/`task_id` — only the fields
+ * the hub block shows. */
+export type RecentEventRecord = {
+  ts: number | null
+  at: string | null
+  worker: string | null
+  model: string | null
+  tag: string | null
+  outcome: string | null
+  run_s: number | null
+  queue_s: number | null
+  error: string | null
+}
+
+/** GET /api/overview/recent-events: the journal's newest events, so the
+ * block is filled on load instead of waiting for a live WS event. */
+export const getRecentEvents = () =>
+  get<{ events: RecentEventRecord[] }>('/api/overview/recent-events')
+
+/** One brand row of GET /api/overview/spend-by-brand: this month's spend
+ * grouped by brand from the ledger itself (not from the worker rows) —
+ * spend of a worker deleted from config is grouped under "Đã xóa" there
+ * instead of silently disappearing from the brand block (FIX-2, syn). */
+export type SpendByBrandRow = {
+  brand: string
+  today_usd: number
+  month_usd: number
+  workers: string[]
+}
+
+/** GET /api/overview/spend-by-brand: the ledger's own brand grouping. */
+export const getSpendByBrand = () =>
+  get<{ brands: SpendByBrandRow[]; note: string | null }>('/api/overview/spend-by-brand')
 
 /** Spend by brand this month, highest first (from the workers' real spend). */
 export function brandSpendTotals(workers: WorkerRow[]): [string, number][] {

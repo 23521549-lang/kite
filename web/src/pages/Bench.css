@@ -14,23 +14,414 @@
   border-color: rgba(255, 255, 255, 0.08);
 }
 
-/* Thanh điểm một trục: rãnh + phần đầy theo % (0-100%). */
-.bench-axis-track {
-  height: 8px;
-  border-radius: 999px;
-  background: light-dark(var(--mantine-color-gray-2), var(--mantine-color-dark-5));
-  overflow: hidden;
-  flex: 1;
-  min-width: 0;
+/* Lưới trên theo demo (.bench-layout): radar 5 phần, điểm tổng 4 phần. */
+.bench-top-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 4fr);
+  gap: 16px;
+  margin-top: 2px;
 }
 
-.bench-axis-fill {
+@media (max-width: 1199px) {
+  .bench-top-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Nút header "+ Thêm bench mới" (demo .btn-ghost): nền trong suốt, viền #2a2a34, cao 40px.
+   !important vì Mantine v9 đặt --button-bg bằng inline style. */
+.bench-header-btn {
+  background: transparent !important;
+  border-color: #2a2a34 !important;
+  min-height: 40px;
+}
+
+.bench-header-btn:hover {
+  background: #1d1d25 !important;
+}
+
+/* Nút "Chạy bench": rộng tối thiểu 135px như demo, chữ đậm để đọc rõ
+   là nút chính khi bấm được (nền accent qua prop color="#6c6ce5"). */
+.bench-run-btn {
+  min-width: 135px;
+  font-weight: 600;
+}
+
+/* Nút "Chạy bench" khi bị khóa (chưa có worker Kaggle rảnh / chưa nạp
+   task): vẫn phải đọc được là NÚT — nền indigo mờ + viền accent + chữ
+   sáng, không chìm thành chữ thường như style disabled mặc định của
+   Mantine trên nền tối. Lý do khóa hiện ngay dưới nút
+   (.bench-run-reason). !important vì Mantine đặt màu nút qua biến
+   --button-bg và rule [data-disabled] của nó. */
+.bench-run-btn:disabled,
+.bench-run-btn[data-disabled='true'],
+.bench-run-btn:disabled:hover,
+.bench-run-btn[data-disabled='true']:hover {
+  background: #2a2a4a !important;
+  border: 1px solid #6c6ce5 !important;
+  color: #c9c9ff !important;
+  opacity: 1 !important;
+  cursor: not-allowed;
+}
+
+/* Nút accent còn lại của trang Bench (gửi form Thêm bench, checkout):
+   khi khóa cũng phải đọc được là nút như nút Chạy bench — style disabled
+   mặc định của Mantine trên nền tối là chữ mờ không viền, chìm mất dạng nút. */
+.bench-accent-btn {
+  font-weight: 600;
+}
+
+.bench-accent-btn:disabled,
+.bench-accent-btn[data-disabled='true'],
+.bench-accent-btn:disabled:hover,
+.bench-accent-btn[data-disabled='true']:hover {
+  background: #2a2a4a !important;
+  border: 1px solid #6c6ce5 !important;
+  color: #c9c9ff !important;
+  opacity: 1 !important;
+  cursor: not-allowed;
+}
+
+/* Dòng lý do khóa nút chạy, ngay dưới nút. */
+.bench-run-reason {
+  overflow-wrap: anywhere;
+}
+
+/* Tiêu đề thẻ radar không ngắt dòng trên mobile (D13a). */
+.bench-axes-head-title {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Thẻ "Năng lực theo 8 trục" (Thuận, 03/12/2026): bỏ bảng thanh điểm,
+   radar giãn lấp phần khung còn lại. min-height 453px = khối radar cũ
+   (320px + khoảng inline ~6px) + bảng đã bỏ (111,2px) + margin trên
+   16px, đo trên DOM trước khi sửa — nên chiều cao thẻ giữ nguyên
+   (528px ở desktop) và thẻ "Điểm tổng & cấp độ" không lệch. flex:1
+   cho radar lấp thêm khi hàng lưới cao hơn (vd ghi chú trục thiếu
+   dữ liệu / trạng thái đang chạy). */
+.bench-radar-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.bench-radar-wrap {
+  position: relative;
+  /* flex-basis 453px + min-height 0: khung radar cao đúng phần đã đo
+     (SVG tỉ lệ vuông theo bề rộng không được đẩy thẻ cao lên), nhưng
+     vẫn giãn thêm khi hàng lưới cao hơn vì thẻ bên cạnh. */
+  flex: 1 1 453px;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Khi có dòng ghi chú dưới radar (trạng thái trống, hoặc trục thiếu
+   dữ liệu), khung radar nhường đúng chiều cao của dòng đó (mt 8px +
+   dòng chữ ~22px, đo trên DOM) để thẻ giữ nguyên cao và hai thẻ trên
+   cùng hàng không lệch nhau. */
+.bench-radar-wrap--with-note {
+  flex-basis: 423px;
+}
+
+@media (max-width: 1199px) {
+  /* Một cột: radar vuông theo bề rộng thẻ, trần 453px như desktop —
+     lấp đầy bề rộng, không tràn, nhãn trục vẫn trong khung. */
+  .bench-radar-wrap {
+    flex: none;
+    min-height: 0;
+    aspect-ratio: 1 / 1;
+    max-height: 453px;
+  }
+}
+
+/* Trạng thái đang chạy (D12, demo #benchRunStatus + .pbar). */
+.bench-run-status {
+  margin-top: 12px;
+}
+
+.bench-run-status-text {
+  font-size: 13px;
+  color: #9a9aa8;
+}
+
+.bench-run-status-text b {
+  color: #f2f2f5;
+}
+
+.bench-run-bar {
+  height: 10px;
+  border-radius: 999px;
+  background: #23232c;
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.bench-run-bar-fill {
   height: 100%;
   border-radius: 999px;
   background: #6c6ce5;
+  transition: width 1.2s ease;
 }
 
-/* Vùng kéo-thả file bộ đề. */
+/* Thẻ "Điểm tổng & cấp độ" (demo §8, phải-trên). */
+.bench-score-head {
+  text-align: center;
+  margin-bottom: 16px;
+}
+
+/* Số tổng: 36px để glyph khớp demo đo được (~114×32px; 40px render bằng
+   Be Vietnam Pro to hơn ~10% so với ảnh demo dùng font fallback). */
+.bench-score-big {
+  font-size: 36px;
+  font-weight: 800;
+  line-height: 1.1;
+  color: #f2f2f5;
+}
+
+/* Chip cấp độ xanh lá (demo: nền #2f5a3e, chữ #a8e6c1). */
+.bench-level-chip {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 2px 12px;
+  border-radius: 999px;
+  background: #2f5a3e;
+  color: #a8e6c1;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* 5 ô cấp độ Dreyfus, 1 hàng — cỡ chữ + padding theo demo (.dreyfus .df):
+   VI 12px/700, EN 11px, padding 7px 8px; cao tối thiểu 86px như demo đo được. */
+.bench-level-box {
+  border: 1px solid #2a2a34;
+  border-radius: 8px;
+  padding: 7px 8px;
+  text-align: center;
+  background: transparent;
+  min-height: 86px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.bench-level-box[data-selected='true'] {
+  border-color: #6c6ce5;
+  background: #26264a;
+}
+
+.bench-level-box-vi {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f2f2f5;
+  line-height: 1.3;
+}
+
+.bench-level-box-en {
+  font-size: 11px;
+  color: #9a9aa8;
+  line-height: 1.3;
+  margin-top: 1px;
+}
+
+@media (max-width: 480px) {
+  /* Mobile (D13): ô hẹp ~61px — chữ EN nhỏ lại + được ngắt từ để không tràn. */
+  .bench-axes-head-title {
+    font-size: 14px;
+  }
+
+  .bench-level-box {
+    padding: 6px 2px;
+  }
+
+  .bench-level-box-en {
+    font-size: 9px;
+    overflow-wrap: anywhere;
+  }
+
+  .bench-level-box-vi {
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Chấm xanh đầu mỗi trục trong danh sách 8 trục của thẻ điểm tổng. */
+.bench-axis-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #3fb97c;
+  flex-shrink: 0;
+}
+
+/* Màu chữ muted dùng trong dòng kết quả / điểm chuẩn / dãy 8 %. */
+.bench-muted {
+  color: #9a9aa8;
+}
+
+/* Mỗi bộ trong "Danh sách bench": khung con có viền như demo. */
+.bench-set-item {
+  border: 1px solid #2a2a34;
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: #1a1a21;
+}
+
+/* Chip loại bench (demo: nền #26264a, chữ #c9c9ff). */
+.bench-kind-chip {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: #26264a;
+  color: #c9c9ff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Mỗi lần chạy trong "Lịch sử chạy bench": khung con có viền như demo. */
+.bench-history-entry {
+  border: 1px solid #2a2a34;
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: #1a1a21;
+}
+
+/* Dãy 8 % trong một lần chạy: "Tên trục 70% · Tên trục 66% · …", tự xuống dòng. */
+.bench-axes-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 6px;
+  font-size: 13px;
+}
+
+.bench-axes-item {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+/* Giá trị một trục: điểm % ngắn, hoặc "Chưa đủ dữ liệu (2/3 task)" dài —
+   được xuống dòng trong cột của nó thay vì tràn khỏi thẻ trên mobile. */
+.bench-axis-value {
+  flex-shrink: 0;
+  max-width: 55%;
+  overflow-wrap: anywhere;
+}
+
+/* Trục chưa đủ dữ liệu: chấm xám thay vì xanh (không phải điểm thật). */
+.bench-axis-dot[data-insufficient='true'] {
+  background: #55555f;
+}
+
+/* Nút mở danh sách task của một bộ. */
+.bench-tasks-btn {
+  min-height: 32px;
+}
+
+/* Nút "Xóa" của bộ tự thêm (Việc 5): viền + chữ đỏ trên nền trong suốt
+   như nút header; lúc busy (đang xóa) vẫn đọc được là nút như các nút
+   accent của trang. !important vì Mantine đặt màu nút qua biến inline. */
+.bench-delete-btn {
+  min-height: 32px;
+  background: transparent !important;
+  border-color: #e03131 !important;
+  color: #ff8787 !important;
+}
+
+.bench-delete-btn:hover {
+  background: rgba(224, 49, 49, 0.12) !important;
+}
+
+.bench-delete-btn:disabled,
+.bench-delete-btn[data-disabled='true'],
+.bench-delete-btn:disabled:hover,
+.bench-delete-btn[data-disabled='true']:hover {
+  background: rgba(224, 49, 49, 0.12) !important;
+  border: 1px solid #e03131 !important;
+  color: #ff8787 !important;
+  opacity: 1 !important;
+  cursor: not-allowed;
+}
+
+/* Lý do BE từ chối xóa (409…), ngay dưới hàng nút của thẻ. */
+.bench-delete-error {
+  overflow-wrap: anywhere;
+}
+
+/* Danh sách task của một bộ: cuộn trong khung, không hiện thanh cuộn. */
+.bench-task-list {
+  margin-top: 10px;
+  max-height: 260px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bench-task-list::-webkit-scrollbar {
+  display: none;
+}
+
+.bench-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bench-task-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Mục tiêu task: 1 dòng cắt bằng "…" (title giữ nguyên văn đầy đủ);
+   hẹp thì tự xuống dòng riêng trong hàng flex-wrap. */
+.bench-task-goal {
+  flex: 1 1 220px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Chip trục chính của task. */
+.bench-axis-chip {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #26264a;
+  color: #c9c9ff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bench-axis-chip[data-empty='true'] {
+  background: transparent;
+  border: 1px solid #2a2a34;
+  color: #9a9aa8;
+  font-weight: 400;
+}
+
+/* Task chưa hợp lệ (task.yaml hỏng): chip viền đỏ + lý do lỗi của BE ở
+   dòng dưới, để danh sách task không hiện task hỏng như task thường
+   (số task chạy được của thẻ không đếm các task này). */
+.bench-axis-chip[data-invalid='true'] {
+  background: transparent;
+  border: 1px solid #e03131;
+  color: #ff8787;
+}
+
+.bench-task-error {
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+}
+
 .bench-dropzone {
   border: 1px dashed var(--mantine-color-dimmed);
   border-radius: var(--mantine-radius-md);
@@ -42,4 +433,58 @@
 .bench-dropzone[data-active='true'] {
   border-color: #6c6ce5;
   background: rgba(108, 108, 229, 0.08);
+}
+
+/* Vùng kéo-thả nhận focus bàn phím (role=button, tabIndex 0): viền
+   focus cùng hệ với các nút của trang (2px accent) thay vì viền mặc
+   định 1px mờ của trình duyệt. */
+.bench-dropzone:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+
+/* Mobile (Pha 3, Việc 5-B): mọi đích chạm của trang Bench cao tối
+   thiểu 44px — nút Chạy/Danh sách task/Thêm bench mới/Tải lại, nút
+   gửi + Hủy của form, segmented Tải file/Dán link, ô nhập và dòng
+   chọn trục trong modal. Desktop giữ nguyên cao theo demo (36–40px);
+   sàn 44px chỉ áp ở bề rộng điện thoại. */
+@media (max-width: 768px) {
+  .bench-run-btn,
+  .bench-tasks-btn,
+  .bench-header-btn,
+  .bench-accent-btn,
+  .bench-reload-btn,
+  .bench-cancel-btn,
+  .bench-delete-btn {
+    min-height: 44px;
+  }
+
+  /* Nút trong hộp xác nhận (ConfirmButton chung: Thôi/Xóa) cũng theo
+     sàn chạm 44px của trang Bench trên mobile. */
+  .mantine-Modal-content .mantine-Button-root {
+    min-height: 44px;
+  }
+
+  .bench-seg {
+    min-height: 44px;
+  }
+
+  .bench-seg label {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mantine-Modal-content .mantine-Input-input {
+    min-height: 44px;
+  }
+
+  .mantine-Combobox-option,
+  .mantine-Select-option,
+  [data-combobox-option] {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
 }

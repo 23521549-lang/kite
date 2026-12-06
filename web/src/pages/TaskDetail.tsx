@@ -59,7 +59,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
       return ''
     }
   }, [taskId, data?.status?.workflow])
-  if (!data) return <Loading error={error} />
+  if (!data) return <Loading error={error} variant="detail" rows={6} onRetry={reload} />
   const s = data.status ?? {}
   const log = data.log ?? {}
   const result = data.result ?? {}
@@ -181,6 +181,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
               codePlaceholder={t('tasks.detail.apply-code-placeholder')}
               codeDefault={codes?.apply_code}
               confirmLabel={t('tasks.detail.apply')}
+              busyLabel={t('tasks.detail.applying')}
               onConfirm={(_text, code) => act('apply', { confirmation_code: code ?? '' }, t('tasks.detail.applied'))}
             />
           ) : null}
@@ -202,6 +203,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
               codePlaceholder={t('tasks.detail.commit-code-placeholder')}
               codeDefault={codes?.commit_code}
               confirmLabel={t('tasks.detail.commit-button')}
+              busyLabel={t('tasks.detail.committing')}
               onConfirm={(message, code) =>
                 act('commit', { message, confirmation_code: code ?? '' }, t('tasks.detail.committed'))
               }
@@ -224,6 +226,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
                 askText
                 textLabel={t('tasks.detail.instruct-label')}
                 confirmLabel={t('tasks.detail.instruct-send')}
+                busyLabel={t('tasks.detail.instruct-sending')}
                 onConfirm={(text) => act('instruct', { text }, t('tasks.detail.instructed'))}
               />
               <ConfirmButton
@@ -234,6 +237,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
                 title={t('tasks.detail.cancel-title')}
                 message={t('tasks.detail.cancel-message')}
                 confirmLabel={t('tasks.detail.cancel')}
+                busyLabel={t('tasks.detail.cancelling')}
                 onConfirm={() => act('cancel', {}, t('tasks.detail.cancelled'))}
               />
             </>
@@ -251,6 +255,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
                 textDefault="ok"
                 textRequired={false}
                 confirmLabel={t('tasks.detail.record')}
+                busyLabel={t('tasks.detail.recording')}
                 onConfirm={(reason) => act('note', { verdict: 'good', reason }, t('tasks.detail.recorded'))}
               />
               <ConfirmButton
@@ -262,6 +267,7 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
                 askText
                 textLabel={t('tasks.detail.bad-reason')}
                 confirmLabel={t('tasks.detail.record')}
+                busyLabel={t('tasks.detail.recording')}
                 onConfirm={(reason) => act('note', { verdict: 'bad', reason }, t('tasks.detail.recorded'))}
               />
             </>
@@ -296,8 +302,8 @@ export default function TaskDetail({ taskId, onChanged }: { taskId: string; onCh
             </Stack>
             <Text size="sm">{t('tasks.detail.apply-error-choose')}</Text>
             <Group gap="xs">
-              <Button size="xs" onClick={rerun} loading={rerunning}>
-                {t('tasks.detail.rerun')}
+              <Button size="xs" onClick={rerun} disabled={rerunning} aria-busy={rerunning}>
+                {rerunning ? t('tasks.detail.rerunning') : t('tasks.detail.rerun')}
               </Button>
               <Button size="xs" variant="light" onClick={() => act('apply-error/dismiss', {}, t('tasks.detail.dismissed'))}>
                 {t('tasks.detail.dismiss-patch')}
@@ -455,8 +461,8 @@ function WebCodes({ taskId, onCodes }: { taskId: string; onCodes: (codes: Codes)
               {t('common.cancel')}
             </Button>
             <Button
-              loading={busy}
-              disabled={!password || code.length !== 6}
+              disabled={busy || !password || code.length !== 6}
+              aria-busy={busy}
               onClick={async () => {
                 setBusy(true)
                 try {
@@ -472,7 +478,7 @@ function WebCodes({ taskId, onCodes }: { taskId: string; onCodes: (codes: Codes)
                 }
               }}
             >
-              {t('tasks.detail.web-codes-get')}
+              {busy ? t('tasks.detail.web-codes-getting') : t('tasks.detail.web-codes-get')}
             </Button>
           </Group>
         </Stack>

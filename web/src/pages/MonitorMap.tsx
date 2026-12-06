@@ -3,7 +3,9 @@
 // dưới bản đồ.
 import { Group, Text } from '@mantine/core'
 import { Suspense, lazy, useEffect, useState } from 'react'
-import { STATUS_COLOR, STATUS_LABEL, type ServiceEdge, type ServiceNode, type ServiceStatus } from './Monitor.api'
+import { useLanguage, useT } from '../i18n'
+import { useIdleReady } from '../idle'
+import { STATUS_COLOR, statusLabel, type ServiceEdge, type ServiceNode, type ServiceStatus } from './Monitor.api'
 import MonitorMap2D from './MonitorMap2D'
 
 const MonitorMap3D = lazy(() => import('./MonitorMap3D'))
@@ -17,15 +19,19 @@ function webglAvailable(): boolean {
   }
 }
 
-const LEGEND: ServiceStatus[] = ['healthy', 'slow', 'error', 'off', 'unknown']
+const LEGEND: ServiceStatus[] = ['healthy', 'slow', 'error', 'off']
 
 export function MapLegend() {
   return (
-    <Group gap="lg" mt="xs" wrap="wrap">
+    // Không mt riêng: Monitor.tsx đặt chú thích trong Stack gap="sm" nên
+    // khoảng cách trên đã có; mt="xs" cũ cộng dồn thành khoảng trống thừa
+    // giữa bản đồ và chú thích (V6-2).
+    <Group gap="lg" wrap="wrap">
       {LEGEND.map((status) => (
         <Group key={status} gap={6}>
           <span className="monitor-legend-dot" style={{ background: STATUS_COLOR[status] }} />
-          <Text size="sm">{STATUS_LABEL[status]}</Text>
+          {/* Chữ chú giải 12px như demo (.monmap-legend 12,5px). */}
+          <Text size="xs">{statusLabel(status)}</Text>
         </Group>
       ))}
     </Group>
@@ -39,8 +45,9 @@ export default function MonitorMap({
   onSelect,
 }: {
   services: ServiceNode[]
-  /** Cạnh BE trả về (null = chưa có dữ liệu cạnh: vẽ node không có đường nối). */
-  edges: ServiceEdge[] | null
+  /** Cạnh BE trả về; khi BE chưa trả, Monitor.tsx đưa danh sách dự phòng
+   *  (bản sao 18 cạnh chuẩn của BE) nên prop này không bao giờ rỗng. */
+  edges: ServiceEdge[]
   selectedId: string | null
   onSelect: (id: string) => void
 }) {
@@ -52,23 +59,52 @@ export default function MonitorMap({
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
   }, [])
-  // Bản đồ 3D dựng scene 1 lần: remount khi trạng thái node HOẶC danh sách cạnh
-  // đổi để màu viền + đường nối cập nhật (cạnh về sau trạng thái, qua fetch).
-  const statusKey = services.map((s) => `${s.id}:${s.status}`).join('|')
-  const edgeKey = (edges ?? []).map((e) => `${e.from}>${e.to}`).join('|')
+  // Bản đồ 3D dựng cảnh 1 lần rồi cập nhật tại chỗ khi trạng thái node hoặc
+  // danh sách cạnh đổi (đổi màu viền, vẽ lại đường nối — cạnh về sau trạng
+  // thái, qua fetch): không remount nên camera không bị reset mỗi vòng poll
+  // và không tốn chi phí dựng lại cảnh (Việc 8, perf-3d).
   const use2D = small || !webgl
+  // Nhãn sprite 3D vẽ từ chữ lúc dựng cảnh: đổi ngôn ngữ thì dựng lại cảnh
+  // (key theo language) để nhãn node đổi theo — applyData chỉ đổi màu/cạnh.
+  const { language } = useLanguage()
+  // V4-6: như văn phòng 3D ở Tổng quan — cảnh 3D chỉ mount khi trình duyệt
+  // rảnh, số liệu + bảng trạng thái hiện trước, three.js không nằm trên
+  // đường tải đầu của trang.
+  const idle = useIdleReady()
   return (
     <div className="monitor-map">
       {use2D ? (
-        <MonitorMap2D services={services} edges={edges ?? []} selectedId={selectedId} onSelect={onSelect} />
-      ) : (
-        <Suspense fallback={<div className="monitor-map-3d" />}>
-          <MonitorMap3D key={`${statusKey}|${edgeKey}`} services={services} edges={edges ?? []} selectedId={selectedId} onSelect={onSelect} />
+        <MonitorMap2D services={services} edges={edges} selectedId={selectedId} onSelect={onSelect} />
+      ) : idle ? (
+        <Suspense fallback={<Map3DSkeleton />}>
+          <MonitorMap3D key={language} services={services} edges={edges} selectedId={selectedId} onSelect={onSelect} />
         </Suspense>
+      ) : (
+        <Map3DSkeleton />
       )}
-      <Text size="xs" c="dimmed" mt={4}>
-        {use2D ? 'Bấm 1 node để xem chi tiết dịch vụ.' : 'Kéo để xoay, lăn chuột để phóng to — bấm 1 node để xem chi tiết dịch vụ.'}
-      </Text>
+    </div>
+  )
+}
+
+/** Khung xương bản đồ 3D lúc chờ rảnh/tải chunk three.js (Việc 4): giữ
+ * đúng hộp .monitor-map-3d (tỉ lệ 8/5) với shimmer + chấm node giữ chỗ,
+ * cùng ngôn ngữ với .ov-skel-office ở Tổng quan — trước đây là div trống
+ * đen trơ. Chấm trang trí aria-hidden; container mang role="status". */
+function Map3DSkeleton() {
+  const t = useT()
+  return (
+    <div className="monitor-map-3d monitor-map-skel" role="status" aria-label={t('common.loading')}>
+      {[
+        { left: '18%', top: '30%' },
+        { left: '38%', top: '18%' },
+        { left: '50%', top: '42%' },
+        { left: '66%', top: '24%' },
+        { left: '80%', top: '46%' },
+        { left: '30%', top: '62%' },
+        { left: '58%', top: '68%' },
+      ].map((pos, i) => (
+        <span key={i} className="monitor-map-skel-node" style={pos} aria-hidden="true" />
+      ))}
     </div>
   )
 }

@@ -6,20 +6,34 @@
 //   GET  /api/settings            {ntfy, gateway, version, state_dir, confirm_codes_on_web}
 //   POST /api/settings/ntfy/test
 //   POST /api/auth/password       {current, new, code} — code là mã 2FA 6 số, mật khẩu >= 12 ký tự
-//   POST /api/auth/totp/begin    {password, code} -> {secret, uri}
-//   POST /api/auth/totp/confirm  {code} -> {ok, recovery_codes} — 8 mã
-//     (security.RECOVERY_COUNT = 8)
-//   POST /api/settings/recovery-codes {password, code} -> {recovery_codes, count} — 10 mã
-//     (settings_api.RECOVERY_CODE_COUNT = 10). 10 vs 8 là khác biệt cố tình
-//     (quyết định của parent 30/11): tái sinh mã trả 10, xác nhận TOTP lần
-//     đầu trả 8. UI hiển thị đúng số lượng API trả về, KHÔNG hard-code 8 hay 10.
+//   POST /api/auth/totp/begin    {password, code} -> {secret, uri} — reauth
+//     (check_second_factor); chỉ ghi totp_pending, khóa cũ vẫn hiệu lực
+//     tới khi confirm. Dùng cả cho setup lần đầu lẫn đổi app khi đang bật.
+//   POST /api/auth/totp/confirm  {code} -> {ok, recovery_codes, other_sessions_closed} — 10 mã
+//     (security.RECOVERY_COUNT = 10); phiên khác bị đá, UI báo khi > 0
+//   POST /api/auth/totp/cancel   -> {ok, cancelled} — xóa totp_pending, khóa
+//     vừa hiện không xác nhận được nữa; khóa cũ không bị đụng tới
+//   GET  /api/settings/security  {totp_enabled, totp_rotation_pending, recovery_codes_left}
+//     — totp_rotation_pending là bool thuần (có lần đổi app đang chờ xác
+//     nhận hay không) để trang khôi phục khối chờ sau reload; khóa chờ
+//     không bao giờ trả về ở đây (chỉ hiện 1 lần ở begin)
+//   POST /api/settings/recovery-codes {password, code} -> {recovery_codes, count, other_sessions_closed} — 10 mã
+//     (settings_api.RECOVERY_CODE_COUNT = security.RECOVERY_COUNT). Thống
+//     nhất 10 mã cả cấp lần đầu lẫn tạo lại (quyết Thuận 02/12). UI hiển
+//     thị đúng số lượng API trả về, KHÔNG hard-code số lượng.
 //   GET/PUT /api/settings/notifications {enabled, near_cap_pct, url?}
 //     — near_cap_pct 0..100, url là topic ntfy (ghi vào secret file 0600,
 //     KHÔNG bao giờ trả về client); tắt giữ lại secret file.
 //   GET  /api/settings/backup    config đã redact, tải về dạng file JSON
 //   GET/PUT /api/settings/limits {providers: [{id, daily_usd, monthly_usd,
-//     kaggle_quota_hours}]} — trần USD chỉ worker relay, quota GPU giờ
-//     (0..168) chỉ worker Kaggle; áp dụng sau khi khởi động lại gateway.
+//     kaggle_quota_hours}], system: {daily_usd, monthly_usd,
+//     kaggle_quota_hours, warn_pct, corrupt}, progress: {spend_month_usd,
+//     monthly_cap_usd, spend_month_pct, kaggle_used_hours,
+//     kaggle_quota_hours, kaggle_pct_used, warn_pct, at_warn}} — trần USD chỉ
+//     worker relay, quota GPU giờ (0..168) chỉ worker Kaggle; áp dụng sau khi
+//     khởi động lại gateway. Khối system là giới hạn toàn hệ (lưu riêng trong
+//     settings-limits.json, merge theo trường, null = xóa trần / warn về 80%);
+//     gateway CHƯA áp dụng trần toàn hệ — trần theo worker vẫn bắt buộc.
 //   GET  /api/monitor            workers[]: spend + relay.caps + kaggle.quota
 //   GET  /api/workers            {gateway_up, workers: WorkerRow[]}
 //   PATCH /api/workers/{id}      {daily_cap, monthly_cap} — chỉ worker relay; null = gỡ trần
@@ -39,7 +53,9 @@
 // Endpoint CHƯA CÓ — xem MISSING_BACKEND cuối file: chỉ còn tắt 2FA.
 // UI chỉ hiện trạng thái thật, không giả vờ lưu được.
 
-import { del, get, patch, post, put, qs, ApiError, type WorkerRow } from '../api'
+import { del, get, invalidateApiCache, patch, post, put, qs, ApiError, type WorkerRow } from '../api'
+import { requireArrayField, requireBooleanField, requireNumberField, requireRecordField } from '../responseShapeLogic'
+import { translate } from '../i18n'
 
 export type { WorkerRow }
 
@@ -79,7 +95,42 @@ export type MonitorData = {
 }
 
 // ---------------------------------------------------------------- tài khoản
-export const getSettings = () => get<SettingsInfo>('/api/settings')
+export const getSettings = async (): Promise<SettingsInfo> => {
+  const data = await get<SettingsInfo>('/api/settings')
+  // Sai định dạng là lỗi tải + thử lại, không phải bảng hệ thống toàn
+  // "—" lặng lẽ; payload hỏng rời cache GET để thử lại gọi mạng thật
+  // (Pha 3 Việc 4).
+  try {
+    requireRecordField(data, 'gateway')
+  } catch (e) {
+    invalidateApiCache('/api/settings')
+    throw e
+  }
+  return data
+}
+
+export type SecurityStatus = { totp_enabled: boolean; totp_rotation_pending: boolean; recovery_codes_left: number }
+
+/** Trạng thái 2FA thật — GET /api/settings/security (settings_api.py):
+ *  TOTP bật/tắt + có lần đổi app đang chờ xác nhận hay không
+ *  (totp_rotation_pending, bool thuần — khóa chờ không bao giờ trả về,
+ *  chỉ hiện 1 lần ở begin) + số mã khôi phục còn lại (chỉ số lượng,
+ *  mã không liệt kê lại). */
+export const getSecurity = async (): Promise<SecurityStatus> => {
+  const data = await get<SecurityStatus>('/api/settings/security')
+  // Thiếu trường 2FA không được thành "2FA đang tắt" giả.
+  try {
+    requireBooleanField(data, 'totp_enabled')
+    requireNumberField(data, 'recovery_codes_left')
+  } catch (e) {
+    invalidateApiCache('/api/settings/security')
+    throw e
+  }
+  return data
+}
+
+/** Trạng thái gateway thật — GET /api/workers trả {gateway_up, workers}. */
+export const getWorkersStatus = () => get<{ gateway_up: boolean; workers: WorkerRow[] }>('/api/workers')
 
 export const testNtfy = () => post<{ sent: boolean }>('/api/settings/ntfy/test')
 
@@ -96,14 +147,21 @@ export function totpBegin(body: { password: string; code: string }) {
 }
 
 export function totpConfirm(code: string) {
-  return post<{ ok: boolean; recovery_codes?: string[] }>('/api/auth/totp/confirm', { code })
+  return post<{ ok: boolean; recovery_codes?: string[]; other_sessions_closed?: number }>('/api/auth/totp/confirm', { code })
+}
+
+/** Hủy đổi app 2FA đang chờ — POST /api/auth/totp/cancel: xóa khóa chờ ở
+ *  BE để khóa vừa hiện không còn xác nhận được; khóa đang dùng không đổi. */
+export function totpCancel() {
+  return post<{ ok: boolean; cancelled: boolean }>('/api/auth/totp/cancel')
 }
 
 /** Tái sinh mã khôi phục — POST /api/settings/recovery-codes. Trả 10 mã
- *  (RECOVERY_CODE_COUNT), khác 8 mã của totp/confirm lần đầu; UI hiển thị
- *  đúng `recovery_codes` trả về, không hard-code số lượng. */
+ *  (RECOVERY_CODE_COUNT = security.RECOVERY_COUNT), thống nhất 10 mã với
+ *  totp/confirm lần đầu (quyết Thuận 02/12); UI hiển thị đúng
+ *  `recovery_codes` trả về, không hard-code số lượng. */
 export function regenerateRecoveryCodes(body: { password: string; code: string }) {
-  return post<{ ok: boolean; recovery_codes: string[]; count: number }>('/api/settings/recovery-codes', body)
+  return post<{ ok: boolean; recovery_codes: string[]; count: number; other_sessions_closed?: number }>('/api/settings/recovery-codes', body)
 }
 
 /** Đăng xuất mọi phiên khác, giữ phiên đang dùng — POST /api/auth/logout-others
@@ -118,7 +176,16 @@ export type NotificationSettings = {
   near_cap_pct: number
 }
 
-export const getNotifications = () => get<NotificationSettings>('/api/settings/notifications')
+export const getNotifications = async (): Promise<NotificationSettings> => {
+  const data = await get<NotificationSettings>('/api/settings/notifications')
+  try {
+    requireBooleanField(data, 'enabled')
+  } catch (e) {
+    invalidateApiCache('/api/settings/notifications')
+    throw e
+  }
+  return data
+}
 
 /** Lưu cài đặt ntfy: `enabled: false` chỉ tắt (giữ secret file để bật lại
  *  không cần gõ lại URL); `enabled: true` bắt buộc kèm `url` topic ntfy. */
@@ -175,7 +242,10 @@ export type UpdatePlan = {
   stack?: Record<string, any>
 }
 
-export const getUpdatePlan = () => get<UpdatePlan>('/api/system/update')
+/** BE cache kết quả 600s (kể cả lỗi no_upstream); refresh=true ép kiểm tra
+ *  mới (?refresh=1) — dùng cho nút Kiểm tra bấm tay, lần mở trang dùng cache. */
+export const getUpdatePlan = (refresh = false) =>
+  get<UpdatePlan>(refresh ? '/api/system/update?refresh=1' : '/api/system/update')
 
 /** Chạy cập nhật — POST /api/system/update (app.py:1555): {started, queued, log,
  *  note} khi bắt đầu; deploy thường trả {updated, tests} sau khi xong. BE chặn
@@ -239,13 +309,57 @@ export type LimitProvider = {
   kaggle_quota_hours: number | null
 }
 
-export const getLimits = () => get<{ providers: LimitProvider[] }>('/api/settings/limits')
+export type SystemLimits = {
+  daily_usd: number | null
+  monthly_usd: number | null
+  kaggle_quota_hours: number | null
+  warn_pct: number
+  corrupt?: boolean
+}
+
+export type SystemProgress = {
+  spend_month_usd: number | null
+  monthly_cap_usd: number | null
+  spend_month_pct: number | null
+  kaggle_used_hours: number | null
+  kaggle_quota_hours: number | null
+  kaggle_pct_used: number | null
+  warn_pct: number
+  at_warn: boolean
+}
+
+export const getLimits = async (): Promise<{ providers: LimitProvider[]; system: SystemLimits; progress: SystemProgress }> => {
+  const data = await get<{ providers: LimitProvider[]; system: SystemLimits; progress: SystemProgress }>('/api/settings/limits')
+  try {
+    requireArrayField(data, 'providers')
+  } catch (e) {
+    invalidateApiCache('/api/settings/limits')
+    throw e
+  }
+  return data
+}
 
 /** Lưu trần qua router settings: trần USD chỉ worker relay, quota GPU giờ
  *  (0..168) chỉ worker Kaggle; mỗi entry chỉ gồm các trường muốn đổi.
  *  Gateway áp dụng sau khi khởi động lại. */
 export function updateLimits(providers: Array<{ id: string; daily_usd?: number | null; monthly_usd?: number | null; kaggle_quota_hours?: number }>) {
   return put<{ updated: Array<Record<string, unknown>>; backup?: string; note?: string }>('/api/settings/limits', { providers })
+}
+
+/** Lưu giới hạn toàn hệ — PUT /api/settings/limits {system: {...}} (merge:
+ *  chỉ trường có mặt mới đổi; null xóa trần, null warn_pct về mặc định 80%).
+ *  Lưu trong settings-limits.json; gateway CHƯA áp dụng trần toàn hệ (trần
+ *  theo worker vẫn là trần đang bắt buộc) — xem ghi chú trong settings_api.py. */
+export function updateSystemLimits(system: {
+  daily_usd?: number | null
+  monthly_usd?: number | null
+  kaggle_quota_hours?: number | null
+  warn_pct?: number | null
+}) {
+  return put<{ updated: Array<Record<string, unknown>>; backup?: string | null; note?: string; system: SystemLimits }>(
+    '/api/settings/limits',
+    { system },
+  )
 }
 
 export function saveWorkerCaps(workerId: string, caps: { daily_cap: number | null; monthly_cap: number | null }) {
@@ -268,7 +382,7 @@ export const MISSING_BACKEND = [
   {
     id: 'totp-disable',
     need: 'POST /api/auth/totp/disable {password, code} -> {ok: true}',
-    why: 'app.py chỉ có totp/begin + totp/confirm (đổi app 2FA), không có đường tắt 2FA. Hiện chỉ tắt được bằng CLI trên máy Kite.',
+    why: 'app.py only has totp/begin + totp/confirm + totp/cancel (rotate 2FA app); no disable-2FA route yet.',
   },
 ] as const
 
@@ -276,7 +390,7 @@ export type MissingBackendId = (typeof MISSING_BACKEND)[number]['id']
 
 export function missingBackendError(id: MissingBackendId): Error {
   const item = MISSING_BACKEND.find((m) => m.id === id)
-  return new Error(`BE chưa cung cấp: ${item?.need ?? id}`)
+  return new Error(translate('settings.backend-missing', { need: item?.need ?? id }))
 }
 
 /** Tắt 2FA — contract, BE chưa có (xem MISSING_BACKEND['totp-disable']). */

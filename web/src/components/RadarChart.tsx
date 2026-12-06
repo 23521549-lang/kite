@@ -1,9 +1,12 @@
 // N-sided radar by axis count (bench-standard §6: 8 axes; the n-gon follows the axes received,
 // never hard-codes 8). Overlays at most 2 grids to compare two architectures / two runs.
 // An axis without a score (score null) is a GAP, not drawn back to 0: the polygon joins
-// straight across the axes that have scores, and an empty axis only gets a dot at the center.
-// Colors use currentColor / Mantine vars so they read in both themes; the two series use
-// teal and blue (readable in both themes).
+// straight across the axes that have scores, and an empty axis gets NO dot at all —
+// a center dot would read as a real 0. Only a measured 0 draws its dot at the center.
+// Colors use currentColor / Mantine vars so they read in both themes; the series use
+// Kite accent purple (demo §8: radar fill/stroke #6c6ce5), second series a lighter purple.
+import { radarSeriesGeometry } from './radarSeries'
+
 export interface RadarSeries {
   label: string
   /** Scores per axis, same order as `axes`; null = that axis not measured yet. */
@@ -14,11 +17,19 @@ export interface RadarChartProps {
   axes: string[]
   series: RadarSeries[]
   size?: number
+  /** Hiện chú giải series dưới radar (mặc định true). Trang Bench tắt:
+      demo không có chú giải — tên series đã hiện ở góc phải thẻ. */
+  showLegend?: boolean
 }
 
-const SERIES_COLORS = ['#12B886', '#339AF0']
+const SERIES_COLORS = ['#6c6ce5', '#a5a5f5']
 
-export default function RadarChart({ axes, series, size = 320 }: RadarChartProps) {
+// Responsive (Thuận, 03/12/2026): the SVG fills its container box
+// (width/height 100%, viewBox keeps the square geometry, meet centres
+// the drawing), so the Bench card can enlarge the radar to fill the
+// space freed by removing the axis-bar table. `size` is now only the
+// viewBox coordinate size; the rendered size comes from the parent.
+export default function RadarChart({ axes, series, size = 320, showLegend = true }: RadarChartProps) {
   const n = axes.length
   const cx = size / 2
   const cy = size / 2
@@ -35,19 +46,22 @@ export default function RadarChart({ axes, series, size = 320 }: RadarChartProps
       .join(' '),
   )
 
-  // One series polygon: joins the axes WITH scores in circular order; empty axes
-  // do not take part (never drawn back to the center = 0).
-  const seriesPath = (values: (number | null)[]): string | null => {
-    const pts = axes
-      .map((_, i) => (values[i] == null ? null : point(i, (R * Math.max(0, Math.min(100, values[i]!))) / 100)))
-      .filter((p): p is [number, number] => p !== null)
-    if (pts.length < 2) return null
-    return `M${pts.map((p) => p.join(',')).join(' L')} Z`
-  }
+  // One series' drawing (radarSeries.ts): the polygon joins the axes WITH
+  // scores in circular order; empty axes do not take part (never drawn back
+  // to the center = 0). Dots are drawn per measured axis independently of
+  // the polygon, so a run with exactly one measured axis still shows it.
 
   return (
-    <div style={{ color: 'var(--mantine-color-text)' }}>
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="img" aria-label="Radar chart">
+    <div style={{ color: 'var(--mantine-color-text)', width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
+      <svg
+        width="100%"
+        height="100%"
+        viewBox={`0 0 ${size} ${size}`}
+        preserveAspectRatio="xMidYMid meet"
+        role="img"
+        aria-label="Radar chart"
+        style={{ display: 'block', flex: 1, minHeight: 0 }}
+      >
         {grid.map((pts, gi) => (
           <polygon key={gi} points={pts} fill="none" stroke="currentColor" strokeOpacity={0.18} />
         ))}
@@ -56,20 +70,17 @@ export default function RadarChart({ axes, series, size = 320 }: RadarChartProps
           return <line key={i} x1={cx} y1={cy} x2={x} y2={y} stroke="currentColor" strokeOpacity={0.18} />
         })}
         {series.map((s, si) => {
-          const d = seriesPath(s.values)
-          if (!d) return null
+          const geo = radarSeriesGeometry(s.values, (i, fraction) => point(i, R * fraction))
+          if (geo.dots.length === 0) return null
           const color = SERIES_COLORS[si % SERIES_COLORS.length]
           return (
             <g key={si}>
-              <path d={d} fill={color} fillOpacity={0.15} stroke={color} strokeWidth={2} />
-              {axes.map((_, i) => {
-                const score = s.values[i]
-                if (score == null) {
-                  return <circle key={i} cx={cx} cy={cy} r={2.5} fill="currentColor" fillOpacity={0.4} />
-                }
-                const [x, y] = point(i, (R * Math.max(0, Math.min(100, score))) / 100)
-                return <circle key={i} cx={x} cy={y} r={3} fill={color} />
-              })}
+              {geo.path ? (
+                <path d={geo.path} fill={color} fillOpacity={0.15} stroke={color} strokeWidth={2} />
+              ) : null}
+              {geo.dots.map((dot) => (
+                <circle key={dot.index} cx={dot.x} cy={dot.y} r={3} fill={color} />
+              ))}
             </g>
           )
         })}
@@ -89,22 +100,24 @@ export default function RadarChart({ axes, series, size = 320 }: RadarChartProps
           )
         })}
       </svg>
-      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
-        {series.map((s, si) => (
-          <span key={si} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-            <span
-              style={{
-                width: 12,
-                height: 12,
-                background: SERIES_COLORS[si % SERIES_COLORS.length],
-                borderRadius: 2,
-                display: 'inline-block',
-              }}
-            />
-            {s.label}
-          </span>
-        ))}
-      </div>
+      {showLegend ? (
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
+          {series.map((s, si) => (
+            <span key={si} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+              <span
+                style={{
+                  width: 12,
+                  height: 12,
+                  background: SERIES_COLORS[si % SERIES_COLORS.length],
+                  borderRadius: 2,
+                  display: 'inline-block',
+                }}
+              />
+              {s.label}
+            </span>
+          ))}
+        </div>
+      ) : null}
     </div>
   )
 }

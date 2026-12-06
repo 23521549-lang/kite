@@ -1,6 +1,21 @@
 /* Knowledge page only. Dark indigo Kite theme: bg #070709, panel #17171d, accent #6c6ce5. */
+
+/* Điểm 7 (Thuận chấm 03/12): khoảng trống đen bên phải không nằm trong
+   trang này — đo bounding box cho thấy khung đọc chạm mép phải của
+   .knowledge-body (gap 0) ở mọi trạng thái. Khoảng dư nằm ngoài main:
+   .kite-main bị trần max-width 1360px (app.css) nên màn 1920 dư 352px,
+   panel thu 64px ở 1440 dư 16px. Kiến thức là bố cục hai khung toàn
+   chiều cao, nên bỏ trần riêng cho trang này: cây + khung đọc giãn hết
+   chiều ngang vùng nội dung. Trình duyệt không hỗ trợ :has() giữ hành
+   vi cũ (vẫn đầy trần 1360px), không vỡ layout. */
+.kite-main:has(.knowledge-page) {
+  max-width: none;
+}
+
 .knowledge-page {
-  height: calc(100dvh - 52px - 32px);
+  /* .kite-main padding 22px trên + 40px dưới (app.css); công thức cũ trừ
+     52px topbar + 32px của shell trước REDO-100 làm khung hụt 22px đáy. */
+  height: calc(100dvh - 62px);
   min-height: 480px;
   display: flex;
   flex-direction: column;
@@ -20,22 +35,22 @@
 }
 
 .knowledge-head h1 {
-  font-size: 20px;
-  line-height: 1.2;
+  font-size: 27px;
+  line-height: 1.5;
   margin: 0;
-  font-weight: 700;
+  font-weight: 800;
 }
 
 .knowledge-body {
   flex: 1;
   min-height: 0;
   display: flex;
-  gap: 12px;
+  gap: 16px;
 }
 
 .knowledge-panel {
   background: #17171d;
-  border: 1px solid #26262e;
+  border: 1px solid #2a2a34;
   border-radius: 12px;
   display: flex;
   flex-direction: column;
@@ -44,7 +59,7 @@
 }
 
 .knowledge-tree {
-  width: 340px;
+  width: 324px;
   flex: none;
 }
 
@@ -67,27 +82,84 @@
   height: 0;
 }
 
-.knowledge-tree-tabs {
-  padding: 12px 12px 0;
+/* Pill tab bar "Kiến thức" / "Chờ duyệt" — same values as the Chat right
+   panel's .chat-pill-tabs (demo .cs-tabs): #101016 pill, #2a2a34 border,
+   active tab #2c2c3e, count pill #c9c9ff on indigo tint. */
+.kn-pill-tabs {
+  display: flex;
+  min-width: 0;
+  background: #101016;
+  border: 1px solid #2a2a34;
+  border-radius: 999px;
+  padding: 4px;
+  margin: 12px 12px 0;
   flex: none;
 }
-
-/* Real pending count on the "Chờ duyệt" pill tab (from the back end's list). */
-.kn-tab-count {
-  display: inline-block;
-  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  line-height: 1;
-  background: rgba(108, 108, 229, 0.28);
+.kn-pill-tab {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 0;
   border-radius: 999px;
-  padding: 2px 7px;
-  margin-left: 2px;
-  vertical-align: 1px;
+  background: transparent;
+  color: #9a9aa8;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 4px;
+  min-height: 38px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kn-pill-tab svg {
+  flex: none;
+}
+.kn-pill-count {
+  color: #c9c9ff;
+  background: rgba(108, 108, 229, 0.16);
+  border: 1px solid #34345e;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+.kn-pill-tab.active .kn-pill-count {
+  color: #fff;
+  border-color: #4a4a6e;
+}
+.kn-pill-sep {
+  flex: 0 0 1px;
+  width: 1px;
+  background: #2e2e3a;
+  margin: 7px 2px;
+}
+.kn-pill-tab.active {
+  background: #2c2c3e;
+  color: #fff;
+}
+.kn-pill-tab:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 1px;
 }
 
 .knowledge-tree-search {
-  padding: 12px 12px 8px;
+  padding: 8px 12px 8px;
   flex: none;
+}
+/* Demo search input: #101016 / #2e2e3a, 40px, text #f2f2f5. */
+.knowledge-tree-search .mantine-TextInput-input {
+  background: #101016;
+  border-color: #2e2e3a;
+  color: #f2f2f5;
+  height: 40px;
+  font-size: 14px;
 }
 
 .knowledge-tree-body {
@@ -103,7 +175,7 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: inherit;
+  color: #dcdce6;
   font: inherit;
   font-size: 13.5px;
   text-align: left;
@@ -113,37 +185,193 @@
 .kn-row:hover {
   background: rgba(108, 108, 229, 0.12);
 }
+/* Keyboard focus on a tree row: the same 2px accent ring as the pill tabs
+   (.kn-pill-tab:focus-visible), inset so the scroll frame never clips it. */
+.kn-row:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: -2px;
+}
 .kn-row--selected {
-  background: rgba(108, 108, 229, 0.22);
-  box-shadow: inset 2px 0 0 #6c6ce5;
+  background: rgba(108, 108, 229, 0.16);
 }
 .kn-row--folder {
   font-weight: 600;
+  color: #f2f2f5;
+}
+/* Demo: file icon #a5a5f5, folder icon muted #9a9aa8 (chevron keeps dimmed). */
+.kn-row > svg {
+  color: #a5a5f5;
+}
+.kn-row--folder > svg {
+  color: #9a9aa8;
 }
 .kn-row-label {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.kn-row-name {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Secondary line under a row label (full repo path when two repos share
+   a short name): small, dimmed, mono like the breadcrumb chip. */
+.kn-row-sub {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--mantine-color-dimmed);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Kind tag on pending rows ("Bài học" / "File"): same pill language as
+   .kn-pill, sized for a tree row. */
+.kn-row-tag {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid #34345e;
+  color: #c9c9ff;
+}
+/* Section heading inside the pending tab ("File chờ duyệt"). */
+.kn-pending-section {
+  padding: 12px 8px 4px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #9a9aa8;
 }
 .kn-row .kn-chev {
   flex: none;
   display: flex;
   color: var(--mantine-color-dimmed);
 }
+/* Count in a circle at the row's right end (demo §7 .cnt): #101016 with a
+   #26262f border, 11.5px/700 #6d6d7c; wider counts stretch into a pill of
+   the same height (~21.5px via line-height 1.7 + 1px border). */
 .kn-count {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--mantine-color-dimmed);
-  background: rgba(255, 255, 255, 0.06);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.7;
+  color: #6d6d7c;
+  background: #101016;
+  border: 1px solid #26262f;
   border-radius: 999px;
-  padding: 1px 7px;
+  padding: 0 7px;
 }
 .kn-empty {
   padding: 4px 8px 4px 30px;
   font-size: 13px;
   color: var(--mantine-color-dimmed);
+}
+/* Pending-queue load failure: the error plus a retry, in place of the
+   empty state (a failed fetch must never read as "nothing pending"). */
+.kn-load-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px;
+}
+
+/* Skeletons (Việc 4): pure-CSS shimmer bars shaped like the tree rows and
+   the reader frame they stand in for — same shimmer language as Chat's
+   .chat-skel, page-local names so this page never depends on Chat.css.
+   Shown only while the first load is in flight; the real (possibly
+   empty) content replaces them the render the data lands. */
+.kn-skel {
+  display: block;
+  border-radius: 6px;
+  background: linear-gradient(100deg, #20202a 40%, #2c2c3a 50%, #20202a 60%);
+  background-size: 200% 100%;
+  animation: kn-shimmer 1.5s ease-in-out infinite;
+}
+@keyframes kn-shimmer {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
+}
+/* Tree rows: same geometry as .kn-row (6px/8px padding, 18px per depth,
+   chevron slot before the icon, count pill at the right end). */
+.kn-skel-tree {
+  padding: 2px 0 8px;
+}
+.kn-skel-trow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+.kn-skel-ticon {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  margin-left: 20px;
+  flex: none;
+}
+.kn-skel-tlabel {
+  height: 11px;
+}
+.kn-skel-tcount {
+  width: 22px;
+  height: 20px;
+  border-radius: 999px;
+  margin-left: auto;
+  flex: none;
+}
+/* Reader frame: fills the reader panel like the real head + scroll area. */
+.kn-skel-reader {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.kn-skel-title {
+  height: 20px;
+}
+.kn-skel-crumb {
+  height: 26px;
+  border-radius: 7px;
+}
+.kn-skel-meta {
+  height: 11px;
+}
+.kn-skel-btn {
+  width: 104px;
+  height: 36px;
+  border-radius: 8px;
+}
+/* Lines inside the framed reader body sit on #101016, so they shimmer one
+   step lighter (same pairing as Chat's bubble bars). */
+.knowledge-reader-body .kn-skel {
+  background: linear-gradient(100deg, #26262f 40%, #34343f 50%, #26262f 60%);
+  background-size: 200% 100%;
+}
+.kn-skel-h {
+  height: 15px;
+  margin: 10px 0 12px;
+}
+.kn-skel-line {
+  height: 11px;
+  margin: 7px 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .kn-skel {
+    animation: none;
+  }
 }
 
 .knowledge-reader-head {
@@ -162,10 +390,11 @@
   flex-wrap: wrap;
 }
 .knowledge-reader-title h2 {
-  font-size: 16px;
+  font-size: 18px;
   line-height: 1.3;
   margin: 0;
-  font-weight: 700;
+  font-weight: 800;
+  color: #f2f2f5;
   word-break: break-word;
 }
 .kn-crumbs {
@@ -173,13 +402,38 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
-  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: var(--mantine-color-dimmed);
 }
-.kn-crumbs b {
-  color: var(--mantine-color-text);
-  font-weight: 600;
+/* Breadcrumb is ONE chip (demo .md-path): full path in one pill. */
+.kn-crumbs .md-path {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  color: #a5a5f5;
+  background: #101016;
+  border: 1px solid #26262f;
+  border-radius: 7px;
+  padding: 5px 10px;
+  word-break: break-all;
+}
+/* Pills (demo .pill): transparent bg + border + normal-case text — never a
+   Mantine light Badge (solid bg + UPPERCASE). */
+.kn-pill {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid #34345e;
+  color: #c9c9ff;
+  background: transparent;
+  white-space: nowrap;
+}
+.kn-pill.green {
+  border-color: #2f5a3e;
+  color: #7ed6a8;
+}
+.kn-pill.amber {
+  border-color: #6b5420;
+  color: #f0c169;
 }
 .kn-meta {
   font-size: 12.5px;
@@ -191,27 +445,131 @@
   font-size: 11.5px;
 }
 
-.knowledge-reader-body {
-  padding: 16px 20px 20px;
+/* Reader scroll area: page padding around the framed markdown body. */
+.knowledge-reader-scroll {
+  padding: 14px 18px 18px;
 }
-.knowledge-reader-body .md {
-  max-width: 860px;
+
+.knowledge-reader-body {
+  background: #101016;
+  border: 1px solid #26262f;
+  border-radius: 8px;
+  padding: 6px 16px 12px;
 }
 
 .kn-editor {
-  flex: 1;
-  min-height: 0;
+  flex: none;
   display: flex;
   flex-direction: column;
   padding: 14px 18px;
   gap: 10px;
 }
-.kn-editor textarea {
-  flex: 1;
-  min-height: 0;
+/* D-29: the Mantine Textarea root stretched (flex:1) but its inner
+   wrapper is a plain block, so the <textarea> collapsed to its default
+   ~55px height and the Save/Cancel row fell to the panel bottom. The
+   whole chain — root, wrapper, input — must be flex for the textarea to
+   size at all. Demo (textarea.md-edit): min-height 320px, buttons right
+   below it — NOT stretched to fill the panel, so the editor stays
+   content-height (flex:none) with a 320px textarea. */
+.kn-editor .mantine-Textarea-root {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+.kn-editor .mantine-Textarea-wrapper {
+  flex: none;
+  display: flex;
+}
+.kn-editor .mantine-Textarea-input {
+  flex: none;
+  min-height: 320px;
+  width: 100%;
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px;
   line-height: 1.6;
+  background: #101016;
+  border-color: #2e2e3a;
+  color: #f2f2f5;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.kn-editor .mantine-Textarea-input:focus {
+  border-color: #6c6ce5;
+}
+.kn-editor .mantine-Textarea-input::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.kn-editor > .mantine-Group-root {
+  flex: none;
+}
+
+/* Buttons (demo .btn-create / .btn-sm): accent #6c6ce5, no Mantine indigo
+   (#3b5bdb) / light (#1b2864) / teal (#099268). Specificity beats Mantine's
+   variant rules; the --button-* vars are set too so hover states match. */
+.knowledge-page .mantine-Button-root.kn-btn-pri {
+  --button-bg: #6c6ce5;
+  --button-hover: #5555d6;
+  --button-color: #fff;
+  --button-bd: #6c6ce5;
+  background: #6c6ce5;
+  border-color: #6c6ce5;
+  color: #fff;
+  min-height: 36px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  border-radius: 8px;
+}
+.knowledge-page .mantine-Button-root.kn-btn-pri:hover {
+  background: #5555d6;
+}
+.knowledge-page .mantine-Button-root.kn-btn-dark {
+  --button-bg: #1d1d25;
+  --button-hover: #26264a;
+  --button-color: #f2f2f5;
+  --button-bd: #2a2a34;
+  background: #1d1d25;
+  border-color: #2a2a34;
+  color: #f2f2f5;
+  min-height: 36px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  border-radius: 8px;
+}
+.knowledge-page .mantine-Button-root.kn-btn-dan {
+  --button-bg: #1d1d25;
+  --button-hover: #26264a;
+  --button-color: #f08383;
+  --button-bd: #2a2a34;
+  background: #1d1d25;
+  border-color: #2a2a34;
+  color: #f08383;
+  min-height: 36px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  border-radius: 8px;
+}
+/* Header "Nạp file" (demo .btn-create): 14.5px/600, 40px, #6c6ce5. */
+.knowledge-page .mantine-Button-root.kn-btn-create {
+  --button-bg: #6c6ce5;
+  --button-hover: #5555d6;
+  --button-color: #fff;
+  --button-bd: #6c6ce5;
+  background: #6c6ce5;
+  border-color: #6c6ce5;
+  color: #fff;
+  min-height: 40px;
+  padding: 9px 18px;
+  font-size: 14.5px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+.knowledge-page .mantine-Button-root.kn-btn-create:hover {
+  background: #5555d6;
 }
 
 .knowledge-empty-reader {
@@ -229,7 +587,7 @@
 @media (max-width: 768px) {
   .knowledge-page {
     height: auto;
-    min-height: calc(100dvh - 52px - 32px);
+    min-height: calc(100dvh - 62px);
     overflow: visible;
   }
   .knowledge-body {
@@ -238,12 +596,15 @@
   }
   .knowledge-tree {
     width: 100%;
-    max-height: 46dvh;
+    max-height: 52vh;
   }
   .knowledge-reader {
     min-height: 52dvh;
   }
+  .knowledge-reader-scroll {
+    padding: 12px 14px 16px;
+  }
   .knowledge-reader-body {
-    padding: 14px 14px 18px;
+    padding: 6px 14px 12px;
   }
 }

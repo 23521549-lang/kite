@@ -6,13 +6,11 @@
 // Detail route /environments/<id> giữ nguyên các tab cũ (Overview |
 // Sessions & Tasks | Context | Lessons). Không hiện chi tháng.
 import {
-  ActionIcon,
   Alert,
   Badge,
   Button,
   Card,
   Code,
-  Divider,
   Grid,
   Group,
   Modal,
@@ -27,23 +25,15 @@ import {
   TextInput,
 } from '@mantine/core'
 import {
-  IconBrandGithub,
-  IconCode,
-  IconDotsVertical,
-  IconEye,
   IconFolder,
-  IconKey,
-  IconMap,
-  IconPencil,
-  IconPlus,
   IconRefresh,
   IconSearch,
-  IconTrash,
 } from '@tabler/icons-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './Environments.css'
 import {
   createEnvironmentFull,
+  codemapBuiltAtOf,
   envCounts,
   fetchContextBundle,
   isDefaultEnv,
@@ -51,12 +41,14 @@ import {
   knowledgeUrlForEnv,
   loadDeleteBlockers,
   loadEnvironments,
-  nodeCountOf,
+  localRepoName,
+  nodeCountOfCard,
   openChatForEnv,
   removeEnvironment,
   splitLesson,
   type CreateEnvInput,
   type DeleteBlockers,
+  type EnvCardRow,
   type EnvContextData,
 } from './Environments.api'
 import {
@@ -91,8 +83,12 @@ import {
 } from '../api'
 import { ConfirmButton, Empty, KeyValue, Loading, Page, StateBadge } from '../components/common'
 import { useT } from '../i18n'
+import { translateBeError } from '../beError.i18n'
+import { envCreateDraftKey, envDescDraftKey, envPatDraftKey } from '../formDraft'
+import { useFormDraft } from '../useFormDraft'
+import { envDescriptionErrorCode, envDescriptionLength } from './envDescriptionValidation'
 import { go } from '../router'
-import { attempt, fmtTime, notifyError, num, useLoad } from '../util'
+import { attempt, fmtTime, notifyError, num, toDate, useLoad } from '../util'
 import { get } from '../api'
 
 export default function Environments({ parts }: { parts: string[] }) {
@@ -101,13 +97,50 @@ export default function Environments({ parts }: { parts: string[] }) {
   const tab = parts[1] ?? 'overview'
   const { data, error, reload } = useLoad(() => loadEnvironments(), [])
   const envs = data ?? null
-  const sessionsAll = useLoad(() => listChatSessions().catch(() => [] as KiteChatSession[]), [])
   const [createOpen, setCreateOpen] = useState(parts[0] === 'new')
   useEffect(() => {
     if (parts[0] === 'new') setCreateOpen(true)
   }, [parts[0]])
   const env = id && id !== 'new' ? envs?.find((e) => e.id === id) : null
-  if (!envs) return <Page title={t('env.title')}>{<Loading error={error} />}</Page>
+  // The create modal needs no list data, so it is shared by the loading
+  // shell below and the loaded list (a /environments/new deep link opens
+  // it over the skeleton instead of waiting for the list fetch).
+  const createModal = createOpen ? (
+    <CreateEnvironmentModal
+      onClose={() => {
+        setCreateOpen(false)
+        if (parts[0] === 'new') go('/environments')
+      }}
+      onCreated={(created) => {
+        setCreateOpen(false)
+        reload()
+        go(`/environments/${encodeURIComponent(created.id)}`)
+      }}
+    />
+  ) : null
+  if (!envs) {
+    if (error) return <Page title={t('env.title')}>{<Loading error={error} onRetry={reload} />}</Page>
+    // First load in flight: skeleton shells shaped like the loaded page
+    // (card grid for the list, tab frame for a detail deep link). The
+    // real content — the Default-only empty state included — replaces
+    // them the render the data lands; nothing delays it.
+    if (id && id !== 'new') return <EnvDetailSkeleton id={id} tab={tab} />
+    return (
+      <div className="env-page">
+        <Page
+          title={t('env.title')}
+          actions={
+            <Button className="env-create-btn" onClick={() => setCreateOpen(true)}>
+              {t('env.create')}
+            </Button>
+          }
+        >
+          <EnvGridSkeleton />
+        </Page>
+        {createModal}
+      </div>
+    )
+  }
   if (id && id !== 'new' && !env)
     return (
       <Page title={t('env.title')}>
@@ -123,37 +156,135 @@ export default function Environments({ parts }: { parts: string[] }) {
       <Page
         title={t('env.title')}
         actions={
-          <Button leftSection={<IconPlus size={16} />} onClick={() => setCreateOpen(true)}>
-            Tạo môi trường
+          <Button className="env-create-btn" onClick={() => setCreateOpen(true)}>
+            {t('env.create')}
           </Button>
         }
       >
-        <Text size="sm" c="dimmed" mb="md">
-          {t('env.subtitle')}
-        </Text>
         {envs.length <= 1 ? <Empty>{t('env.empty')}</Empty> : null}
-        <Grid>
+        <Grid gap={14}>
           {envs.map((e) => (
             <Grid.Col key={e.id} span={{ base: 12, sm: 6, lg: 4 }}>
-              <EnvCard env={e} sessions={sessionsAll.data ?? []} onChanged={reload} />
+              <EnvCard env={e} onChanged={reload} />
             </Grid.Col>
           ))}
         </Grid>
       </Page>
-      {createOpen ? (
-        <CreateEnvironmentModal
-          onClose={() => {
-            setCreateOpen(false)
-            if (parts[0] === 'new') go('/environments')
-          }}
-          onCreated={(created) => {
-            setCreateOpen(false)
-            reload()
-            go(`/environments/${encodeURIComponent(created.id)}`)
-          }}
-        />
-      ) : null}
+      {createModal}
     </div>
+  )
+}
+
+// Skeleton placeholders (Việc 4): pure-CSS shimmer bars shaped like the
+// card grid / detail panels they stand in for — the same convention as
+// Chat's HistorySkeleton. The bars are decorative (aria-hidden); each
+// container carries role="status" so assistive tech still hears that the
+// page is loading. They render only while data is in flight: once it
+// lands (the Default-only list included) the real empty state replaces
+// them in the same render, and reloads keep the previous data on screen.
+function EnvCardSkeleton() {
+  return (
+    <div className="env-skel-card" aria-hidden="true">
+      <div className="env-skel-card-head">
+        <span className="env-skel env-skel-dot" />
+        <span className="env-skel env-skel-name" style={{ width: '38%' }} />
+        <span className="env-skel env-skel-chip" />
+        <span className="env-skel env-skel-badge" />
+      </div>
+      <div className="env-skel-repo">
+        <span className="env-skel env-skel-repolabel" />
+        <span className="env-skel env-skel-repoval" style={{ width: '64%' }} />
+      </div>
+      <span className="env-skel env-skel-branch" />
+      <span className="env-skel env-skel-clean" />
+      <div className="env-skel-stats">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="env-skel-stat">
+            <span className="env-skel env-skel-statlabel" style={{ width: `${52 + (i % 2) * 14}%` }} />
+            <span className="env-skel env-skel-statval" style={{ width: '36%' }} />
+          </div>
+        ))}
+      </div>
+      <div className="env-spacer" />
+      <div className="env-skel-card-foot">
+        <span className="env-skel env-skel-footmeta" />
+        <span className="env-skel env-skel-dots" />
+      </div>
+    </div>
+  )
+}
+
+function EnvGridSkeleton() {
+  const t = useT()
+  return (
+    <div role="status" aria-label={t('common.loading')}>
+      <Grid gap={14}>
+        {[0, 1, 2, 3, 4, 5].map((i) => (
+          <Grid.Col key={i} span={{ base: 12, sm: 6, lg: 4 }}>
+            <EnvCardSkeleton />
+          </Grid.Col>
+        ))}
+      </Grid>
+    </div>
+  )
+}
+
+// Detail deep link while the list fetch is in flight: the real tab labels
+// and back button (neither needs data), a title bar where the env name
+// will land, and content bars in the active tab's panel.
+function EnvDetailSkeleton({ id, tab }: { id: string; tab: string }) {
+  const t = useT()
+  const active = ['overview', 'sessions', 'context', 'lessons'].includes(tab) ? tab : 'overview'
+  return (
+    <Page
+      title={<span className="env-skel env-skel-title" style={{ width: 180 }} aria-hidden="true" />}
+      actions={
+        <Button variant="light" onClick={() => go('/environments')}>
+          {t('env.detail-back')}
+        </Button>
+      }
+    >
+      <Tabs
+        value={active}
+        onChange={(v) => v && go(`/environments/${encodeURIComponent(id)}${v === 'overview' ? '' : `/${v}`}`)}
+      >
+        <Tabs.List>
+          <Tabs.Tab value="overview">{t('env.detail-overview')}</Tabs.Tab>
+          <Tabs.Tab value="sessions">{t('env.detail-sessions-tasks')}</Tabs.Tab>
+          <Tabs.Tab value="context">{t('env.detail-context')}</Tabs.Tab>
+          <Tabs.Tab value="lessons">{t('env.detail-lessons')}</Tabs.Tab>
+        </Tabs.List>
+        <Tabs.Panel value={active} pt="sm">
+          <div className="env-skel-panel">
+            <Loading variant="detail" rows={4} />
+          </div>
+        </Tabs.Panel>
+      </Tabs>
+    </Page>
+  )
+}
+
+// Generic line/table loadings in the tabs below use the shared Loading
+// skeleton variants (components/common.tsx, Agent V4-5); the skeletons
+// here are only the shapes no shared variant matches — the card grid,
+// the detail tab frame, and the context-modal row frames.
+
+// Context-modal list skeleton: the four .env-ctx-row frames with bars
+// where their titles/summaries land (the real rows would otherwise claim
+// "no codemap / 0 lessons" before the bundle arrives).
+function EnvCtxListSkeleton() {
+  const t = useT()
+  return (
+    <Stack gap="xs" role="status" aria-label={t('common.loading')}>
+      {[0, 1, 2, 3].map((i) => (
+        <div key={i} className="env-skel-ctxrow" aria-hidden="true">
+          <div className="env-skel-rowmain">
+            <span className="env-skel env-skel-line" style={{ width: `${30 + i * 7}%` }} />
+            <span className="env-skel env-skel-line" style={{ width: `${48 + i * 6}%` }} />
+          </div>
+        </div>
+      ))}
+    </Stack>
   )
 }
 
@@ -161,42 +292,38 @@ type MenuPos = { top?: number; bottom?: number; left: number }
 
 function EnvCard({
   env,
-  sessions,
   onChanged,
 }: {
-  env: EnvironmentRow
-  sessions: KiteChatSession[]
-  onChanged: () => void
+  env: EnvCardRow
+  onChanged: () => Promise<void>
 }) {
+  const t = useT()
   const isDefault = isDefaultEnv(env)
   const counts = envCounts(env)
-  const repoLabel = envRepoLabel(env)
+  // D4: thẻ Local lấy tên thư mục làm dòng Repo (envRepoLabel không lấy path).
+  const repoLabel = envRepoLabel(env) ?? localRepoName(env)
   const menuBtnRef = useRef<HTMLButtonElement>(null)
   const [menu, setMenu] = useState<MenuPos | null>(null)
   const [modal, setModal] = useState<'context' | 'delete' | 'pat' | 'desc' | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [rebuilding, setRebuilding] = useState(false)
-  // "Số node" lấy từ codemap của chính môi trường này (GET .../context);
-  // chưa build / lỗi / Default không repo -> hiện "—", không bịa số.
-  const ctx = useLoad(
-    () =>
-      isDefault
-        ? Promise.resolve(null as EnvContextData | null)
-        : getEnvContext(env.id).catch(() => null as EnvContextData | null),
-    [env.id, isDefault],
-  )
-  const nodes = nodeCountOf(ctx.data)
-  const codemapBuilding = ctx.data?.codemap?.status === 'building'
+  // SYN: "Số node" + ngày cập nhật codemap lấy thẳng từ env_card
+  // (node_count / codemap_built_at) — KHÔNG còn GET .../context riêng cho
+  // mỗi thẻ. Chưa build / graph hỏng / Default không repo -> "—", không bịa số.
+  const nodes = nodeCountOfCard(env)
 
   function openMenu() {
     const r = menuBtnRef.current?.getBoundingClientRect()
     if (!r) return
-    const width = 248
+    const width = 210
     const height = 320
     const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8))
-    // Mặc định mở lên trên; không đủ chỗ phía trên thì mở xuống dưới.
-    if (r.top >= height + 12) setMenu({ bottom: window.innerHeight - r.top + 6, left })
-    else setMenu({ top: r.bottom + 6, left })
+    // Như demo: mở xuống dưới khi đủ chỗ (hoặc chỗ dưới >= chỗ trên),
+    // ngược lên trên khi thiếu chỗ phía dưới.
+    const spaceBelow = window.innerHeight - r.bottom - 6 - 8
+    const spaceAbove = r.top - 6 - 8
+    if (spaceBelow >= height || spaceBelow >= spaceAbove) setMenu({ top: r.bottom + 6, left })
+    else setMenu({ bottom: window.innerHeight - r.top + 6, left })
   }
 
   useEffect(() => {
@@ -216,6 +343,13 @@ function EnvCard({
   }, [menu])
 
   async function openChat() {
+    // Fetch the session list at click time, not on page mount: the list
+    // is only needed for this open-or-create decision, a mount-time copy
+    // goes stale (a session created since would be missed and a
+    // duplicate created), and the mount fetch was wasted entirely on
+    // detail-route landings. A failed fetch falls back to "no sessions"
+    // — the same path the old mount-time catch took.
+    const sessions = await listChatSessions().catch(() => [] as KiteChatSession[])
     const sid = await attempt(() => openChatForEnv(env.id, sessions))
     if (sid) go(`/chat/${encodeURIComponent(sid)}`)
   }
@@ -223,7 +357,7 @@ function EnvCard({
   async function doSync() {
     setMenu(null)
     setSyncing(true)
-    await attempt(() => syncEnvironment(env.id), 'Đã đồng bộ')
+    await attempt(() => syncEnvironment(env.id), t('env.sync-done'))
     setSyncing(false)
     onChanged()
   }
@@ -231,60 +365,66 @@ function EnvCard({
   async function doRebuild() {
     setMenu(null)
     setRebuilding(true)
-    await attempt(() => rebuildCodemap(env.id), 'Đã gửi yêu cầu tạo lại bản đồ code')
+    await attempt(() => rebuildCodemap(env.id), t('env.rebuild-sent'))
     setRebuilding(false)
-    ctx.reload()
     onChanged()
   }
 
+  // Chân thẻ (demo): Mặc định -> "Mặc định"; có codemap -> "Codemap cập nhật DD/MM".
+  const builtAt = codemapBuiltAtOf(env)
+  const footText = isDefault
+    ? t('env.default-name')
+    : builtAt
+      ? t('env.codemap-updated', { date: formatDayMonth(builtAt) })
+      : ''
+
   return (
     <Card withBorder className="env-card">
-      <Group justify="space-between" align="flex-start" wrap="nowrap">
-        <div style={{ minWidth: 0 }}>
-          <Group gap="xs">
-            <Text fw={600} truncate>
-              {isDefault ? 'Mặc định' : envDisplayName(env)}
-            </Text>
-            <Badge variant="light" size="sm">
-              {kindLabel(env)}
-            </Badge>
-          </Group>
-          <Text size="sm" c="dimmed" truncate className="env-mono">
-            {repoLabel ?? env.path ?? '—'}
-          </Text>
-        </div>
-        <ActionIcon
-          ref={menuBtnRef}
-          variant="subtle"
-          aria-label="Mở menu môi trường"
-          onClick={() => (menu ? setMenu(null) : openMenu())}
-        >
-          <IconDotsVertical size={16} />
-        </ActionIcon>
-      </Group>
-      <Stack gap={2} mt="sm">
-        <Group gap="xs">
-          <Text size="sm">
-            Nhánh: <Code>{env.branch ?? '—'}</Code>
-          </Text>
-          <Text size="sm">
-            HEAD: <Code>{env.head ? env.head.slice(0, 8) : '—'}</Code>
-          </Text>
-          {env.clean === true ? (
-            <Badge color="teal" size="sm">
-              sạch
-            </Badge>
-          ) : env.clean === false ? (
-            <Badge color="orange" size="sm">
-              có thay đổi chưa commit
-            </Badge>
-          ) : null}
-        </Group>
-      </Stack>
-      <Grid mt="md" gap="xs">
+      <div className="env-card-head">
+        <span className={`env-status-dot ${env.clean === false ? 'dirty' : 'on'}`} aria-hidden="true" />
+        <span className="env-name" title={isDefault ? t('env.default-name') : envDisplayName(env)}>
+          {isDefault ? t('env.default-name') : envDisplayName(env)}
+        </span>
+        <span className={`env-kind-chip ${isDefault ? 'default' : env.kind === 'local' ? 'local' : ''}`}>
+          {kindLabel(env)}
+        </span>
+        <span className={`env-status-badge ${env.clean === false ? 'dirty' : 'clean'}`}>
+          {env.clean === false ? t('env.not-clean') : t('env.clean-badge')}
+        </span>
+      </div>
+      <div className="env-repo-line">
+        <div className="env-repo-label">Repo</div>
+        {repoLabel ? (
+          <div className="env-repo-val env-mono" title={repoLabel}>
+            {repoLabel}
+          </div>
+        ) : (
+          <div className="env-repo-val empty">{t('env.no-repo')}</div>
+        )}
+      </div>
+      <div className="env-branch-line">
+        {env.branch ? (
+          <>
+            <span className="env-bname env-mono">{env.branch}</span>
+            <span>HEAD</span>
+            <span className="env-head">{env.head ? env.head.slice(0, 7) : '—'}</span>
+          </>
+        ) : (
+          <span>{t('env.no-branch')}</span>
+        )}
+      </div>
+      <div className={`env-clean-line ${env.clean === false ? 'dirty' : 'clean'}`}>
+        <span className="env-cdot" />
+        {env.clean === false
+          ? t('env.dirty-line')
+          : env.clean === true
+            ? t('env.clean-line')
+            : t('env.clean-badge')}
+      </div>
+      <Grid mt={12} gap={10}>
         <Grid.Col span={6}>
           <div className="env-stat">
-            <span className="env-stat-label">Phiên chat</span>
+            <span className="env-stat-label">{t('env.chat-sessions')}</span>
             <span className="env-stat-value">{num(counts.sessions)}</span>
           </div>
         </Grid.Col>
@@ -292,7 +432,7 @@ function EnvCard({
           <button
             type="button"
             className="env-stat env-stat-btn"
-            aria-label="Phiên và Task — mở Chat"
+            aria-label={t('env.sessions-tasks-aria')}
             onClick={openChat}
           >
             <span className="env-stat-label">Task</span>
@@ -300,23 +440,39 @@ function EnvCard({
           </button>
         </Grid.Col>
         <Grid.Col span={6}>
-          <button
-            type="button"
-            className="env-stat env-stat-btn"
-            aria-label="Bài học — mở Kiến thức"
-            onClick={() => go(knowledgeUrlForEnv())}
-          >
-            <span className="env-stat-label">Bài học</span>
-            <span className="env-stat-value">{num(counts.lessons)}</span>
-          </button>
-        </Grid.Col>
-        <Grid.Col span={6}>
           <div className="env-stat">
-            <span className="env-stat-label">Số node</span>
+            <span className="env-stat-label">{t('env.node-count')}</span>
             <span className="env-stat-value">{nodes === null ? '—' : num(nodes)}</span>
           </div>
         </Grid.Col>
+        <Grid.Col span={6}>
+          <button
+            type="button"
+            className="env-stat env-stat-btn"
+            aria-label={t('env.lessons-aria')}
+            onClick={() => go(knowledgeUrlForEnv())}
+          >
+            <span className="env-stat-label">{t('env.detail-lessons')}</span>
+            <span className="env-stat-value">{num(counts.lessons)}</span>
+          </button>
+        </Grid.Col>
       </Grid>
+      <div className="env-spacer" />
+      <div className="env-card-foot">
+        <span className="env-foot-meta">{footText}</span>
+        <div className="env-menu-wrap">
+          <button
+            type="button"
+            ref={menuBtnRef}
+            className="env-btn-dots"
+            aria-label={t('env.menu-aria')}
+            aria-expanded={!!menu}
+            onClick={() => (menu ? setMenu(null) : openMenu())}
+          >
+            ⋯
+          </button>
+        </div>
+      </div>
       {menu ? (
         <>
           <div style={{ position: 'fixed', inset: 0, zIndex: 399 }} onClick={() => setMenu(null)} />
@@ -331,7 +487,7 @@ function EnvCard({
                 go(`/environments/${encodeURIComponent(env.id)}`)
               }}
             >
-              <IconEye size={15} /> Xem chi tiết
+              {t('env.view-detail')}
             </button>
             <button
               type="button"
@@ -340,19 +496,20 @@ function EnvCard({
                 setModal('context')
               }}
             >
-              <IconMap size={15} /> Ngữ cảnh
+              {t('env.detail-context')}
             </button>
-            <button type="button" disabled={isDefault || syncing} onClick={doSync}>
-              <IconRefresh size={15} /> Đồng bộ
+            <div className="env-menu-sep" />
+            <button type="button" disabled={isDefault || syncing} title={isDefault ? t('env.menu.sync-default') : undefined} onClick={doSync}>
+              {t('env.sync')}
             </button>
             <button
               type="button"
               disabled={isDefault || env.kind !== 'github'}
               title={
                 isDefault
-                  ? 'Môi trường Mặc định không dùng PAT'
+                  ? t('env.menu.pat-default')
                   : env.kind !== 'github'
-                    ? 'Chỉ repo GitHub mới dùng PAT'
+                    ? t('env.menu.pat-github-only')
                     : undefined
               }
               onClick={() => {
@@ -360,39 +517,34 @@ function EnvCard({
                 setModal('pat')
               }}
             >
-              <IconKey size={15} /> Quản lý PAT
+              {t('env.pat-manage')}
             </button>
             <button
               type="button"
               disabled={isDefault}
-              title={isDefault ? 'Môi trường Mặc định không có mô tả riêng' : undefined}
+              title={isDefault ? t('env.menu.desc-default') : undefined}
               onClick={() => {
                 setMenu(null)
                 setModal('desc')
               }}
             >
-              <IconPencil size={15} /> Sửa mô tả
+              {t('env.desc-edit')}
             </button>
-            <button
-              type="button"
-              disabled={isDefault || rebuilding || codemapBuilding}
-              title={isDefault ? 'Môi trường Mặc định không có repo để tạo bản đồ code' : undefined}
-              onClick={doRebuild}
-            >
-              <IconCode size={15} /> Xây lại codemap
+            <button type="button" disabled={isDefault || rebuilding} title={isDefault ? t('env.menu.rebuild-default') : undefined} onClick={doRebuild}>
+              {t('env.rebuild-codemap')}
             </button>
-            <Divider my={4} />
+            <div className="env-menu-sep" />
             <button
               type="button"
               className="env-menu-danger"
               disabled={isDefault}
-              title={isDefault ? 'Không xóa được môi trường Mặc định' : undefined}
+              title={isDefault ? t('env.menu.delete-default') : undefined}
               onClick={() => {
                 setMenu(null)
                 setModal('delete')
               }}
             >
-              <IconTrash size={15} /> Xóa
+              {t('env.menu-delete')}
             </button>
           </div>
         </>
@@ -415,6 +567,14 @@ function RequiredMark() {
   return <span className="env-required">*</span>
 }
 
+// "27/11" từ built_at của codemap (epoch giây như toDate xử lý, hoặc ISO);
+// không parse được -> ''.
+function formatDayMonth(value: string | number): string {
+  const d = toDate(value)
+  if (!d) return ''
+  return `${d.getDate()}/${d.getMonth() + 1}`
+}
+
 function CreateEnvironmentModal({
   onClose,
   onCreated,
@@ -422,64 +582,124 @@ function CreateEnvironmentModal({
   onClose: () => void
   onCreated: (env: EnvironmentRow) => void
 }) {
-  const [kind, setKind] = useState<'github' | 'local'>('github')
-  const [name, setName] = useState('')
-  const [branch, setBranch] = useState('main')
-  const [url, setUrl] = useState('')
-  const [path, setPath] = useState('')
-  const [pat, setPat] = useState('')
-  const [description, setDescription] = useState('')
+  // Bản nháp form (fix-draft-language): rời trang đổi ngôn ngữ rồi quay
+  // lại mở modal là còn nguyên giá trị đã nhập; tạo thành công mới xóa.
+  const { initial: draftInitial, save: saveDraft, clear: clearDraft } = useFormDraft(envCreateDraftKey(), {
+    kind: 'github' as 'github' | 'local',
+    name: '',
+    branch: 'main',
+    url: '',
+    path: '',
+    pat: '',
+    description: '',
+  })
+  const [kind, setKind] = useState<'github' | 'local'>(draftInitial.kind)
+  const [name, setName] = useState(draftInitial.name)
+  const [branch, setBranch] = useState(draftInitial.branch)
+  const [url, setUrl] = useState(draftInitial.url)
+  const [path, setPath] = useState(draftInitial.path)
+  const [pat, setPat] = useState(draftInitial.pat)
+  const [description, setDescription] = useState(draftInitial.description)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const t = useT()
+  useEffect(() => {
+    saveDraft({ kind, name, branch, url, path, pat, description })
+  }, [kind, name, branch, url, path, pat, description, saveDraft])
+  // Mô tả gửi đi là bản đã trim (createEnvironmentFull) nên validation
+  // đếm trên bản trim; quá 2000 ký tự thì lỗi tại trường + khóa nút Tạo
+  // (0 request) thay vì maxLength cắt lặng như trước.
+  const descError = envDescriptionErrorCode(description.trim())
   // Nhánh bắt buộc khi GitHub (clone từ URL); với Local back end từ chối
   // branch khi không có URL nên ô Nhánh được ẩn hẳn (xem Environments.api.ts).
   const valid =
-    name.trim() !== '' && (kind === 'github' ? url.trim() !== '' && branch.trim() !== '' : path.trim() !== '')
+    name.trim() !== '' &&
+    descError === null &&
+    (kind === 'github' ? url.trim() !== '' && branch.trim() !== '' : path.trim() !== '')
   async function submit() {
     setBusy(true)
     setError(null)
     try {
       const input: CreateEnvInput = { name, kind, branch, url, path, pat, description }
       const { env, descriptionSaved } = await createEnvironmentFull(input)
+      clearDraft()
       if (!descriptionSaved) {
-        notifyError('Đã tạo môi trường nhưng chưa lưu được mô tả — sửa lại ở menu ⋯ > Sửa mô tả.')
+        notifyError(t('env.created-desc-unsaved'))
       }
       onCreated(env)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(translateBeError(e instanceof Error ? e.message : String(e)))
     } finally {
       setBusy(false)
     }
   }
   return (
-    <Modal opened onClose={onClose} title="Tạo môi trường" size="md">
-      <Stack gap="xs">
+    <Modal
+      opened
+      onClose={onClose}
+      title={t('env.create')}
+      size={620}
+      centered
+      classNames={{ content: 'env-modal-content env-create-modal', title: 'env-modal-title' }}
+    >
+      {/* gap 9 (demo 12): bù chiều cao dòng ghi chú PAT (F-03, +19,39px)
+          — 5 khe × 3px = 15px. Đo thật 02/12 (dist + Chrome, 1440×900):
+          modal cao 543,83px, demo 544,5px (lệch −0,67px, trong ±2px). */}
+      <Stack gap={9}>
         {error ? <Alert color="red">{error}</Alert> : null}
         <TextInput
           label={
             <span>
-              Tên môi trường <RequiredMark />
+              {t('env.create-name')} <RequiredMark />
             </span>
           }
-          placeholder="vd: kite"
-          description="Chỉ gồm chữ, số, '.', '_' , '-'."
+          placeholder="vd: billing-api"
           value={name}
           onChange={(e) => setName(e.currentTarget.value)}
         />
-        <Select
-          label={
-            <span>
-              Loại <RequiredMark />
-            </span>
-          }
-          data={[
-            { value: 'github', label: 'GitHub' },
-            { value: 'local', label: 'Local' },
-          ]}
-          value={kind}
-          onChange={(v) => setKind(v === 'local' ? 'local' : 'github')}
-          allowDeselect={false}
-        />
+        {kind === 'github' ? (
+          <div className="env-form-row">
+            <Select
+              label={
+                <span>
+                  {t('env.form-kind')} <RequiredMark />
+                </span>
+              }
+              data={[
+                { value: 'github', label: 'GitHub' },
+                { value: 'local', label: 'Local' },
+              ]}
+              value={kind}
+              onChange={(v) => setKind(v === 'local' ? 'local' : 'github')}
+              allowDeselect={false}
+            />
+            <TextInput
+              label={
+                <span>
+                  {t('env.branch')} <RequiredMark />
+                </span>
+              }
+              placeholder="main"
+              value={branch}
+              onChange={(e) => setBranch(e.currentTarget.value)}
+            />
+          </div>
+        ) : (
+          <Select
+            label={
+              <span>
+                {t('env.form-kind')} <RequiredMark />
+              </span>
+            }
+            data={[
+              { value: 'github', label: 'GitHub' },
+              { value: 'local', label: 'Local' },
+            ]}
+            value={kind}
+            onChange={(v) => setKind(v === 'local' ? 'local' : 'github')}
+            allowDeselect={false}
+          />
+        )}
         {kind === 'github' ? (
           <>
             <TextInput
@@ -488,25 +708,15 @@ function CreateEnvironmentModal({
                   URL repo <RequiredMark />
                 </span>
               }
-              placeholder="https://github.com/owner/repo"
+              placeholder="https://github.com/23521549-lang/ten-repo"
               value={url}
               onChange={(e) => setUrl(e.currentTarget.value)}
-              leftSection={<IconBrandGithub size={16} />}
             />
             <TextInput
-              label={
-                <span>
-                  Nhánh <RequiredMark />
-                </span>
-              }
-              placeholder="main"
-              value={branch}
-              onChange={(e) => setBranch(e.currentTarget.value)}
-            />
-            <PasswordInput
-              label="Token GitHub (PAT)"
-              placeholder="ghp_… hoặc github_pat_…"
-              description="Repo riêng cần PAT để clone/pull. PAT được lưu kín, không hiển thị lại."
+              type="password"
+              label="PAT"
+              placeholder="ghp_…"
+              description={t('env.pat-stored-note')}
               value={pat}
               onChange={(e) => setPat(e.currentTarget.value)}
             />
@@ -515,31 +725,33 @@ function CreateEnvironmentModal({
           <TextInput
             label={
               <span>
-                Đường dẫn repo <RequiredMark />
+                {t('env.repo-path')} <RequiredMark />
               </span>
             }
             placeholder="/home/ubuntu/sweetpaw"
-            description="Thư mục repo trên máy Kite (repo Git đã có ít nhất một commit)."
+            description={t('env.form-path-desc-github')}
             value={path}
             onChange={(e) => setPath(e.currentTarget.value)}
             leftSection={<IconFolder size={16} />}
           />
         )}
-        <Textarea
-          label="Mô tả"
-          placeholder="Repo này để làm gì, kiến trúc tóm tắt, quy ước…"
+        <TextInput
+          label={t('env.desc-label')}
+          placeholder={t('env.desc-placeholder')}
           value={description}
           onChange={(e) => setDescription(e.currentTarget.value)}
-          autosize
-          minRows={3}
-          maxLength={2000}
+          error={
+            descError
+              ? t('env.description-error-max', { count: envDescriptionLength(description.trim()) })
+              : undefined
+          }
         />
-        <Group justify="flex-end">
-          <Button variant="default" onClick={onClose}>
-            Thôi
+        <Group justify="flex-end" className="env-modal-foot">
+          <Button variant="default" size="md" onClick={onClose}>
+            {t('env.form-cancel')}
           </Button>
-          <Button leftSection={<IconPlus size={16} />} loading={busy} disabled={!valid} onClick={submit}>
-            Tạo môi trường
+          <Button disabled={busy || !valid} title={!busy && !valid ? t('env.create.reason') : undefined} aria-busy={busy} size="md" onClick={submit}>
+            {busy ? t('env.creating') : t('env.create')}
           </Button>
         </Group>
       </Stack>
@@ -550,6 +762,7 @@ function CreateEnvironmentModal({
 type CtxView = 'list' | 'codemap' | 'lessons' | 'desc' | 'repo'
 
 function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => void }) {
+  const t = useT()
   const isDefault = isDefaultEnv(env)
   const [view, setView] = useState<CtxView>('list')
   const [query, setQuery] = useState('')
@@ -580,13 +793,22 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
   }
 
   return (
-    <Modal opened onClose={onClose} title={`Ngữ cảnh — ${isDefault ? 'Mặc định' : envDisplayName(env)}`} size="lg">
+    <Modal
+      opened
+      onClose={onClose}
+      title={t('env.context-title', { name: isDefault ? t('env.default-name') : envDisplayName(env) })}
+      size="lg"
+      classNames={{ content: 'env-modal-content' }}
+    >
       {view !== 'list' ? (
         <Button variant="subtle" size="xs" mb="sm" onClick={back}>
-          ‹ Quay lại
+          {t('env.back')}
         </Button>
       ) : null}
       {view === 'list' ? (
+        bundle.loading && !bundle.data ? (
+          <EnvCtxListSkeleton />
+        ) : (
         <Stack gap="xs">
           <button type="button" className="env-ctx-row" disabled={isDefault} onClick={() => setView('codemap')}>
             <span>
@@ -595,32 +817,34 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
               </Text>
               <Text component="span" style={{ display: "block" }} size="xs" c="dimmed">
                 {isDefault
-                  ? '—'
+                  ? t('env.ctx.default-codemap')
                   : codemap?.status === 'ready'
-                    ? `${num(codemap.files)} file · ${num(codemap.symbols.total)} node`
+                    ? t('env.codemap-stats-short', { files: num(codemap.files), nodes: num(codemap.symbols.total) })
                     : codemap?.status === 'building'
-                      ? 'Đang tạo bản đồ code…'
-                      : 'Chưa tạo bản đồ code'}
+                      ? t('env.context-codemap-building')
+                      : codemap?.status === 'failed'
+                        ? t('env.codemap-failed-short')
+                        : t('env.codemap-not-built-short')}
               </Text>
             </span>
           </button>
           <button type="button" className="env-ctx-row" disabled={isDefault} onClick={() => setView('lessons')}>
             <span>
               <Text component="span" style={{ display: "block" }} fw={600} size="sm">
-                Bài học áp dụng
+                {t('env.lessons-applied')}
               </Text>
               <Text component="span" style={{ display: "block" }} size="xs" c="dimmed">
-                {isDefault ? '—' : `${num(lessons.length)} bài học`}
+                {isDefault ? t('env.ctx.default-lessons') : t('env.lessons-count', { n: num(lessons.length) })}
               </Text>
             </span>
           </button>
           <button type="button" className="env-ctx-row" disabled={isDefault} onClick={() => setView('desc')}>
             <span>
               <Text component="span" style={{ display: "block" }} fw={600} size="sm">
-                Mô tả
+                {t('env.desc-label')}
               </Text>
               <Text component="span" style={{ display: "block" }} size="xs" c="dimmed" lineClamp={1}>
-                {isDefault ? '—' : description || 'Chưa có mô tả.'}
+                {isDefault ? t('env.ctx.default-desc') : description || t('env.no-desc')}
               </Text>
             </span>
           </button>
@@ -630,79 +854,80 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
                 Repo
               </Text>
               <Text component="span" style={{ display: "block" }} size="xs" c="dimmed" lineClamp={1}>
-                {isDefault ? '—' : (repoLabel ?? env.path ?? '—')}
+                {isDefault ? t('env.ctx.default-repo') : (repoLabel ?? env.path ?? '—')}
               </Text>
             </span>
           </button>
         </Stack>
+        )
       ) : null}
       {view === 'codemap' ? (
         <Stack gap="xs">
           {bundle.loading ? (
-            <Loading />
+            <Loading variant="block" height={180} />
           ) : !codemap || codemap.status === 'none' ? (
-            <Empty>Môi trường Mặc định không có repo nên không có bản đồ code.</Empty>
+            <Empty>{t('env.ctx.default-codemap')}</Empty>
           ) : codemap.status === 'not_built' ? (
             <Stack gap="xs">
               <Text size="sm" c="dimmed">
-                Chưa tạo bản đồ code cho repo này.
+                {t('env.context-codemap-not-built')}
               </Text>
               <div>
                 <Button
                   size="xs"
                   variant="light"
-                  loading={rebuilding}
-                  disabled={!codemap.graphify_available}
+                  disabled={rebuilding || !codemap.graphify_available}
+                  aria-busy={rebuilding}
                   onClick={async () => {
                     setRebuilding(true)
-                    await attempt(() => rebuildCodemap(env.id), 'Đã gửi yêu cầu tạo lại bản đồ code')
+                    await attempt(() => rebuildCodemap(env.id), t('env.rebuild-sent'))
                     setRebuilding(false)
                     bundle.reload()
                   }}
                 >
-                  Tạo bản đồ code
+                  {rebuilding ? t('env.codemap-creating') : t('env.codemap-create')}
                 </Button>
               </div>
               {!codemap.graphify_available ? (
                 <Text size="sm" c="dimmed">
-                  Chưa cài graphify — cài thêm bằng `pip install -e &quot;.[codemap]&quot;` để tạo bản đồ code.
+                  {t('env.context-codemap-unavailable')}
                 </Text>
               ) : null}
             </Stack>
           ) : codemap.status === 'building' ? (
-            <Loading label="Đang tạo bản đồ code…" />
+            <Loading label={t('env.context-codemap-building')} variant="block" height={180} />
           ) : codemap.status === 'failed' ? (
             <Stack gap="xs">
               <Text size="sm" c="red">
-                Tạo bản đồ code thất bại: {codemap.error ?? '—'}
+                {t('env.codemap-failed', { error: translateBeError(codemap.error ?? '—') })}
               </Text>
               <div>
                 <Button
                   size="xs"
                   variant="light"
-                  loading={rebuilding}
-                  disabled={!codemap.graphify_available}
+                  disabled={rebuilding || !codemap.graphify_available}
+                  aria-busy={rebuilding}
                   onClick={async () => {
                     setRebuilding(true)
-                    await attempt(() => rebuildCodemap(env.id), 'Đã gửi yêu cầu tạo lại bản đồ code')
+                    await attempt(() => rebuildCodemap(env.id), t('env.rebuild-sent'))
                     setRebuilding(false)
                     bundle.reload()
                   }}
                 >
-                  Tạo lại bản đồ code
+                  {rebuilding ? t('env.codemap-recreating') : t('env.context-codemap-rebuild')}
                 </Button>
               </div>
             </Stack>
           ) : codemap.status === 'unavailable' ? (
-            <Empty>Chưa cài graphify — cài thêm bằng `pip install -e &quot;.[codemap]&quot;` để tạo bản đồ code.</Empty>
+            <Empty>{t('env.context-codemap-unavailable')}</Empty>
           ) : (
             <Stack gap="xs">
               <Text size="sm" c="dimmed">
-                {num(codemap.files)} file · {num(codemap.symbols.total)} node · tạo lúc{' '}
+                {t('env.codemap-stats', { files: num(codemap.files), nodes: num(codemap.symbols.total) })}{' '}
                 {codemap.built_at ? fmtTime(codemap.built_at) : '—'}
               </Text>
               <TextInput
-                placeholder="Tìm theo tên file…"
+                placeholder={t('env.codemap-search')}
                 leftSection={<IconSearch size={15} />}
                 value={query}
                 onChange={(e) => setQuery(e.currentTarget.value)}
@@ -716,32 +941,32 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
                           {f.path}
                         </Text>
                         <Badge variant="light" size="sm">
-                          {num(f.symbols)} node
+                          {t('env.node-badge', { n: num(f.symbols) })}
                         </Badge>
                       </Group>
                     ))}
                   </Stack>
                 ) : (
-                  <Empty>Không tìm thấy file nào khớp.</Empty>
+                  <Empty>{t('env.no-match-file')}</Empty>
                 )}
               </ScrollArea.Autosize>
               <Text size="xs" c="dimmed">
-                Chỉ hiện các file nhiều ký hiệu nhất do back end trả về; tìm theo tên hàm cần endpoint liệt kê ký hiệu
-                (xem Environments.api.ts).
+                {t('env.codemap-top-note')}
               </Text>
               <div>
                 <Button
                   size="xs"
                   variant="light"
-                  loading={rebuilding}
+                  disabled={rebuilding}
+                  aria-busy={rebuilding}
                   onClick={async () => {
                     setRebuilding(true)
-                    await attempt(() => rebuildCodemap(env.id), 'Đã gửi yêu cầu tạo lại bản đồ code')
+                    await attempt(() => rebuildCodemap(env.id), t('env.rebuild-sent'))
                     setRebuilding(false)
                     bundle.reload()
                   }}
                 >
-                  Tạo lại bản đồ code
+                  {rebuilding ? t('env.codemap-recreating') : t('env.context-codemap-rebuild')}
                 </Button>
               </div>
             </Stack>
@@ -751,11 +976,11 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
       {view === 'lessons' ? (
         <Stack gap="xs">
           {bundle.loading ? (
-            <Loading />
+            <Loading rows={4} />
           ) : (
             <>
               <TextInput
-                placeholder="Tìm trong bài học…"
+                placeholder={t('env.lessons-search')}
                 leftSection={<IconSearch size={15} />}
                 value={query}
                 onChange={(e) => setQuery(e.currentTarget.value)}
@@ -764,7 +989,7 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
                 {expShown ? (
                   <Card withBorder mb="xs">
                     <Text fw={600} size="sm">
-                      Tài liệu kinh nghiệm đã duyệt
+                      {t('env.detail-experience')}
                     </Text>
                     <Text size="sm" style={{ whiteSpace: 'pre-wrap' }}>
                       {experience?.content ?? ''}
@@ -788,7 +1013,7 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
                     )
                   })
                 ) : !expShown ? (
-                  <Empty>Chưa có bài học nào.</Empty>
+                  <Empty>{t('env.detail-lessons-none')}</Empty>
                 ) : null}
               </ScrollArea.Autosize>
             </>
@@ -796,9 +1021,13 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
         </Stack>
       ) : null}
       {view === 'desc' ? (
-        <Text size="sm" style={{ whiteSpace: 'pre-wrap' }}>
-          {bundle.loading ? 'Đang tải…' : description || 'Chưa có mô tả.'}
-        </Text>
+        bundle.loading ? (
+          <Loading rows={3} />
+        ) : (
+          <Text size="sm" style={{ whiteSpace: 'pre-wrap' }}>
+            {description || t('env.no-desc')}
+          </Text>
+        )
       ) : null}
       {view === 'repo' ? (
         <Stack gap="xs">
@@ -812,7 +1041,7 @@ function ContextModal({ env, onClose }: { env: EnvironmentRow; onClose: () => vo
           </div>
           <div>
             <Text size="xs" c="dimmed">
-              Đường dẫn
+              {t('env.detail-path')}
             </Text>
             <Text size="sm" className="env-mono" style={{ wordBreak: 'break-all' }}>
               {env.path || '—'}
@@ -831,61 +1060,99 @@ function PatModal({
 }: {
   env: EnvironmentRow
   onClose: () => void
-  onChanged: () => void
+  onChanged: () => Promise<void>
 }) {
-  const [pat, setPat] = useState('')
+  const t = useT()
+  // Bản nháp PAT đã gõ dở (fix-draft-language): đóng modal/đổi ngôn ngữ
+  // rồi mở lại vẫn còn; lưu/xóa PAT thành công mới xóa nháp.
+  const { initial: draftInitial, save: saveDraft, clear: clearDraft } = useFormDraft(envPatDraftKey(env.id), { pat: '' })
+  const [pat, setPat] = useState(draftInitial.pat)
   const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    saveDraft({ pat })
+  }, [pat, saveDraft])
+  // Xóa PAT là thao tác phá hủy không hoàn tác được: bấm lần 1 chỉ "gác cò"
+  // (nút đổi thành "Xác nhận xóa PAT"), bấm lần 2 mới xóa thật, có busy
+  // (D12 — trước đây xóa ngay + đóng modal ngay, bấm đúp gọi DELETE lần 2).
+  // Làm inline 2 bước thay vì ConfirmButton chung: modal xác nhận của
+  // ConfirmButton nằm ở common.tsx (ngoài file trang) nên nền của nó vẫn
+  // là #242424 mặc định, vi phạm D9.
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   return (
-    <Modal opened onClose={onClose} title={`Quản lý PAT — ${envDisplayName(env)}`} size="md">
+    <Modal
+      opened
+      onClose={onClose}
+      title={t('env.pat-title', { name: envDisplayName(env) })}
+      size="md"
+      classNames={{ content: 'env-modal-content' }}
+    >
       <Stack gap="xs">
         <Text size="sm" c="dimmed">
-          {env.has_pat
-            ? 'Đã lưu PAT cho môi trường này.'
-            : 'Chưa có PAT. Repo công khai không cần PAT; repo riêng cần PAT để clone/pull.'}
+          {env.has_pat ? t('env.form-has-pat') : t('env.form-no-pat')}
         </Text>
         <PasswordInput
-          label="Token GitHub (PAT)"
-          placeholder="ghp_… hoặc github_pat_…"
-          description="Mỗi môi trường một PAT riêng, chỉ quyền đọc nội dung repo đó. PAT đã lưu không bao giờ hiển thị lại."
+          label={
+            <span>
+              {t('env.form-pat')} <RequiredMark />
+            </span>
+          }
+          placeholder={t('env.form-pat-ph')}
+          description={t('env.pat-help-short')}
           value={pat}
-          onChange={(e) => setPat(e.currentTarget.value)}
-          required
+          onChange={(e) => {
+            setPat(e.currentTarget.value)
+            setConfirmDelete(false)
+          }}
         />
         <Group gap="xs">
           <Button
             size="sm"
             disabled={!pat.trim() || busy}
-            loading={busy}
+            title={!busy && !pat.trim() ? t('env.pat.save-reason') : undefined}
+            aria-busy={busy}
             onClick={async () => {
               setBusy(true)
-              const res = await attempt(() => saveEnvironmentPat(env.id, pat.trim()), 'Đã lưu PAT')
-              setBusy(false)
+              const res = await attempt(() => saveEnvironmentPat(env.id, pat.trim()), t('env.form-pat-saved'))
               if (res !== undefined) {
-                onChanged()
+                clearDraft()
+                // Đợi danh sách tải lại xong rồi mới đóng: has_pat trên thẻ
+                // phải tươi khi mở lại modal, không hiện "Chưa có PAT" cũ.
+                await onChanged()
                 onClose()
               }
+              setBusy(false)
             }}
           >
-            Lưu PAT
+            {busy ? t('env.saving') : t('env.pat-save')}
           </Button>
           {env.has_pat ? (
             <Button
               size="sm"
               variant="light"
               color="red"
+              disabled={deleting}
+              aria-busy={deleting}
               onClick={async () => {
-                const res = await attempt(() => deleteEnvironmentPat(env.id), 'Đã xóa PAT')
+                if (!confirmDelete) {
+                  setConfirmDelete(true)
+                  return
+                }
+                setDeleting(true)
+                const res = await attempt(() => deleteEnvironmentPat(env.id), t('env.form-pat-deleted'))
                 if (res !== undefined) {
-                  onChanged()
+                  clearDraft()
+                  await onChanged()
                   onClose()
                 }
+                setDeleting(false)
               }}
             >
-              Xóa PAT
+              {deleting ? t('env.deleting') : confirmDelete ? t('env.pat-delete-confirm') : t('env.form-pat-delete')}
             </Button>
           ) : null}
           <Button size="sm" variant="default" onClick={onClose}>
-            Đóng
+            {t('env.close')}
           </Button>
         </Group>
       </Stack>
@@ -900,38 +1167,58 @@ function DescModal({
 }: {
   env: EnvironmentRow
   onClose: () => void
-  onChanged: () => void
+  onChanged: () => Promise<void>
 }) {
+  const t = useT()
   const ctx = useLoad(() => getEnvContext(env.id).catch(() => null as EnvContextData | null), [env.id])
-  const [desc, setDesc] = useState<string | null>(null)
+  // Bản nháp mô tả sửa dở (fix-draft-language): có nháp thì hiện nháp
+  // thay vì mô tả đã lưu; lưu thành công mới xóa nháp.
+  const { initial: draftInitial, hasDraft, save: saveDraft, clear: clearDraft } = useFormDraft(envDescDraftKey(env.id), { desc: '' })
+  const [desc, setDesc] = useState<string | null>(hasDraft ? draftInitial.desc : null)
+  useEffect(() => {
+    if (desc !== null) saveDraft({ desc })
+  }, [desc, saveDraft])
   const shown = desc ?? ctx.data?.description ?? env.description ?? ''
   const original = ctx.data?.description ?? env.description ?? ''
+  // Mô tả gửi nguyên văn như backend nhận: quá 2000 ký tự thì lỗi tại
+  // trường + khóa nút Lưu (0 PATCH) thay vì maxLength cắt lặng.
+  const descError = envDescriptionErrorCode(shown)
   return (
-    <Modal opened onClose={onClose} title={`Sửa mô tả — ${envDisplayName(env)}`} size="md">
+    <Modal
+      opened
+      onClose={onClose}
+      title={t('env.desc-title', { name: envDisplayName(env) })}
+      size="md"
+      classNames={{ content: 'env-modal-content' }}
+    >
       <Stack gap="xs">
         <Textarea
           value={shown}
           onChange={(e) => setDesc(e.currentTarget.value)}
-          placeholder="Repo này để làm gì, kiến trúc tóm tắt, quy ước…"
+          placeholder={t('env.context-description-placeholder')}
           autosize
           minRows={4}
-          maxLength={2000}
+          error={
+            descError ? t('env.description-error-max', { count: envDescriptionLength(shown) }) : undefined
+          }
         />
         <Group justify="flex-end" gap="xs">
           <Button variant="default" onClick={onClose}>
-            Thôi
+            {t('env.form-cancel')}
           </Button>
           <Button
-            disabled={shown === original}
+            disabled={shown === original || descError !== null}
+            title={shown === original && descError === null ? t('env.save.no-changes') : undefined}
             onClick={async () => {
-              const res = await attempt(() => saveEnvDescription(env.id, shown), 'Đã lưu mô tả')
+              const res = await attempt(() => saveEnvDescription(env.id, shown), t('env.desc-saved'))
               if (res !== undefined) {
-                onChanged()
+                clearDraft()
+                await onChanged()
                 onClose()
               }
             }}
           >
-            Lưu mô tả
+            {t('env.context-description-save')}
           </Button>
         </Group>
       </Stack>
@@ -946,7 +1233,7 @@ function DeleteModal({
 }: {
   env: EnvironmentRow
   onClose: () => void
-  onChanged: () => void
+  onChanged: () => Promise<void>
 }) {
   const t = useT()
   const blockers = useLoad(() => loadDeleteBlockers(env.id), [env.id])
@@ -954,46 +1241,63 @@ function DeleteModal({
   const [error, setError] = useState<string | null>(null)
   const b: DeleteBlockers | undefined = blockers.data
   return (
-    <Modal opened onClose={onClose} title={t('env.delete-title')} size="md">
+    <Modal
+      opened
+      onClose={onClose}
+      title={t('env.delete-title')}
+      size="md"
+      classNames={{ content: 'env-modal-content' }}
+    >
       <Stack gap="xs">
         <Text size="sm">{t('env.delete-message')}</Text>
         {blockers.loading ? (
-          <Loading />
+          <Loading rows={2} />
         ) : blockers.error ? (
           <Alert color="red">{blockers.error}</Alert>
         ) : b?.blocked ? (
-          <Alert color="yellow" title="Không xóa được">
-            {b.reasons.join('; ')} — đóng phiên / chờ task xong rồi thử lại.
+          <Alert color="yellow" title={t('env.delete.blocked-title')}>
+            {[
+              b.activeSessions > 0 ? t('env.delete.reason-sessions', { n: b.activeSessions }) : null,
+              b.queuedTasks > 0 ? t('env.delete.reason-queued', { n: b.queuedTasks }) : null,
+              b.leasedTasks > 0 ? t('env.delete.reason-running', { n: b.leasedTasks }) : null,
+            ]
+              .filter(Boolean)
+              .join('; ')}{' '}
+            — {t('env.delete.blocked-hint')}
           </Alert>
         ) : (
           <Text size="sm" c="dimmed">
-            Không còn phiên hay task đang hoạt động trong môi trường này.
+            {t('env.delete.no-blockers')}
           </Text>
         )}
         {error ? <Alert color="red">{error}</Alert> : null}
         <Group justify="flex-end" gap="xs">
           <Button variant="default" onClick={onClose}>
-            Thôi
+            {t('env.form-cancel')}
           </Button>
           <Button
             color="red"
-            loading={busy}
-            disabled={!b || b.blocked}
+            disabled={busy || !b || b.blocked}
+            title={b?.blocked ? t('env.delete.blocked-reason') : undefined}
+            aria-busy={busy}
             onClick={async () => {
               setBusy(true)
               setError(null)
               try {
                 await removeEnvironment(env.id)
-                onChanged()
+                // Đợi danh sách tải lại xong rồi mới đóng: thẻ đã xóa phải
+                // biến mất thật trước khi modal đóng, không hiện lại do
+                // dữ liệu cũ.
+                await onChanged()
                 onClose()
               } catch (e) {
-                setError(e instanceof Error ? e.message : String(e))
+                setError(translateBeError(e instanceof Error ? e.message : String(e)))
               } finally {
                 setBusy(false)
               }
             }}
           >
-            {t('env.delete')}
+            {busy ? t('env.deleting') : t('env.delete')}
           </Button>
         </Group>
       </Stack>
@@ -1002,7 +1306,7 @@ function DeleteModal({
 }
 
 // ---------------------------------------------------------------- detail
-function EnvDetail({ env, tab, onChanged }: { env: EnvironmentRow; tab: string; onChanged: () => void }) {
+function EnvDetail({ env, tab, onChanged }: { env: EnvironmentRow; tab: string; onChanged: () => Promise<void> }) {
   const t = useT()
   const active = ['overview', 'sessions', 'context', 'lessons'].includes(tab) ? tab : 'overview'
   return (
@@ -1053,7 +1357,7 @@ function useEnvGit(env: EnvironmentRow): { branch: string | null; head: string |
   }
 }
 
-function EnvOverview({ env, onChanged }: { env: EnvironmentRow; onChanged: () => void }) {
+function EnvOverview({ env, onChanged }: { env: EnvironmentRow; onChanged: () => Promise<void> }) {
   const t = useT()
   const [pat, setPat] = useState('')
   const [editingPat, setEditingPat] = useState(false)
@@ -1125,12 +1429,13 @@ function EnvOverview({ env, onChanged }: { env: EnvironmentRow; onChanged: () =>
                 <Button
                   size="xs"
                   disabled={!pat.trim()}
+                  title={!pat.trim() ? t('env.pat.save-reason') : undefined}
                   onClick={async () => {
                     const res = await attempt(() => saveEnvironmentPat(env.id, pat.trim()), t('env.form-pat-saved'))
                     if (res !== undefined) {
                       setPat('')
+                      await onChanged()
                       setEditingPat(false)
-                      onChanged()
                     }
                   }}
                 >
@@ -1155,9 +1460,10 @@ function EnvOverview({ env, onChanged }: { env: EnvironmentRow; onChanged: () =>
                   title={t('env.form-pat-delete')}
                   message={t('env.form-pat-help')}
                   confirmLabel={t('env.form-pat-delete')}
+                  busyLabel={t('common.deleting')}
                   onConfirm={async () => {
                     const res = await attempt(() => deleteEnvironmentPat(env.id), t('env.form-pat-deleted'))
-                    if (res !== undefined) onChanged()
+                    if (res !== undefined) await onChanged()
                   }}
                 />
               ) : null}
@@ -1182,7 +1488,7 @@ function EnvSessionsTasks({ env }: { env: EnvironmentRow }) {
           {t('env.detail-recent-sessions')}
         </Text>
         {!sessions.data ? (
-          <Loading error={sessions.error} />
+          <Loading error={sessions.error} variant="table" rows={3} onRetry={sessions.reload} />
         ) : mine.length ? (
           <Table highlightOnHover>
             <Table.Tbody>
@@ -1210,7 +1516,7 @@ function EnvSessionsTasks({ env }: { env: EnvironmentRow }) {
           {t('env.detail-recent-tasks')}
         </Text>
         {!tasks.data ? (
-          <Loading error={tasks.error} />
+          <Loading error={tasks.error} variant="table" rows={3} onRetry={tasks.reload} />
         ) : myTasks.length ? (
           <Table highlightOnHover>
             <Table.Tbody>
@@ -1241,8 +1547,12 @@ function EnvSessionsTasks({ env }: { env: EnvironmentRow }) {
 
 function SessionMoves({ sessionId }: { sessionId: string }) {
   const t = useT()
-  const { data } = useLoad(() => listSessionMoves(sessionId), [sessionId])
+  const { data, error } = useLoad(() => listSessionMoves(sessionId), [sessionId])
   const moves: SessionMove[] = data ?? []
+  // Still loading: a bar, not the "no moves" dash the loaded-empty (or
+  // failed) state shows.
+  if (data === undefined && !error)
+    return <span className="env-skel env-skel-line" style={{ width: 48 }} role="status" aria-label={t('common.loading')} />
   if (!moves.length) return <Text size="xs" c="dimmed">—</Text>
   return (
     <Text size="xs" c="dimmed" title={t('env.detail-moves')}>
@@ -1272,6 +1582,9 @@ function EnvContext({ env }: { env: EnvironmentRow }) {
   const [desc, setDesc] = useState<string | null>(null)
   const [descSaved, setDescSaved] = useState(false)
   const shownDesc = desc ?? ctxData?.description ?? env.description ?? ''
+  // Cùng luật mô tả 2000 ký tự như modal Sửa mô tả: lỗi tại trường +
+  // khóa nút Lưu khi quá trần, không maxLength cắt lặng.
+  const descError = envDescriptionErrorCode(shownDesc)
   const codemap = ctxData?.codemap
   const agentsMd = ctxData?.agents_md
   return (
@@ -1293,12 +1606,17 @@ function EnvContext({ env }: { env: EnvironmentRow }) {
             placeholder={t('env.context-description-placeholder')}
             autosize
             minRows={3}
-            maxLength={2000}
+            error={
+              descError
+                ? t('env.description-error-max', { count: envDescriptionLength(shownDesc) })
+                : undefined
+            }
           />
           <Group gap="xs" mt="xs">
             <Button
               size="xs"
-              disabled={shownDesc === (ctxData?.description ?? env.description ?? '')}
+              disabled={shownDesc === (ctxData?.description ?? env.description ?? '') || descError !== null}
+              title={shownDesc === (ctxData?.description ?? env.description ?? '') && descError === null ? t('env.save.no-changes') : undefined}
               onClick={async () => {
                 const res = await attempt(() => saveEnvDescription(env.id, shownDesc))
                 if (res !== undefined) {
@@ -1323,7 +1641,7 @@ function EnvContext({ env }: { env: EnvironmentRow }) {
           {t('env.context-codemap')}
         </Text>
         {!ctxData ? (
-          <Loading error={ctx.error} />
+          <Loading error={ctx.error} variant="detail" rows={3} onRetry={ctx.reload} />
         ) : !codemap || codemap.status === 'none' ? (
           <Empty>{t('env.context-codemap-none')}</Empty>
         ) : codemap.status === 'not_built' ? (
@@ -1339,11 +1657,11 @@ function EnvContext({ env }: { env: EnvironmentRow }) {
             ) : null}
           </Stack>
         ) : codemap.status === 'building' ? (
-          <Loading label={t('env.context-codemap-building')} />
+          <Loading label={t('env.context-codemap-building')} variant="block" height={180} />
         ) : codemap.status === 'failed' ? (
           <Stack gap="xs">
             <Text size="sm" c="red">
-              {t('env.context-codemap-failed')} {codemap.error ?? '—'}
+              {t('env.context-codemap-failed')} {codemap.error ? translateBeError(codemap.error) : '—'}
             </Text>
             <CodemapRebuildButton envId={env.id} building={building} disabled={!codemap.graphify_available} onRebuilt={() => ctx.reload()} />
           </Stack>
@@ -1381,7 +1699,7 @@ function EnvContext({ env }: { env: EnvironmentRow }) {
           {t('env.context-agents')}
         </Text>
         {!ctxData ? (
-          <Loading error={ctx.error} />
+          <Loading error={ctx.error} variant="block" height={180} onRetry={ctx.reload} />
         ) : !agentsMd?.present ? (
           <Empty>{t('env.context-agents-none')}</Empty>
         ) : (
@@ -1403,7 +1721,7 @@ function EnvContext({ env }: { env: EnvironmentRow }) {
           {t('env.context-preview-hint')}
         </Text>
         {!ctxData ? (
-          <Loading error={ctx.error} />
+          <Loading error={ctx.error} rows={4} onRetry={ctx.reload} />
         ) : (
           <Text size="sm" style={{ whiteSpace: 'pre-wrap' }}>
             {ctxData.preview}
@@ -1436,7 +1754,7 @@ function EnvContext({ env }: { env: EnvironmentRow }) {
           {t('env.detail-experience')}
         </Text>
         {!exp.data ? (
-          <Loading error={exp.error} />
+          <Loading error={exp.error} rows={4} onRetry={exp.reload} />
         ) : exp.data.has_doc ? (
           <Stack gap="xs">
             <Text size="sm" c="dimmed">
@@ -1507,7 +1825,7 @@ function EnvLessons({ env }: { env: EnvironmentRow }) {
           {t('env.detail-experience')}
         </Text>
         {!doc ? (
-          <Loading error={exp.error} />
+          <Loading error={exp.error} rows={4} onRetry={exp.reload} />
         ) : doc.has_doc ? (
           <Stack gap="xs">
             <Text size="sm" c="dimmed">
@@ -1526,7 +1844,7 @@ function EnvLessons({ env }: { env: EnvironmentRow }) {
           {t('env.detail-pending')}
         </Text>
         {!doc ? (
-          <Loading error={exp.error} />
+          <Loading error={exp.error} rows={3} onRetry={exp.reload} />
         ) : doc.pending?.id ? (
           <Stack gap="xs">
             <Text size="sm">
@@ -1579,9 +1897,9 @@ function EnvLessons({ env }: { env: EnvironmentRow }) {
           {num(envLessonCount(env))} {t('env.lessons')}
         </Text>
         {mem.loading ? (
-          <Loading />
+          <Loading rows={4} />
         ) : mem.error ? (
-          <Loading error={mem.error} />
+          <Loading error={mem.error} onRetry={mem.reload} />
         ) : lessons.length ? (
           <Stack gap={4} mt="xs">
             {lessons.map((line, i) => (
@@ -1600,9 +1918,9 @@ function EnvLessons({ env }: { env: EnvironmentRow }) {
             {t('env.detail-lessons-pending')}
           </Text>
           {mem.loading ? (
-            <Loading />
+            <Loading rows={3} />
           ) : mem.error ? (
-            <Loading error={mem.error} />
+            <Loading error={mem.error} onRetry={mem.reload} />
           ) : pendingLessons.length ? (
             <Stack gap="xs">
               {pendingLessons.map((p) => (

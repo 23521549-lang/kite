@@ -20,9 +20,11 @@
 //   GET    /api/repos/experience (xem web/src/api.ts).
 //
 // HẠN CHẾ ĐÃ BIẾT — cần back end / lane khác cung cấp (chưa có endpoint):
-//   1. "Số node" của một môi trường: env_card chưa có node_count. Trang này
-//      lấy tạm symbols.total từ GET .../context (một request riêng cho mỗi
-//      khung). Back end nên cộng node_count vào env_card.
+//   1. "Số node" của một môi trường: back end ĐÃ thêm node_count vào
+//      env_card (environments_api.py `_env_card`, lane BE 30/11 — cùng
+//      nguồn graph.json với tab Context nên hai số không lệch). SYN 01/12:
+//      thẻ DÙNG node_count + codemap_built_at từ env_card, KHÔNG còn GET
+//      .../context riêng cho mỗi thẻ (xem nodeCountOfCard/codemapBuiltAtOf).
 //   2. Codemap: context chỉ trả top_files (file nhiều ký hiệu nhất), không có
 //      danh sách đầy đủ file/thư mục kèm số node từng phần, cũng không có tên
 //      hàm. Ô tìm kiếm trong modal Ngữ cảnh vì vậy chỉ lọc được theo tên file
@@ -61,6 +63,7 @@ import {
   type RepoMemory,
   type TaskRow,
 } from '../api'
+import { translate } from '../i18n'
 
 export type {
   EnvContextData,
@@ -86,7 +89,7 @@ export function isDefaultEnv(env: EnvironmentRow): boolean {
 export function kindLabel(env: EnvironmentRow): string {
   if (env.kind === 'github') return 'GitHub'
   if (env.kind === 'local') return 'Local'
-  return 'Mặc định'
+  return translate('env.default-name')
 }
 
 /** Số liệu hiển thị trên khung: lấy từ env_card (back end tính sẵn). */
@@ -102,14 +105,42 @@ export function envCounts(env: EnvironmentRow): {
   }
 }
 
-/** "Số node" = tổng số ký hiệu của codemap (symbols.total). Chưa build / lỗi -> null. */
-export function nodeCountOf(ctx: EnvContextData | null | undefined): number | null {
-  if (!ctx || ctx.codemap?.status !== 'ready') return null
-  return ctx.codemap.symbols?.total ?? null
+/**
+ * Hàng thẻ lấy từ GET /api/environments — back end đã kèm node_count +
+ * codemap_built_at trên mỗi card (environments_api.py `_env_card`).
+ * Hai trường này KHÔNG có trong kiểu chung EnvironmentRow (web/src/api.ts,
+ * file chung — không chạm ở lane trang) nên khai ở đây.
+ */
+export type EnvCardRow = EnvironmentRow & {
+  node_count?: number | null
+  codemap_built_at?: number | string | null
 }
 
-export async function loadEnvironments(): Promise<EnvironmentRow[]> {
-  return withDefault(await listEnvironments())
+/** "Số node" trên thẻ = node_count của card; chưa build / graph hỏng -> null ("—"). */
+export function nodeCountOfCard(env: EnvCardRow): number | null {
+  return typeof env.node_count === 'number' ? env.node_count : null
+}
+
+/** "Codemap cập nhật DD/MM" ở chân thẻ = codemap_built_at của card; chưa có -> null. */
+export function codemapBuiltAtOf(env: EnvCardRow): number | string | null {
+  return env.codemap_built_at ?? null
+}
+
+/**
+ * D4 — thẻ Local hiện "Không gắn repo" dù đã gắn thư mục: envRepoLabel
+ * (file chung) chỉ lấy owner/repo/url, không lấy `path`. Hiển thị tên
+ * thư mục (basename) — ngắn như owner/repo của demo, không lộ đường dẫn
+ * tuyệt đối (đường dẫn đầy đủ vẫn có ở tab Tổng quan trang chi tiết +
+ * hàng Repo trong modal Ngữ cảnh).
+ */
+export function localRepoName(env: EnvironmentRow): string | null {
+  if (env.kind !== 'local' || !env.path) return null
+  const parts = env.path.replace(/\/+$/, '').split('/')
+  return parts[parts.length - 1] || null
+}
+
+export async function loadEnvironments(): Promise<EnvCardRow[]> {
+  return withDefault(await listEnvironments()) as EnvCardRow[]
 }
 
 // ---------------------------------------------------------------- tạo môi trường
@@ -169,11 +200,10 @@ export async function loadDeleteBlockers(envId: string): Promise<DeleteBlockers>
   const mine = (tasks.tasks ?? []).filter((t) => t.environment_id === envId)
   const queuedTasks = mine.filter((t) => t.state === 'QUEUED').length
   const leasedTasks = mine.filter((t) => t.state === 'LEASED' || t.state === 'RUNNING').length
-  const reasons: string[] = []
-  if (activeSessions > 0) reasons.push(`còn ${activeSessions} phiên chat đang mở`)
-  if (queuedTasks > 0) reasons.push(`còn ${queuedTasks} task đang chờ`)
-  if (leasedTasks > 0) reasons.push(`còn ${leasedTasks} task đang chạy`)
-  return { activeSessions, queuedTasks, leasedTasks, blocked: reasons.length > 0, reasons }
+  // Lý do chặn xóa là số đếm; chữ hiển thị do FE dịch theo ngôn ngữ
+  // (env.delete.reason-*), không đóng cứng tiếng Việt ở tầng API.
+  const blocked = activeSessions > 0 || queuedTasks > 0 || leasedTasks > 0
+  return { activeSessions, queuedTasks, leasedTasks, blocked, reasons: [] }
 }
 
 export async function removeEnvironment(envId: string): Promise<void> {

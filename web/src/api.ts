@@ -2,6 +2,8 @@
 // to the login form.
 
 import type { DictKey } from './i18n'
+import { combineTimeoutSignal, timeoutForMethod } from './fetchTimeoutLogic'
+import { requireArrayField, requireArrayOrField } from './responseShapeLogic'
 
 export class ApiError extends Error {
   status: number
@@ -37,8 +39,84 @@ function errorText(data: unknown, status: number): string {
   return `HTTP ${status}`
 }
 
-export async function api<T = any>(path: string, opts: Options = {}): Promise<T> {
-  const method = opts.method ?? (opts.body === undefined ? 'GET' : 'POST')
+// ---------------------------------------------------------------- cache GET + khử trùng request (Việc 8, lane perf-fe)
+// Hai cơ chế, đều chỉ áp cho GET không kèm AbortSignal:
+// 1. Khử trùng request đang bay: các GET giống hệt nhau gọi đồng thời dùng
+//    chung một lần fetch (trước đây Cài đặt gọi /api/monitor ×2,
+//    /api/settings/limits ×2, Connect gọi /api/connect/inventory ×2 trong
+//    cùng một lượt mở trang).
+// 2. Cache ngắn hạn trong phiên cho dữ liệu tham chiếu ít đổi (bảng TTL
+//    dưới): quay lại trang trong TTL thì hiện ngay, không fetch lại.
+//    Dữ liệu sống (overview/chi tiêu, chat/info, tasks, journal...) KHÔNG
+//    nằm trong bảng — luôn fetch tươi. TTL của /api/workers (4s) ngắn hơn
+//    nhịp poll 5s của trang Worker nên poll vẫn luôn lấy số mới; TTL của
+//    /api/monitor (10s) ngắn hơn nhịp poll 30s của Giám sát.
+// Vô hiệu cache: mọi mutation (non-GET) thành công xóa các mục liên quan
+// theo INVALIDATE_ON_MUTATION; mutation /api/auth/* và mọi 401 xóa toàn bộ
+// cache. reload() sau một mutation vì thế luôn lấy dữ liệu tươi.
+const GET_CACHE_TTL_MS: Record<string, number> = {
+  '/api/provider-presets': 5 * 60_000,
+  '/api/workers': 4_000,
+  '/api/environments': 15_000,
+  '/api/repos/status': 15_000,
+  '/api/connect/inventory': 15_000,
+  '/api/connect/platforms': 15_000,
+  '/api/connect/platforms/custom': 15_000,
+  '/api/settings': 15_000,
+  '/api/settings/limits': 15_000,
+  '/api/settings/notifications': 15_000,
+  '/api/settings/security': 15_000,
+  '/api/monitor': 10_000,
+  '/api/monitor/alerts': 15_000,
+}
+
+const INVALIDATE_ON_MUTATION: Array<[string, string[]]> = [
+  ['/api/auth', ['/api/']],
+  ['/api/workers', ['/api/workers', '/api/monitor', '/api/settings/limits']],
+  ['/api/environments', ['/api/environments', '/api/repos/status']],
+  ['/api/repos', ['/api/repos/status', '/api/environments']],
+  ['/api/chat/sessions', ['/api/environments']],
+  ['/api/tasks', ['/api/environments']],
+  ['/api/connect', ['/api/connect/']],
+  ['/api/settings', ['/api/settings', '/api/monitor']],
+  ['/api/monitor/alerts', ['/api/monitor/alerts']],
+  ['/api/system', ['/api/settings']],
+]
+
+const getCache = new Map<string, { at: number; data: unknown }>()
+const inflightGets = new Map<string, Promise<unknown>>()
+
+function ttlFor(path: string): number {
+  const base = path.split('?')[0] as string
+  const exact = GET_CACHE_TTL_MS[base]
+  if (exact !== undefined) return exact
+  if (base.startsWith('/api/connect/platforms/')) return 15_000
+  if (base.startsWith('/api/environments/')) return 15_000
+  return 0
+}
+
+function invalidateForMutation(path: string) {
+  for (const [prefix, targets] of INVALIDATE_ON_MUTATION) {
+    if (!path.startsWith(prefix)) continue
+    for (const key of [...getCache.keys()]) {
+      if (targets.some((t) => key.startsWith(t))) getCache.delete(key)
+    }
+  }
+}
+
+export function clearApiCache() {
+  getCache.clear()
+}
+
+/** Xóa các mục cache theo tiền tố đường dẫn — cho các mutation đi qua
+ * fetch thô ngoài api() (vd tải skill lên ở Connect.api.ts). */
+export function invalidateApiCache(prefix: string) {
+  for (const key of [...getCache.keys()]) {
+    if (key.startsWith(prefix)) getCache.delete(key)
+  }
+}
+
+async function fetchApi<T>(path: string, opts: Options, method: string): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (method !== 'GET') headers['X-CSRF-Token'] = csrf
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
@@ -47,16 +125,45 @@ export async function api<T = any>(path: string, opts: Options = {}): Promise<T>
     headers,
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
     credentials: 'same-origin',
-    signal: opts.signal,
+    // GET có hạn chờ phía FE (fetchTimeoutLogic): máy chủ treo thì fetch
+    // reject như lỗi mạng thay vì skeleton vô hạn; signal người gọi
+    // (vd chat/info 15s) vẫn thắng khi ngắn hơn.
+    signal: combineTimeoutSignal(opts.signal, timeoutForMethod(method)),
   })
-  if (res.status === 401 && path !== '/api/auth/login') onUnauthorized()
+  if (res.status === 401 && path !== '/api/auth/login') {
+    clearApiCache()
+    onUnauthorized()
+  }
   const type = res.headers.get('content-type') ?? ''
   let data: unknown = null
   if (res.status !== 204) {
     data = type.includes('json') ? await res.json().catch(() => null) : await res.text()
   }
   if (!res.ok) throw new ApiError(res.status, errorText(data, res.status), data)
+  if (method !== 'GET') invalidateForMutation(path)
   return data as T
+}
+
+export async function api<T = any>(path: string, opts: Options = {}): Promise<T> {
+  const method = opts.method ?? (opts.body === undefined ? 'GET' : 'POST')
+  if (method !== 'GET' || opts.signal) return fetchApi<T>(path, opts, method)
+  const ttl = ttlFor(path)
+  if (ttl > 0) {
+    const hit = getCache.get(path)
+    if (hit && Date.now() - hit.at < ttl) return structuredClone(hit.data) as T
+  }
+  const pending = inflightGets.get(path)
+  if (pending) return pending as Promise<T>
+  const promise = fetchApi<T>(path, opts, method)
+    .then((data) => {
+      if (ttl > 0) getCache.set(path, { at: Date.now(), data: structuredClone(data) })
+      return data
+    })
+    .finally(() => {
+      inflightGets.delete(path)
+    })
+  inflightGets.set(path, promise)
+  return promise
 }
 
 export const get = <T = any>(path: string, signal?: AbortSignal) => api<T>(path, { signal })
@@ -220,8 +327,15 @@ export function envLastSync(e: EnvironmentRow): number | string | null {
 
 export async function listEnvironments(): Promise<EnvironmentRow[]> {
   const data = await get<EnvironmentList | EnvironmentRow[]>('/api/environments')
-  if (Array.isArray(data)) return data
-  return data.environments ?? []
+  // Sai định dạng (thiếu trường environments) là lỗi tải, không phải
+  // danh sách trống (Pha 3 Việc 4). Payload hỏng phải rời cache GET
+  // ngay: giữ lại thì nút Thử lại chỉ đọc lại bản hỏng trong TTL.
+  try {
+    return requireArrayOrField(data, 'environments') as EnvironmentRow[]
+  } catch (e) {
+    invalidateApiCache('/api/environments')
+    throw e
+  }
 }
 
 export async function createEnvironment(body: {
@@ -303,8 +417,7 @@ export type ChatSessionList = { sessions: KiteChatSession[] }
 
 export async function listChatSessions(): Promise<KiteChatSession[]> {
   const data = await get<ChatSessionList | KiteChatSession[]>('/api/chat/sessions')
-  if (Array.isArray(data)) return data
-  return data.sessions ?? []
+  return requireArrayOrField(data, 'sessions') as KiteChatSession[]
 }
 
 export async function createChatSession(body: { environment_id?: string; title?: string; kind?: string } = {}): Promise<KiteChatSession> {
@@ -485,11 +598,21 @@ export type ConnectMcpItem = {
   status: ConnectStatus
   enabled: boolean
   source?: string | null
+  /** Đường dẫn mã nguồn trên server (`config.path`); BE `public_tool` trả
+   * cả `source` lẫn `path` cùng một giá trị. */
+  path?: string | null
   command?: string | null
   args?: string[] | null
   url?: string | null
   package_name?: string | null
   version?: string | null
+  /** Config gốc BE trả kèm (`public_tool` giữ `config`): FE đọc
+   * `ecosystem`/`server_command` của mục package từ đây để điền sẵn form
+   * Sửa (BE không flatten hai khóa này ra ngoài). */
+  config?: { ecosystem?: string | null; server_command?: string[] | null } | null
+  /** Tên các biến môi trường đã lưu (F1: chỉ tên key, không bao giờ có giá
+   * trị — giá trị là secret niêm phong, để trống = giữ nguyên khi sửa). */
+  env_keys?: string[] | null
   tools?: string[] | null
   lock?: ConnectLock
   lock_mismatch?: boolean
@@ -522,10 +645,30 @@ export type McpCreateBody = {
   kind: 'source' | 'package' | 'remote'
   command?: string
   args?: string[]
+  /** F2: thư mục mã nguồn trên máy chạy Kite cho kind source, map sang
+   * `config.path`. `undefined` = không gửi (tạo: không khai; sửa: BE giữ
+   * path cũ); `""` khi sửa = gỡ path. Đã khai thì BE bắt thư mục thật. */
+  source_path?: string
   package_name?: string
   version?: string
+  /** Hệ sinh thái của gói (kind package): 'npm' cho npx, 'pypi' cho uvx.
+   * Gửi tường minh trong `config.ecosystem` — BE lưu nguyên giá trị đã
+   * chuẩn hóa, không còn ghim cứng npm. */
+  ecosystem?: 'npm' | 'pypi'
   url?: string
   auth_header?: string
+}
+
+/** Lệnh chạy mặc định của một MCP dạng package — khớp
+ * `default_server_command` phía BE (npx -y <gói>@<version> /
+ * uvx <gói>==<version>). Tham số của server (vd thư mục cho phép) được
+ * nối sau lệnh này thành `config.server_command`. */
+export function defaultMcpServerCommand(
+  ecosystem: 'npm' | 'pypi',
+  packageName: string,
+  version: string,
+): string[] {
+  return ecosystem === 'npm' ? ['npx', '-y', `${packageName}@${version}`] : ['uvx', `${packageName}==${version}`]
 }
 
 /** Map the flat add-MCP form shape to the back end's nested-config payload
@@ -543,10 +686,24 @@ export function mcpCreatePayload(body: McpCreateBody): {
   const config: Record<string, unknown> = {}
   if (body.kind === 'source') {
     config.command = [...(body.command ?? '').split(/\s+/).filter(Boolean), ...(body.args ?? [])]
+    // F2: chỉ đặt path khi caller khai tường minh — giữ nguyên "" để đường
+    // sửa gỡ được path (PUT gộp config: vắng key = giữ path cũ).
+    if (body.source_path !== undefined) config.path = body.source_path
   } else if (body.kind === 'package') {
     config.package = body.package_name
     config.version = body.version
-    config.ecosystem = 'npm'
+    // Ecosystem tường minh theo lựa chọn (npx -> npm, uvx -> pypi); BE
+    // chuẩn hóa + lưu nguyên giá trị này, không suy từ mặc định npm.
+    config.ecosystem = body.ecosystem ?? 'npm'
+    // Tham số của server (vd thư mục cho phép của server-filesystem) đi
+    // vào `server_command` sau lệnh chạy mặc định — BE quét container
+    // bằng đúng lệnh này; không tham số thì để BE tự suy lệnh mặc định.
+    if (body.args && body.args.length > 0) {
+      config.server_command = [
+        ...defaultMcpServerCommand(config.ecosystem as 'npm' | 'pypi', body.package_name ?? '', body.version ?? ''),
+        ...body.args,
+      ]
+    }
   } else {
     config.url = body.url
   }
@@ -562,7 +719,17 @@ export type SkillCreateBody = { name: string; path?: string }
 
 export type McpTestResult = { ok: boolean; detail: string; tools?: string[]; latency_ms?: number | null }
 
-export const getConnectInventory = () => get<ConnectInventory>('/api/connect/inventory')
+export const getConnectInventory = async (): Promise<ConnectInventory> => {
+  const data = await get<ConnectInventory>('/api/connect/inventory')
+  try {
+    requireArrayField(data, 'mcp')
+    requireArrayField(data, 'skills')
+  } catch (e) {
+    invalidateApiCache('/api/connect/inventory')
+    throw e
+  }
+  return data
+}
 export const getConnectPlatforms = () => get<{ platforms: ConnectPlatformItem[] }>('/api/connect/platforms')
 export const createConnectMcp = (body: McpCreateBody) => post<ConnectMcpItem>('/api/connect/mcp', mcpCreatePayload(body))
 export const scanConnectMcp = (id: string) => post<ScanReport>(`/api/connect/mcp/${encodeURIComponent(id)}/scan`)

@@ -8,9 +8,11 @@
 // seconds per Kaggle worker) for the quota bars; `activity` is the live task
 // feed for the current-task lines.
 import { Badge, Box, Card, Group, SegmentedControl, SimpleGrid, Text } from '@mantine/core'
-import { Suspense, lazy, useMemo, useState } from 'react'
+import { useMediaQuery } from '@mantine/hooks'
+import { Suspense, lazy, useMemo, useState, type KeyboardEvent } from 'react'
 import type { Activity, WorkerRow } from '../../api'
-import { Dot, Loading } from '../../components/common'
+import { Dot, Loading, useWorkerStateLabel } from '../../components/common'
+import { useIdleReady } from '../../idle'
 import { useLanguage, useT } from '../../i18n'
 import type { OfficeLabels, OfficeState, Pick } from '../../office/scene'
 import { go } from '../../router'
@@ -23,6 +25,16 @@ const Office3D = lazy(() => import('../../office/Office3D'))
 
 const MODE_KEY = 'kite.overview.mode'
 const QUEUE_LIST_MAX = 3 // waiting tasks named on the queue card; the rest fold into "+n nữa"
+
+/** Keyboard activation for the 2D office cards: they are clickable Cards,
+ * not buttons, so Enter/Space must fire the same navigation as a click
+ * (the 3D canvas has no keyboard equivalent; the 2D cards are it). */
+function activateOnKey(e: KeyboardEvent, fn: () => void) {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault()
+    fn()
+  }
+}
 
 function savedMode(): '3d' | '2d' {
   try {
@@ -55,6 +67,17 @@ export default function OfficePanel({
   const t = useT()
   const { language } = useLanguage()
   const [mode, setMode] = useState<'3d' | '2d'>(() => (webgl ? savedMode() : '2d'))
+  // D-12 (FIX-3, syn): the 3D label sprites overlap and clip at phone width
+  // (390px: 5/9 labels cut/overlapping) — phones already default to 2D, but
+  // the toggle let the user switch back into the broken view. At <=640px
+  // the 3D option is disabled and the 2D cards render instead; desktop 3D
+  // is untouched and the saved preference still applies above 640px.
+  const narrow = useMediaQuery('(max-width: 640px)')
+  const effectiveMode = narrow ? '2d' : mode
+  // V4-6: cảnh 3D (three.js ~140KB gzip) chỉ mount khi trình duyệt rảnh —
+  // chữ + số liệu của trang hiện trước, chunk 3D không tranh băng thông
+  // với chunk trang và các gọi API lúc mở trang. Khung chờ giữ nguyên.
+  const idle = useIdleReady()
   const quotaText = (q: QuotaBar) =>
     q.unit === 'gpu-hours-week'
       ? t('overview.quota.gpu-hours-week', { used: trimNum(q.used), max: trimNum(q.max) })
@@ -87,15 +110,25 @@ export default function OfficePanel({
   )
   return (
     <Card withBorder p="xs" className="overview-hub">
-      <Group justify="space-between" px={6} pb={6}>
+      <Group justify="space-between" px={6} pb={6} wrap="nowrap">
         <Text fw={600}>{t('overview.office.title')}</Text>
-        <SegmentedControl
+        <Group gap="md" wrap="nowrap">
+          <Text
+            className="ov-block-link"
+            role="button"
+            tabIndex={0}
+            onClick={() => go('/workers')}
+            onKeyDown={(e) => activateOnKey(e, () => go('/workers'))}
+          >
+            {t('overview.link.open-workers')} ›
+          </Text>
+          <SegmentedControl
           size="xs"
           data={[
-            { value: '3d', label: '3D', disabled: !webgl },
+            { value: '3d', label: '3D', disabled: !webgl || narrow },
             { value: '2d', label: '2D' },
           ]}
-          value={mode}
+          value={effectiveMode}
           onChange={(v) => {
             const next = v === '3d' ? '3d' : '2d'
             setMode(next)
@@ -106,18 +139,23 @@ export default function OfficePanel({
             }
           }}
         />
+        </Group>
       </Group>
       {!office ? (
-        <Loading />
-      ) : mode === '3d' ? (
-        <Suspense fallback={<Loading label={t('overview.office.loading')} />}>
-          <Office3D state={office} labels={labels} onPick={onPick} height={small ? 360 : 500} />
-        </Suspense>
+        <Loading variant="block" height={small ? 360 : 500} />
+      ) : effectiveMode === '3d' ? (
+        idle ? (
+          <Suspense fallback={<Loading label={t('overview.office.loading')} variant="block" height={small ? 360 : 500} />}>
+            <Office3D state={office} labels={labels} onPick={onPick} height={small ? 360 : 500} />
+          </Suspense>
+        ) : (
+          <Loading label={t('overview.office.loading')} variant="block" height={small ? 360 : 500} />
+        )
       ) : (
         <FlatOffice office={office} workers={workers} quota={quota} activity={activity} quotaText={quotaText} />
       )}
       {!webgl ? (
-        <Text size="xs" c="dimmed" px={6} pt={6}>
+        <Text size="xs" className="ov-dim" px={6} pt={6}>
           {t('overview.office.no-webgl')}
         </Text>
       ) : null}
@@ -143,12 +181,22 @@ function FlatOffice({
   quotaText: (q: QuotaBar) => string
 }) {
   const t = useT()
+  // Badge trạng thái worker theo ngôn ngữ hiện tại (workers.state.*):
+  // st.label của util là chữ VI cứng, hiện sai ở chế độ EN (U5 Pha 4).
+  const stateLabel = useWorkerStateLabel()
   const waiting = activity.filter((a) => !a.worker)
   return (
     <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }} p={6}>
-      <Card withBorder className="clickable" onClick={() => go('/chat')}>
+      <Card
+        withBorder
+        className="clickable"
+        role="button"
+        tabIndex={0}
+        onClick={() => go('/chat')}
+        onKeyDown={(e) => activateOnKey(e, () => go('/chat'))}
+      >
         <Text fw={600}>{t('overview.office.lead-name')}</Text>
-        <Text size="sm" c="dimmed" mt={4}>
+        <Text size="sm" className="ov-dim" mt={4}>
           {office.chatBusy ? t('overview.office.answering') : t('overview.office.waiting')}
         </Text>
         {office.leadTask ? (
@@ -162,17 +210,25 @@ function FlatOffice({
         const current = activity.find((a) => a.worker === w.id)
         const q = workerQuota(w, quota)
         return (
-          <Card key={w.id} withBorder className="clickable" onClick={() => go('/workers')}>
+          <Card
+            key={w.id}
+            withBorder
+            className="clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => go('/workers')}
+            onKeyDown={(e) => activateOnKey(e, () => go('/workers'))}
+          >
             <Group justify="space-between">
               <Group gap={8}>
                 <Dot color={st.color} />
                 <Text fw={600}>{w.id}</Text>
               </Group>
               <Badge variant="light" color={st.color}>
-                {st.label}
+                {stateLabel(st.key)}
               </Badge>
             </Group>
-            <Text size="sm" c="dimmed" mt={4}>
+            <Text size="sm" className="ov-dim" mt={4}>
               {w.type} · {w.loaded_model ? t('overview.worker.loading-model', { model: w.loaded_model }) : w.models.slice(0, 3).join(', ')}
             </Text>
             {w.alive && w.busy ? (
@@ -188,16 +244,23 @@ function FlatOffice({
             ) : null}
             {q ? <QuotaBarView quota={q} text={quotaText(q)} /> : null}
             {w.start?.detail ? (
-              <Text size="xs" c="yellow" mt={4}>
+              <Text size="xs" className="ov-warn" mt={4}>
                 {short(w.start.detail, 140)}
               </Text>
             ) : null}
           </Card>
         )
       })}
-      <Card withBorder className="clickable" onClick={() => go('/tasks')}>
+      <Card
+        withBorder
+        className="clickable"
+        role="button"
+        tabIndex={0}
+        onClick={() => go('/tasks')}
+        onKeyDown={(e) => activateOnKey(e, () => go('/tasks'))}
+      >
         <Text fw={600}>{t('overview.office.queue-name')}</Text>
-        <Text size="sm" c="dimmed" mt={4}>
+        <Text size="sm" className="ov-dim" mt={4}>
           {waiting.length ? t('overview.office.queue-waiting', { n: waiting.length }) : t('overview.office.queue-empty')}
         </Text>
         {waiting.slice(0, QUEUE_LIST_MAX).map((a) => (
@@ -206,15 +269,29 @@ function FlatOffice({
           </Text>
         ))}
         {waiting.length > QUEUE_LIST_MAX ? (
-          <Text size="sm" c="dimmed" mt={4}>
+          <Text size="sm" className="ov-dim" mt={4}>
             {t('overview.office.more-tasks', { n: waiting.length - QUEUE_LIST_MAX })}
           </Text>
         ) : null}
       </Card>
-      <Card withBorder className="clickable" onClick={() => go('/knowledge')}>
+      <Card
+        withBorder
+        className="clickable"
+        role="button"
+        tabIndex={0}
+        onClick={() => go('/knowledge')}
+        onKeyDown={(e) => activateOnKey(e, () => go('/knowledge'))}
+      >
         <Text fw={600}>{t('overview.office.knowledge-name')}</Text>
       </Card>
-      <Card withBorder className="clickable" onClick={() => go('/connect')}>
+      <Card
+        withBorder
+        className="clickable"
+        role="button"
+        tabIndex={0}
+        onClick={() => go('/connect')}
+        onKeyDown={(e) => activateOnKey(e, () => go('/connect'))}
+      >
         <Text fw={600}>{t('overview.office.tool-name')}</Text>
       </Card>
     </SimpleGrid>
@@ -228,7 +305,7 @@ function QuotaBarView({ quota, text }: { quota: QuotaBar; text: string }) {
       <div style={{ height: 6, borderRadius: 3, background: 'rgba(128,128,128,0.25)' }}>
         <div style={{ width: `${frac * 100}%`, height: '100%', borderRadius: 3, background: '#6c6ce5' }} />
       </div>
-      <Text size="xs" c="dimmed" mt={2}>
+      <Text size="xs" className="ov-dim" mt={2}>
         {text}
       </Text>
     </Box>

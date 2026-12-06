@@ -22,6 +22,8 @@ import { Empty, Loading, Page, StateBadge } from '../components/common'
 import { go } from '../router'
 import { attempt, isActiveTask, short, useLoad } from '../util'
 import { useT } from '../i18n'
+import { taskNewDraftKey } from '../formDraft'
+import { useFormDraft } from '../useFormDraft'
 import TaskDetail from './TaskDetail'
 import TaskJournal from './TaskJournal'
 
@@ -139,7 +141,7 @@ export default function Tasks({ parts }: { parts: string[] }) {
                 />
               </Group>
               {!data ? (
-                <Loading error={error} />
+                <Loading error={error} variant="table" rows={6} onRetry={reload} />
               ) : tasks.length ? (
                 <Table highlightOnHover>
                   <Table.Tbody>
@@ -230,13 +232,26 @@ function NewTask({ opened, onClose, onCreated }: { opened: boolean; onClose: () 
     { value: 'vision', label: t('tasks.new.type.vision') },
   ]
   const repos = useLoad(() => get<{ repos: { id: number; name: string; path: string }[]; allowed_roots: string[] }>('/api/repos'), [opened])
-  const [repo, setRepo] = useState<string | null>(null)
-  const [goal, setGoal] = useState('')
-  const [taskType, setTaskType] = useState('coding')
-  const [model, setModel] = useState('')
-  const [continueFrom, setContinueFrom] = useState('')
-  const [ignoreDirty, setIgnoreDirty] = useState(false)
+  // Bản nháp form (fix-draft-language): rời trang đổi ngôn ngữ rồi quay
+  // lại mở modal là còn nguyên; giao task thành công mới xóa nháp.
+  const { initial: d, save: saveDraft, clear: clearDraft } = useFormDraft(taskNewDraftKey(), {
+    repo: null as string | null,
+    goal: '',
+    taskType: 'coding',
+    model: '',
+    continueFrom: '',
+    ignoreDirty: false,
+  })
+  const [repo, setRepo] = useState<string | null>(d.repo)
+  const [goal, setGoal] = useState(d.goal)
+  const [taskType, setTaskType] = useState(d.taskType)
+  const [model, setModel] = useState(d.model)
+  const [continueFrom, setContinueFrom] = useState(d.continueFrom)
+  const [ignoreDirty, setIgnoreDirty] = useState(d.ignoreDirty)
   const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    saveDraft({ repo, goal, taskType, model, continueFrom, ignoreDirty })
+  }, [repo, goal, taskType, model, continueFrom, ignoreDirty, saveDraft])
   const options = (repos.data?.repos ?? []).map((r) => ({ value: r.path, label: `${r.name} · ${r.path}` }))
   return (
     <Modal opened={opened} onClose={onClose} title={t('tasks.new.title')} size="lg">
@@ -284,8 +299,8 @@ function NewTask({ opened, onClose, onCreated }: { opened: boolean; onClose: () 
             {t('common.cancel')}
           </Button>
           <Button
-            loading={busy}
-            disabled={!repo || !goal.trim()}
+            disabled={busy || !repo || !goal.trim()}
+            aria-busy={busy}
             onClick={async () => {
               setBusy(true)
               const res = await attempt(() =>
@@ -299,10 +314,21 @@ function NewTask({ opened, onClose, onCreated }: { opened: boolean; onClose: () 
                 }),
               )
               setBusy(false)
-              if (res?.task_id) onCreated(res.task_id)
+              if (res?.task_id) {
+                clearDraft()
+                // Modal ở lại mounted theo trang: reset trường để mở lại
+                // là form trống (nháp đã xóa ở kho).
+                setRepo(null)
+                setGoal('')
+                setTaskType('coding')
+                setModel('')
+                setContinueFrom('')
+                setIgnoreDirty(false)
+                onCreated(res.task_id)
+              }
             }}
           >
-            {t('tasks.new.assign')}
+            {busy ? t('tasks.new.assigning') : t('tasks.new.assign')}
           </Button>
         </Group>
       </Stack>

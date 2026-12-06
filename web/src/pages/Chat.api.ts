@@ -22,6 +22,7 @@
 //   GET  /api/secretary/reports, GET /api/secretary/reports/{date}
 //   OpenCode proxy /api/opencode/api/... (sessions, messages, events)
 import { del, get, patch, post, type EnvironmentRow, type ScheduleRow, type SecretaryReport } from '../api'
+import { translate, type DictKey } from '../i18n'
 
 export type { EnvironmentRow, ScheduleRow, SecretaryReport }
 
@@ -142,16 +143,31 @@ export const WEEKDAYS = [
   { value: 7, label: 'CN' },
 ] as const
 
+const WEEKDAY_KEYS: Record<number, DictKey> = {
+  1: 'chat.weekday.mon',
+  2: 'chat.weekday.tue',
+  3: 'chat.weekday.wed',
+  4: 'chat.weekday.thu',
+  5: 'chat.weekday.fri',
+  6: 'chat.weekday.sat',
+  7: 'chat.weekday.sun',
+}
+
 export function weekdayLabel(value: number): string {
-  return WEEKDAYS.find((d) => d.value === value)?.label ?? `T${value}`
+  const key = WEEKDAY_KEYS[value]
+  return key ? translate(key) : `T${value}`
 }
 
 /** "08:00 thứ 2/4/6" — the one-line schedule summary; null when unscheduled. */
 export function scheduleSummary(s: ScheduleRow | null): string | null {
   if (!s) return null
   if (s.kind === 'weekly' && (s.weekdays?.length ?? 0) > 0)
-    return `${s.run_at} thứ ${(s.weekdays ?? []).map(weekdayLabel).join('/').replaceAll('T', '')}`
-  return `${s.run_at} · ${s.kind === 'daily' ? 'hằng ngày' : s.kind}`
+    return translate('chat.plan-schedule-weekly', {
+      time: s.run_at,
+      days: (s.weekdays ?? []).map(weekdayLabel).join('/').replaceAll('T', ''),
+    })
+  if (s.kind === 'daily') return translate('chat.plan-schedule-daily', { time: s.run_at })
+  return `${s.run_at} · ${s.kind}`
 }
 
 export async function listSchedules(): Promise<ScheduleRow[]> {
@@ -274,7 +290,6 @@ export function saveAskBeforeRun(sessionId: string, value: boolean): void {
 export const LAYOUT_KEYS = {
   historyWidth: 'kite.chat.historyWidth',
   rightWidth: 'kite.chat.rightWidth',
-  railOpen: 'kite.chat.railOpen',
   rightOpen: 'kite.chat.rightOpen',
   rightTab: 'kite.chat.rightTab',
 } as const

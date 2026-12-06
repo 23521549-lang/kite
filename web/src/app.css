@@ -1,3 +1,130 @@
+/* ============ Khung chung REDO-100 (G1/G2/G4/G5/G6/G9/G14) ============
+   Đo thật từ demo moi-truong-kite: sidebar 232px, không top bar, nav active
+   nền đặc #6c6ce5, .main 22px 24px 40px / max-width 1360px. */
+body { background: #070709; color: #f2f2f5; font-size: 15px; }
+[data-mantine-color-scheme='dark'] { --mantine-color-body: #070709; }
+/* Token bề rộng panel trái (Điểm 4, 03/12/2026 — catalog §0.4): xổ 232px /
+   thu 64px, đồng nhất mọi trang dùng shell cấp App. Trang Chat có shell
+   riêng (Lane C căn theo hai token này). */
+:root {
+  --kite-panel-w-expanded: 232px;
+  --kite-panel-w-collapsed: 64px;
+}
+.kite-shell { display: flex; min-height: 100vh; }
+/* height 100dvh (sau 100vh làm dự phòng): khung Chat cao 100dvh + overflow
+   hidden — panel cao 100vh trên trình duyệt di động (thanh địa chỉ co giãn)
+   sẽ đẩy khối user xuống dưới mép dưới và bị cắt mất (vòng 3, Việc 1). */
+.kite-sidebar { width: var(--kite-panel-w-expanded); flex: 0 0 var(--kite-panel-w-expanded); background: #17171d; border-right: 1px solid #23232c; padding: 18px 12px; display: flex; flex-direction: column; gap: 2px; position: sticky; top: 0; height: 100vh; height: 100dvh; }
+/* Bề rộng + viền panel khóa ở cả hai shell dùng panel (App .kite-shell và
+   Chat .chat-page): selector hai lớp thắng CSS trang một lớp (vd .chat-rail
+   cũ trong Chat.css đặt width 64px vĩnh viễn + viền #26262f) nên panel
+   không thể bị CSS của một trang thu hẹp hay đổi viền lệch khỏi các trang
+   khác. Luật thu gọn .kite-shell-collapsed phía dưới cùng độ đặc hiệu
+   nhưng đứng sau nên vẫn thắng khi thu. */
+.kite-shell .kite-sidebar,
+.chat-page .kite-sidebar { width: var(--kite-panel-w-expanded); flex: 0 0 var(--kite-panel-w-expanded); border-right: 1px solid #23232c; }
+.kite-brand { display: flex; align-items: center; gap: 9px; padding: 2px 10px 16px; flex: none; }
+.kite-brand-name { font-weight: 800; font-size: 19px; letter-spacing: -0.01em; }
+.kite-brand-mark { width: 37px; height: 37px; flex: 0 0 auto; display: block; }
+.kite-brand-dot { display: flex; align-items: center; }
+.kite-side-toggle { margin-left: auto; }
+/* Nav chiếm phần còn lại và tự cuộn khi cửa sổ thấp: khối user ở đáy luôn
+   nhìn thấy thay vì bị đẩy khỏi panel 100dvh (vòng 3, Việc 1).
+   padding 4px + margin -4px: hộp vùng cuộn nới 4px vào padding panel để
+   vòng focus của mục nav (outline 2px + offset 2px) nằm trọn trong hộp
+   vùng cuộn — không có padding này, vùng cuộn cắt mất hai cạnh dọc của
+   vòng focus vì mục nav chiếm hết bề ngang vùng cuộn (Pha 3 Việc 1 mảng
+   B, đo thật bằng Chromium). Mục nav giữ nguyên vị trí/kích thước. */
+.kite-nav { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 4px; margin: -4px; scroll-padding-block: 4px; }
+/* Chrome không tính padding-bottom vào vùng cuộn được của flex column:
+   spacer 4px ở cuối nav + scroll-padding-block 4px ở rule trên để cạnh
+   dưới vòng focus của mục cuối cũng nằm trong vùng cuộn khi cửa sổ thấp
+   (đo thật: thiếu hai thứ này thì trình duyệt chỉ cuộn đủ lộ hộp mục,
+   cạnh dưới vòng focus vẫn bị cắt −4px). Bố cục hàng (mobile/Chat hẹp)
+   tắt spacer. */
+.kite-nav::after { content: ''; flex: 0 0 4px; margin-top: -2px; }
+.kite-nav-item { display: flex; align-items: center; gap: 9px; padding: 9px; border-radius: 8px; color: #c9c9d4; font-size: 14px; font-weight: 500; text-decoration: none; min-height: 40px; white-space: nowrap; }
+.kite-nav-item svg { width: 18px; height: 18px; flex: 0 0 auto; opacity: 0.85; }
+.kite-nav-item.active { background: #6c6ce5; color: #fff; }
+.kite-nav-item:not(.active):hover { background: #1d1d25; }
+/* Keyboard focus ring for the left panel (lane o7-panel-focus): the nav
+   links kept the browser 1px default outline (measured auto 1px) while the
+   Overview page unified on the 2px accent ring. One rule gives every
+   clickable element in the sidebar — nav links, collapse toggle, user-menu
+   button — the same ring in both the expanded and 64px collapsed states.
+   Outline only: layout, background and text colours are untouched. The 4px
+   ring growth stays inside the sidebar padding, and `.kite-nav` carries
+   padding 4px + margin -4px so the scroll box itself never clips the
+   ring's side edges (Pha 3 Việc 1 mảng B — the scroll box, not the
+   sidebar, is what clips). (Điểm 4, 03/12/2026: VI/EN + theme moved to
+   Settings, so the panel no longer carries a SegmentedControl.) */
+.kite-sidebar a:focus-visible,
+.kite-sidebar button:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+/* Khối user cuối panel là nút mở menu user (Điểm 4): avatar chữ cái đầu +
+   username từ /api/auth/me, không dòng vai trò. margin-top:auto giữ khối ở
+   đáy panel sau khi bỏ dòng never-push + hàng nút VI/EN/theme. */
+.kite-side-user { margin-top: auto; flex: none; width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px; border: 0; border-top: 1px solid #23232c; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 8px; }
+.kite-side-user:hover { background: #1d1d25; }
+.kite-avatar { width: 32px; height: 32px; flex: 0 0 auto; border-radius: 8px; background: #6c6ce5; color: #fff; font-weight: 800; font-size: 14px; display: flex; align-items: center; justify-content: center; }
+.kite-un { font-size: 13.5px; font-weight: 700; line-height: 1.25; }
+.kite-main { flex: 1; min-width: 0; padding: 22px 24px 40px; max-width: 1360px; width: 100%; }
+@media (min-width: 721px) {
+  .kite-shell-collapsed .kite-sidebar { width: var(--kite-panel-w-collapsed); flex: 0 0 var(--kite-panel-w-collapsed); padding: 18px 8px; }
+  .kite-shell-collapsed .kite-brand { flex-direction: column; align-items: center; gap: 9px; padding: 2px 0 14px; }
+  .kite-shell-collapsed .kite-brand-name { display: none; }
+  /* Điểm 6 (03/12/2026): icon panel một kích thước duy nhất ở cả hai trạng
+     thái — logo giữ 37px khi thu (không còn override 34px), icon nav 18px,
+     chevron 16px; khi thu chỉ ẩn nhãn + căn giữa. */
+  .kite-shell-collapsed .kite-brand-dot { display: none; }
+  .kite-shell-collapsed .kite-side-toggle { margin-left: 0; }
+  .kite-shell-collapsed .kite-nav-item { justify-content: center; gap: 0; font-size: 0; padding: 9px 0; }
+  .kite-shell-collapsed .kite-nav-label { display: none; }
+  .kite-shell-collapsed .kite-side-user { justify-content: center; padding: 10px 0; }
+  .kite-shell-collapsed .kite-umeta { display: none; }
+}
+@media (max-width: 720px) {
+  .kite-shell { flex-direction: column; }
+  /* Selector hai lớp như luật khóa bề rộng phía trên để thắng luật đó. */
+  .kite-shell .kite-sidebar,
+  .chat-page .kite-sidebar { width: 100%; flex: none; height: auto; position: static; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 12px; }
+  .kite-brand { padding: 2px 6px; flex: 1 1 100%; }
+  .kite-brand-dot { display: none; }
+  .kite-nav { flex-direction: row; flex-wrap: wrap; flex: 1 1 100%; overflow-y: visible; }
+  .kite-nav::after { display: none; }
+  .kite-nav-item { padding: 8px 9px; font-size: 13.5px; }
+  /* Khối user là nút menu duy nhất của panel (Điểm 4) nên mobile vẫn hiện
+     gọn avatar + username để đăng xuất được; bỏ margin-top:auto của cột dọc. */
+  .kite-side-user { margin-top: 0; width: auto; border-top: 0; padding: 6px; }
+  .kite-main { padding: 18px 14px 36px; }
+}
+/* Dải 721–992px của trang Chat (vòng 3, Việc 1): Chat.css xếp .chat-page
+   thành cột ở width < 62em (lịch sử lên trên, khung chat xuống dưới)
+   trong khi panel vẫn là cột dọc sticky cao 100dvh — panel chiếm trọn
+   chiều cao, lịch sử + khung chat bị đẩy khỏi khung overflow hidden và
+   khối user không tới được. Ở đúng dải đó panel Chat thành hàng trên như
+   mobile của các trang khác; trạng thái thu (luật min-width 721px phía
+   trên) bị trung hòa vì hàng ngang không có khái niệm thu 64px. Đặt sau
+   khối mobile để thắng các luật cùng độ đặc hiệu. */
+@media (width < 62em) {
+  .chat-page .kite-sidebar { width: 100%; flex: none; height: auto; position: static; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 12px; }
+  .chat-page .kite-brand { padding: 2px 6px; flex: 1 1 100%; }
+  .chat-page .kite-brand-dot { display: none; }
+  .chat-page .kite-nav { flex-direction: row; flex-wrap: wrap; flex: 1 1 100%; overflow-y: visible; }
+  .chat-page .kite-nav::after { display: none; }
+  .chat-page .kite-nav-item { padding: 8px 9px; font-size: 13.5px; }
+  .chat-page .kite-side-user { margin-top: 0; width: auto; border-top: 0; padding: 6px; }
+  .chat-page.kite-shell-collapsed .kite-brand { flex-direction: row; align-items: center; gap: 9px; padding: 2px 6px; }
+  .chat-page.kite-shell-collapsed .kite-brand-name { display: inline; }
+  .chat-page.kite-shell-collapsed .kite-side-toggle { margin-left: auto; }
+  .chat-page.kite-shell-collapsed .kite-nav-item { justify-content: flex-start; gap: 9px; font-size: 13.5px; padding: 8px 9px; }
+  .chat-page.kite-shell-collapsed .kite-nav-label { display: inline; }
+  .chat-page.kite-shell-collapsed .kite-side-user { justify-content: flex-start; padding: 6px; }
+  .chat-page.kite-shell-collapsed .kite-umeta { display: inline; }
+}
+
 /* Wave 2 — scrollbar ẩn toàn cục: cuộn vẫn hoạt động, chỉ không hiện thanh cuộn. */
 * { scrollbar-width: none; }
 *::-webkit-scrollbar { display: none; width: 0; height: 0; }
@@ -19,12 +146,12 @@
 .md ul, .md ol { padding-left: 1.4em; margin: 0.3em 0 0.6em; }
 .md table { border-collapse: collapse; margin: 0.5em 0; font-size: 13px; }
 .md th, .md td { border: 1px solid var(--mantine-color-dark-4); padding: 4px 8px; }
-.md a { color: var(--mantine-color-indigo-4); }
+.md a { color: var(--mantine-color-kite-4, #7c7ce9); }
 .md blockquote { margin: 0.4em 0; padding-left: 10px; border-left: 3px solid var(--mantine-color-dark-4); color: var(--mantine-color-dimmed); }
 [data-mantine-color-scheme='light'] .md pre { background: var(--mantine-color-gray-1); }
 [data-mantine-color-scheme='light'] .md code { background: var(--mantine-color-gray-2); }
 [data-mantine-color-scheme='light'] .md th, [data-mantine-color-scheme='light'] .md td { border-color: var(--mantine-color-gray-3); }
-[data-mantine-color-scheme='light'] .md a { color: var(--mantine-color-indigo-8); }
+[data-mantine-color-scheme='light'] .md a { color: var(--mantine-color-kite-8, #4646b8); }
 [data-mantine-color-scheme='light'] .md blockquote { border-left-color: var(--mantine-color-gray-3); }
 .diff { margin: 0; font-family: var(--mantine-font-family-monospace); font-size: 12px; line-height: 1.45; }
 .diff > div { padding: 0 8px; white-space: pre-wrap; word-break: break-all; }
@@ -35,12 +162,51 @@
 /* cyan-4 / yellow-4 chỉ đọc được trên nền tối: chế độ sáng dùng tông đậm (cyan-9 5.59:1, orange-9 4.30:1 trên nền trắng). */
 [data-mantine-color-scheme='light'] .diff .d-hunk { color: var(--mantine-color-cyan-9); }
 [data-mantine-color-scheme='light'] .diff .d-file, [data-mantine-color-scheme='light'] .diff .d-head { color: var(--mantine-color-orange-9); }
-.bubble-user { background: var(--mantine-color-indigo-9); color: var(--mantine-color-white); border-radius: 14px 14px 4px 14px; padding: 8px 12px; max-width: min(720px, 85%); white-space: pre-wrap; word-break: break-word; }
-[data-mantine-color-scheme='light'] .bubble-user { background: var(--mantine-color-indigo-1); color: var(--mantine-color-black); }
+.bubble-user { background: var(--mantine-color-kite-6, #6c6ce5); color: var(--mantine-color-white); border-radius: 14px 14px 4px 14px; padding: 8px 12px; max-width: min(720px, 85%); white-space: pre-wrap; word-break: break-word; }
+[data-mantine-color-scheme='light'] .bubble-user { background: var(--mantine-color-kite-1, #e3e3fb); color: var(--mantine-color-black); }
 .chat-scroll { flex: 1; min-height: 0; }
 /* light-ok: .screen — #000 là mặt màn hình của trình duyệt từ xa (KaggleScreen): nội dung là ảnh JPEG từ server, không phải chữ UI — giữ nguyên cả hai chế độ, không cần override sáng. */
 .screen { display: block; width: 100%; height: auto; background: #000; outline: none; border-radius: 6px; cursor: default; }
-.screen:focus { box-shadow: 0 0 0 2px var(--mantine-color-indigo-5); }
+.screen:focus { box-shadow: 0 0 0 2px var(--mantine-color-kite-5, #6c6ce5); }
 .clickable { cursor: pointer; }
 .clickable:hover { background: var(--mantine-color-default-hover); }
 .mono { font-family: var(--mantine-font-family-monospace); font-size: 12.5px; }
+
+/* Khung xương tải trang (Điểm 6, 03/12/2026): thay vòng quay ở cổng đăng
+   nhập + Suspense fallback. Shimmer nhẹ, tắt khi người dùng chọn giảm
+   chuyển động. Màu theo biến Mantine để đúng cả sáng/tối. */
+.kite-skel { display: flex; gap: 16px; padding: 22px 24px; min-height: 60vh; box-sizing: border-box; }
+.kite-skel-full { min-height: 100vh; padding: 0; }
+/* Rail xương theo trạng thái panel đã lưu (Pha 3 Việc 1 mảng B): rail luôn
+   64px làm panel nhấp nháy 64→232 khi tải trang lúc đang xổ. PageFallback
+   gắn lớp collapsed/expanded theo readStoredNavCollapsed(). */
+.kite-skel-rail { flex: 0 0 var(--kite-panel-w-collapsed, 64px); background: var(--mantine-color-default); border-right: 1px solid var(--mantine-color-default-border); }
+.kite-skel-rail-expanded { flex: 0 0 var(--kite-panel-w-expanded, 232px); }
+.kite-skel-rail-collapsed { flex: 0 0 var(--kite-panel-w-collapsed, 64px); }
+@media (max-width: 720px) {
+  /* Mobile panel thật là hàng trên: khung xương toàn trang xếp cột, rail
+     thành dải trên thay vì cột 64px cao hết màn hình. */
+  .kite-skel-full { flex-direction: column; }
+  .kite-skel-full .kite-skel-rail { flex: 0 0 56px; border-right: 0; border-bottom: 1px solid var(--mantine-color-default-border); }
+}
+.kite-skel-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.kite-skel-full .kite-skel-main { padding: 22px 24px; }
+.kite-skel-row { display: flex; gap: 16px; }
+.kite-skel-bar, .kite-skel-block { position: relative; overflow: hidden; background: var(--mantine-color-default); border: 1px solid var(--mantine-color-default-border); border-radius: 10px; }
+.kite-skel-bar-title { width: 220px; height: 28px; }
+.kite-skel-row .kite-skel-block { flex: 1; height: 180px; }
+.kite-skel-block-wide { height: 240px; }
+.kite-skel-bar::after, .kite-skel-block::after { content: ''; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, var(--mantine-color-default-hover) 50%, transparent 70%); transform: translateX(-100%); animation: kite-skel-shimmer 1.4s ease-in-out infinite; }
+@keyframes kite-skel-shimmer { to { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { .kite-skel-bar::after, .kite-skel-block::after { animation: none; } }
+/* Thẻ lỗi trang (Pha 2 Việc 4): chunk trang tải hỏng (chunk cũ sau khi
+   máy chủ cập nhật) hoặc trang ném lỗi khi render — hiện thẻ này trong
+   khung shell thay vì đen toàn trang; nút tải lại lấy bản mới. */
+.kite-page-error { padding: 22px 24px; box-sizing: border-box; }
+.kite-page-error-card { max-width: 520px; border: 1px solid var(--mantine-color-default-border); border-radius: 10px; background: var(--mantine-color-default); padding: 20px; }
+.kite-page-error-title { font-size: 17px; font-weight: 700; margin: 0 0 8px; }
+.kite-page-error-body { font-size: 14px; opacity: 0.75; margin: 0 0 16px; line-height: 1.5; }
+.kite-page-error-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.kite-page-error-btn { border: 0; border-radius: 8px; padding: 9px 16px; font-size: 14px; font-weight: 600; cursor: pointer; background: var(--mantine-color-kite-6, #5c5ce0); color: #fff; }
+.kite-page-error-btn:hover { filter: brightness(1.08); }
+.kite-page-error-link { font-size: 14px; color: inherit; opacity: 0.8; }

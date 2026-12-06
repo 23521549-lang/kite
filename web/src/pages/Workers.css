@@ -1,6 +1,6 @@
-/* Trang Worker: Mantine dark, primary indigo, panel #17171d.
-   Font Be Vietnam Pro + JetBrains Mono (chưa có gói font trong web/ nên
-   trình duyệt dùng fallback hệ thống cho tới khi shell nạp font thật). */
+/* Trang Worker: token màu demo moi-truong-kite — nền #070709, panel #17171d,
+   card #1a1a21, accent #6c6ce5, chữ #f2f2f5, muted #9a9aa8.
+   Font Be Vietnam Pro + JetBrains Mono (bundle local qua main.tsx). */
 .workers-page {
   font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   scrollbar-width: none;
@@ -35,27 +35,1132 @@
   }
 }
 
-.worker-card {
+/* Khung worker kiểu demo (.card): nền #1a1a21, viền #2a2a34, radius 10px,
+   padding 14px 16px 12px. */
+.workers-page .worker-card {
   display: flex;
   flex-direction: column;
   height: 100%;
-  background: #17171d;
+  background: #1a1a21;
+  border: 1px solid #2a2a34;
+  border-radius: 10px;
+  padding: 14px 16px 12px;
 }
 
 [data-mantine-color-scheme='light'] .worker-card {
   background: var(--mantine-color-white);
 }
 
+/* Khung xương lưới thẻ lúc /api/workers chưa trả (Việc 4): thẻ giữ đúng
+   khung .worker-card (nền/viền/radius/padding) với thanh xám thay chữ —
+   đầu thẻ, nhãn + model, ô số liệu, chân thẻ — cao tối thiểu bằng thẻ thật
+   (~208px) để lưới không nhảy khi dữ liệu về. Shimmer nhẹ, tắt khi
+   prefers-reduced-motion. */
+.worker-skel-card {
+  min-height: 208px;
+}
+
+.worker-skel-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.worker-skel-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #2c2c38;
+  flex: 0 0 auto;
+}
+
+.worker-skel-bar {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  background: #26262f;
+  border-radius: 6px;
+}
+
+.worker-skel-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, 0.06) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: worker-skel-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes worker-skel-shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .worker-skel-bar::after {
+    animation: none;
+  }
+}
+
+.worker-skel-name {
+  width: 38%;
+  height: 15px;
+}
+
+.worker-skel-badge {
+  margin-left: auto;
+  width: 64px;
+  height: 17px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+
+.worker-skel-label {
+  width: 44px;
+  height: 11px;
+  margin-top: 12px;
+}
+
+.worker-skel-model {
+  width: 72%;
+  height: 14px;
+  margin-top: 6px;
+}
+
+.worker-skel-stat {
+  background: #1d1d25;
+  border: 1px solid #26262f;
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-top: 12px;
+}
+
+.worker-skel-stat-k {
+  width: 46%;
+  height: 11px;
+}
+
+.worker-skel-stat-v {
+  width: 58%;
+  height: 19px;
+  margin-top: 6px;
+}
+
+.worker-skel-foot {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: auto;
+  padding-top: 14px;
+}
+
+.worker-skel-switch {
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: #2c2c38;
+  flex: 0 0 auto;
+}
+
+.worker-skel-switch-label {
+  width: 52px;
+  height: 11px;
+}
+
+.worker-skel-dots {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #1d1d25;
+  border: 1px solid #2a2a34;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+[data-mantine-color-scheme='light'] .worker-skel-bar,
+[data-mantine-color-scheme='light'] .worker-skel-dot,
+[data-mantine-color-scheme='light'] .worker-skel-switch {
+  background: var(--mantine-color-gray-2);
+}
+
+[data-mantine-color-scheme='light'] .worker-skel-stat,
+[data-mantine-color-scheme='light'] .worker-skel-dots {
+  background: var(--mantine-color-gray-0);
+  border-color: var(--mantine-color-gray-3);
+}
+
+/* Ô giữ chỗ trong lưới chọn hãng lúc preset đang tải: đúng khung .brand-pick
+   nhưng không chữ, không bấm được. */
+.brand-skel {
+  display: block;
+  min-height: 48px;
+  cursor: default;
+  position: relative;
+  overflow: hidden;
+}
+
+.brand-skel::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, 0.06) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: worker-skel-shimmer 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-skel::after {
+    animation: none;
+  }
+}
+
+/* Hàng đầu khung: chấm 9px + tên đậm 14.5px + chip hãng + chip trạng thái phải. */
+.worker-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.worker-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #55555f;
+  flex: 0 0 auto;
+}
+
+.worker-dot.ok {
+  background: #3fb97c;
+}
+
+.worker-dot.run {
+  background: #e0a63e;
+}
+
+.worker-name {
+  font-weight: 700;
+  font-size: 14.5px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.worker-brand-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: #a5a5f5;
+  border: 1px solid #6c6ce5;
+  border-radius: 999px;
+  padding: 2px 6px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.worker-status-badge {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  background: #0c0c10;
+  color: #d7d7e0;
+  border-radius: 6px;
+  padding: 3px 7px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.worker-status-badge.ok {
+  color: #7ed6a8;
+}
+
+.worker-status-badge.run {
+  color: #f0c169;
+}
+
+.worker-status-badge.off {
+  color: #a8a8b5;
+}
+
+/* Banner trang: có worker chưa áp dụng, chờ khởi động lại gateway. */
+.workers-restart-banner {
+  margin-bottom: 12px;
+}
+
+/* Khối "chưa áp dụng" trên thẻ: nền như ô số liệu, chữ hổ phách, nút
+   khởi động lại gateway ngay dưới dòng giải thích. */
+.worker-pending {
+  background: #1d1d25;
+  border: 1px solid #3a3220;
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.worker-pending-text {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: #f0c169;
+}
+
+.worker-pending-conflict {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: #f08383;
+  margin-top: 4px;
+}
+
+.mantine-Button-root.worker-pending-btn {
+  height: 32px;
+  min-height: 32px;
+  font-size: 12.5px;
+  margin-top: 8px;
+}
+
+/* Nhãn "Model" + tên model (giữ chỗ 2 dòng như demo). */
+.worker-model-label {
+  color: #9a9aa8;
+  font-size: 12.5px;
+  margin-top: 9px;
+}
+
+.worker-model {
+  font-size: 13.5px;
+  color: #e6e6ee;
+  margin-top: 1px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 40px;
+  word-break: break-word;
+}
+
+/* Ô số liệu kiểu demo (.stat): nền #1d1d25, viền #26262f, radius 8px,
+   nhãn nhỏ 12px + số lớn 18px/700, số phụ 12.5px muted. */
+.worker-stat {
+  background: #1d1d25;
+  border: 1px solid #26262f;
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.worker-stat-k {
+  color: #9a9aa8;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.worker-stat-v {
+  font-size: 18px;
+  font-weight: 700;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+  color: #f2f2f5;
+}
+
+.worker-stat-v small {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #9a9aa8;
+}
+
+.worker-stat-bar {
+  height: 5px;
+  border-radius: 3px;
+  background: #2c2c38;
+  margin-top: 8px;
+  overflow: hidden;
+}
+
+.worker-stat-bar i {
+  display: block;
+  height: 100%;
+  background: #6c6ce5;
+  border-radius: 3px;
+}
+
 /* Hàng dưới của khung (công tắc trái, nút ⋯ phải) luôn dính đáy khung. */
 .worker-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
   margin-top: auto;
   padding-top: 12px;
 }
 
-/* Khung trình duyệt Kaggle trong modal tạo worker: cao đúng 400px. */
+.worker-switches {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex: 0 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+/* Công tắc kiểu demo (.switch): checkbox 34×20, nền tắt #3a3a46,
+   bật accent #6c6ce5, nút tròn 14px; nhãn tĩnh 12.5px #dcdce6. */
+.worker-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  padding: 4px 0;
+  min-height: 32px;
+  user-select: none;
+}
+
+.worker-switch input {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  cursor: pointer;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: #3a3a46;
+  position: relative;
+  flex: 0 0 auto;
+  transition: background 0.15s;
+  border: 0;
+  padding: 0;
+}
+
+.worker-switch input::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #cfcfda;
+  transition: left 0.15s, background 0.15s;
+}
+
+.worker-switch input:checked {
+  background: #6c6ce5;
+}
+
+.worker-switch input:checked::after {
+  left: 17px;
+  background: #fff;
+}
+
+.worker-switch input:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+
+/* Đang gửi PATCH / đang khởi động lại gateway: công tắc khóa, mờ đi. */
+.worker-switch input:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.worker-switch:has(input:disabled) {
+  cursor: default;
+}
+
+.worker-switch-label {
+  font-size: 12.5px;
+  color: #dcdce6;
+  white-space: nowrap;
+}
+
+/* Nút ⋯ kiểu demo (.btn-dots): 34×34, viền #2a2a34, nền #1d1d25. */
+.worker-dots {
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  border-radius: 8px;
+  padding: 0;
+  border: 1px solid #2a2a34;
+  background: #1d1d25;
+  color: #dcdce6;
+  font-size: 18px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.worker-dots:hover {
+  background: #26262f;
+}
+
+/* Menu ⋯ kiểu demo (.dots-menu/.menu-item): nền #1e1e28, viền #343442,
+   mục 14px/500, mục Xóa đỏ #f08383. Menu render qua portal nên class đi
+   theo prop className (không scope theo .workers-page). */
+.mantine-Menu-dropdown.worker-menu-dropdown {
+  min-width: 196px;
+  background: #1e1e28;
+  border: 1px solid #343442;
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 -12px 30px rgba(0, 0, 0, 0.55);
+}
+
+.mantine-Menu-item.worker-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: #e6e6ee;
+  padding: 9px 11px;
+  font-size: 14px;
+  font-weight: 500;
+  border-radius: 7px;
+  min-height: 38px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mantine-Menu-item.worker-menu-item:hover {
+  background: #26264a;
+}
+
+.mantine-Menu-item.worker-menu-item.danger {
+  color: #f08383;
+}
+
+.mantine-Menu-item.worker-menu-item.danger:hover {
+  background: rgba(224, 82, 82, 0.12);
+  color: #ffb4b4;
+}
+
+.mantine-Menu-divider.worker-menu-divider {
+  height: 1px;
+  background: #2e2e3a;
+  margin: 5px 4px;
+  border: 0;
+}
+
+/* Modal "Tạo worker — chọn hãng" kiểu demo (.modal): nền #17171d,
+   viền #2a2a34, radius 14px, padding 24px 26px 22px; nền sau tối mờ. */
+.mantine-Modal-content.worker-modal-content {
+  background: #17171d;
+  border: 1px solid #2a2a34;
+  border-radius: 14px;
+}
+
+.mantine-Modal-header.worker-modal-header {
+  padding: 24px 26px 0;
+  background: #17171d;
+}
+
+.mantine-Modal-title.worker-modal-title {
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: #f2f2f5;
+}
+
+.mantine-Modal-close.worker-modal-close {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 1px solid #2a2a34;
+  background: transparent;
+  color: #9a9aa8;
+}
+
+.mantine-Modal-close.worker-modal-close:focus-visible {
+  outline: none;
+}
+
+.mantine-Modal-body.worker-modal-body {
+  padding: 10px 26px 22px;
+  background: #17171d;
+}
+
+.mantine-Modal-overlay.worker-modal-overlay {
+  background: rgba(3, 3, 5, 0.76);
+}
+
+/* Lưới chọn hãng kiểu demo (.brand-grid/.brand-pick): 3 cột, nút nền
+   #101016, viền #2e2e3a, chữ trắng 14px/600, bo 9px, cao tối thiểu 48px;
+   nút đang chọn viền accent #6c6ce5. */
+.brand-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 0;
+}
+
+.brand-pick {
+  background: #101016;
+  border: 1px solid #2e2e3a;
+  color: #f2f2f5;
+  border-radius: 9px;
+  padding: 12px 10px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.2;
+  min-height: 48px;
+  cursor: pointer;
+  text-align: center;
+  font-family: inherit;
+}
+
+.brand-pick:hover {
+  border-color: #6c6ce5;
+}
+
+.brand-pick.selected {
+  border-color: #6c6ce5;
+}
+
+@media (max-width: 480px) {
+  .brand-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+/* Thanh 2 bước của form Kaggle kiểu demo (.phase-bar/.phase-step). */
+.worker-phase-bar {
+  background: #14141f;
+  border: 1px solid #34345e;
+  border-radius: 10px;
+  padding: 18px 20px;
+  margin-bottom: 12px;
+}
+
+.worker-phase-steps {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.worker-phase-step {
+  flex: 1 1 180px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  background: #101016;
+  border: 1px solid #2e2e3a;
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 13px;
+  color: #9a9aa8;
+}
+
+.worker-phase-step .n {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid #3a3a4a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #dcdce6;
+}
+
+.worker-phase-step.cur {
+  border-color: #6c6ce5;
+  color: #e6e6ee;
+}
+
+.worker-phase-step.done {
+  border-color: #2f5a3e;
+  background: #101d14;
+  color: #a8e6c1;
+}
+
+.worker-phase-step.done .n {
+  background: #3fb97c;
+  border-color: #3fb97c;
+  color: #fff;
+}
+
+/* Khung trình duyệt Kaggle trong modal tạo worker kiểu demo (.mini-frame:
+   #101016, viền #2e2e3a, bo 10px): vùng xem cao đúng 400px (.mini-view),
+   khung ngoài cao theo nội dung (demo đo 532.5px). Khung trong không viền
+   riêng và nền #101016 để không thành hai lớp viền/nền lệch demo. */
 .kaggle-browser-frame {
-  height: 400px;
   overflow: hidden;
-  border-radius: 6px;
-  background: #000;
+  border-radius: 10px;
+  border: 1px solid #2e2e3a;
+  background: #101016;
+  min-width: 0;
+  /* Cao theo nội dung như demo (532.5px), không kéo giãn theo cột trái
+     cao hơn (kéo giãn để lại dải trống dưới vùng xem). */
+  align-self: start;
+}
+
+.kaggle-browser-frame .kite-browser--modal {
+  height: auto;
+  min-height: 0;
+  background: #101016;
+  border: 0;
+  border-radius: 10px;
+}
+
+.kaggle-browser-frame .kite-browser__viewport {
+  flex: none;
+  height: 400px;
+}
+
+/* Bước 1 demo: thanh 2 bước không có hộp nền bao ngoài (.phase-bar
+   display:contents trong mini-modal) — chỉ từng ô bước có hộp. */
+.worker-phase-bar-plain {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin-bottom: 14px;
+}
+
+/* Khung Dataset bước 1 kiểu demo (.dataset-frame/.dataset-row): nền
+   #0c0c12, từng dòng là hộp #101016 viền #26262f, tên 13px/600, link
+   11.5px #8a9cc8 cắt ellipsis như demo. */
+.kaggle-dataset-frame {
+  background: #0c0c12;
+  border: 1px solid #2e2e3a;
+  border-radius: 10px;
+  padding: 12px 12px 10px;
+}
+
+.kaggle-dataset-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #e6e6ee;
+}
+
+.kaggle-dataset-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #101016;
+  border: 1px solid #26262f;
+  border-radius: 8px;
+  padding: 7px 8px 7px 11px;
+  min-width: 0;
+}
+
+.kaggle-dataset-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e6e6ee;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Nhãn mục Secrets bước 1 kiểu demo (.phase-ctrl .lbl): 13px/600. */
+.kaggle-secrets-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #dcdce6;
+}
+
+/* Nút copy chỉ icon kiểu demo (.copy-icon-btn): vuông 40px (dòng dataset
+   34px), nền #101016, viền #34345e, chữ #d5d5f7; hover #26264a. */
+.mantine-ActionIcon-root.kaggle-copy-btn {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  background: #101016;
+  border: 1px solid #34345e;
+  color: #d5d5f7;
+  border-radius: 8px;
+}
+
+.mantine-ActionIcon-root.kaggle-copy-btn:hover:not(:disabled) {
+  background: #26264a;
+  color: #fff;
+}
+
+.mantine-ActionIcon-root.kaggle-copy-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.mantine-ActionIcon-root.kaggle-copy-btn-sm {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 7px;
+}
+
+.mantine-ActionIcon-root.kaggle-copy-btn-sm svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* Footer bước 1 kiểu demo (.phase-foot): vạch ngăn trên, nút phải. */
+.kaggle-step1-foot {
+  border-top: 1px solid #26262f;
+  padding-top: 12px;
+}
+
+/* Ô nhập kiểu demo: nền #101016, viền #2e2e3a, cao 40px (không dùng nền
+   #2e2e2e / viền #424242 của Mantine). Áp cho trang Worker và các modal
+   form worker (render qua portal nên scope theo class modal). */
+.workers-page .mantine-Input-input,
+.mantine-Modal-content.worker-kaggle-content .mantine-Input-input,
+.mantine-Modal-content.worker-modal-content .mantine-Input-input {
+  background: #101016;
+  border: 1px solid #2e2e3a;
+  height: 40px;
+  min-height: 40px;
+  border-radius: 8px;
+  color: #f2f2f5;
+}
+
+/* Nút chính kiểu demo: accent #6c6ce5 (không dùng indigo Mantine #3b5bdb),
+   cao 40px (trang + "Tiếp tục" Kaggle) / 42px (footer form). Ghi đè theme
+   Mantine bằng class riêng của trang (modal render qua portal nên không
+   scope theo .workers-page). */
+.mantine-Button-root.worker-btn-primary {
+  background: #6c6ce5;
+  border-color: transparent;
+  color: #fff;
+  height: 40px;
+  min-height: 40px;
+  font-size: 14.5px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+
+.mantine-Button-root.worker-btn-primary:hover {
+  background: #5555d6;
+}
+
+/* Nút bị khóa (vd Muse chưa đăng nhập Meta) phải mờ rõ, không sáng như
+   nút bấm được: class nền accent ở trên ghi đè nền disabled của Mantine
+   nên trạng thái khóa thể hiện bằng độ mờ. */
+.mantine-Button-root.worker-btn-primary:disabled,
+.mantine-Button-root.worker-btn-test:disabled,
+.mantine-Button-root.worker-btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mantine-Button-root.worker-btn-primary-lg {
+  height: 42px;
+  min-height: 42px;
+}
+
+/* Nút phụ footer form kiểu demo: nền trong suốt, viền #2e2e3a, cao 42px. */
+.mantine-Button-root.worker-btn-secondary {
+  background: transparent;
+  border: 1px solid #2e2e3a;
+  color: #f2f2f5;
+  height: 42px;
+  min-height: 42px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+
+.mantine-Button-root.worker-btn-secondary:hover {
+  background: #26262f;
+}
+
+/* Nút "Thử kết nối" kiểu demo: 32px, nền #1d1d25, chữ #c9c9ff, 12.5px. */
+.mantine-Button-root.worker-btn-test {
+  background: #1d1d25;
+  border: 1px solid #2a2a34;
+  color: #c9c9ff;
+  height: 32px;
+  min-height: 32px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+
+.mantine-Button-root.worker-btn-test:hover {
+  background: #26262f;
+}
+
+/* Nút "Xóa worker" kiểu demo: #c23b3b (không dùng đỏ Mantine #e03131), 42px. */
+.mantine-Button-root.worker-btn-danger {
+  background: #c23b3b;
+  border-color: transparent;
+  color: #fff;
+  height: 42px;
+  min-height: 42px;
+  font-size: 14.5px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+
+.mantine-Button-root.worker-btn-danger:hover {
+  background: #a93232;
+}
+
+/* Modal xác nhận xóa kiểu demo: 420px, nền #17171d, radius 12px,
+   padding 22px 24px, tiêu đề 20px/800, mô tả 14px #9a9aa8. */
+.mantine-Modal-content.worker-delete-content {
+  background: #17171d;
+  border: 1px solid #2a2a34;
+  border-radius: 12px;
+}
+
+.mantine-Modal-header.worker-delete-header {
+  padding: 22px 24px 0;
+  background: #17171d;
+}
+
+.mantine-Modal-title.worker-delete-title {
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: #f2f2f5;
+}
+
+.mantine-Modal-close.worker-delete-close {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 1px solid #2a2a34;
+  background: transparent;
+  color: #9a9aa8;
+}
+
+.mantine-Modal-body.worker-delete-body {
+  padding: 12px 24px 22px;
+  background: #17171d;
+}
+
+.mantine-Modal-overlay.worker-delete-overlay {
+  background: rgba(3, 3, 5, 0.76);
+}
+
+.mantine-Text-root.worker-delete-desc {
+  font-size: 14px;
+  color: #9a9aa8;
+}
+
+/* Modal tạo worker Kaggle kiểu demo: nền #17171d (không dùng #242424
+   Mantine), radius 14px, tiêu đề 20px/800 #f2f2f5. */
+.mantine-Modal-content.worker-kaggle-content {
+  background: #17171d;
+  border: 1px solid #2a2a34;
+  border-radius: 14px;
+}
+
+.mantine-Modal-header.worker-kaggle-header {
+  padding: 24px 24px 0;
+  background: #17171d;
+}
+
+.mantine-Modal-title.worker-kaggle-title {
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: #f2f2f5;
+}
+
+.mantine-Modal-close.worker-kaggle-close {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 1px solid #2a2a34;
+  background: transparent;
+  color: #9a9aa8;
+}
+
+.mantine-Modal-body.worker-kaggle-body {
+  padding: 16px 24px 24px;
+  background: #17171d;
+}
+
+.mantine-Modal-overlay.worker-kaggle-overlay {
+  background: rgba(3, 3, 5, 0.76);
+}
+
+/* Link dataset Kaggle kiểu demo: #8a9cc8, 11.5px (không dùng #748ffc 12px
+   của Mantine). */
+.mantine-Anchor-root.worker-dataset-link {
+  color: #8a9cc8;
+  font-size: 11.5px;
+}
+
+/* Hộp hướng dẫn đăng nhập Meta ở đầu form Meta (demo .gw-guide: nền
+   #101016, viền #34345e, bo 10px, đệm 13px 15px): tiêu đề + các bước +
+   nút/link/mã. */
+.muse-guide-box {
+  background: #101016;
+  border: 1px solid #34345e;
+  border-radius: 10px;
+  padding: 13px 15px;
+}
+
+/* Tiêu đề hộp hướng dẫn (demo .gw-t: 13.5px, đậm 700, cách bước 8px). */
+.muse-guide-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #e6e6ee;
+  margin-bottom: 8px;
+}
+
+.muse-guide-text {
+  color: #dcdce6;
+  line-height: 1.5;
+}
+
+/* Các bước đăng nhập Meta trong hộp hướng dẫn (demo .gw-steps: 13px,
+   màu #c9c9d4, giãn dòng 1.5, các bước cách nhau 5px). */
+.muse-guide-steps {
+  margin: 0;
+  padding-left: 19px;
+  color: #c9c9d4;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.muse-guide-steps li + li {
+  margin-top: 5px;
+}
+
+.muse-guide-link {
+  color: #8a9cc8;
+  word-break: break-all;
+}
+
+.muse-guide-code {
+  letter-spacing: 2px;
+  color: #f2f2f5;
+}
+
+/* Nút chữ Hiện/Ẩn cuối ô secret: chữ #c9c9ff 12.5px, không nền. */
+/* Nút Hiện/Ẩn secret kiểu demo (.btn-eye): nút riêng ngoài ô, nền panel-2,
+   viền card, cao 40px bằng ô nhập. */
+.mantine-Button-root.worker-secret-toggle {
+  background: #1d1d25;
+  border: 1px solid #2e2e3a;
+  color: #c9c9d4;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+  /* Canh đỉnh nút với đỉnh ô nhập: hàng secret canh flex-start nên nút
+     phải xuống đúng chiều cao khối nhãn (nhãn + khoảng dưới nhãn) của
+     Mantine; ghi chú/lỗi nằm dưới ô không kéo nút theo. */
+  margin-top: var(--worker-secret-label-offset, 25px);
+}
+
+.mantine-Button-root.worker-secret-toggle:hover {
+  background: #26262f;
+}
+
+/* Lưới bước 1 Kaggle kiểu demo (.mini-scroll: cột trái 330px, khung trình
+   duyệt phải chiếm phần còn lại); mobile xếp 1 cột. */
+.kaggle-step1-grid {
+  display: grid;
+  /* minmax(0,1fr): cột không bị nội dung khung trình duyệt đẩy rộng hơn
+     modal trên mobile (đo Pha 2: cột 523px trong modal 370px). */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+@media (min-width: 768px) {
+  .kaggle-step1-grid {
+    grid-template-columns: minmax(0, 330px) minmax(0, 1fr);
+  }
+}
+
+/* Hàng đầu form hãng API/Meta kiểu demo (.form-grid: Tên hiển thị |
+   API key cạnh nhau, gap 12px 14px; mobile ≤560px 1 cột). */
+.worker-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 14px;
+}
+
+.worker-form-grid > * {
+  min-width: 0;
+}
+
+@media (max-width: 560px) {
+  .worker-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Trần chi tiêu nửa chiều rộng như demo (một cột của .form-grid):
+   rộng bằng một cột lưới (50% trừ nửa gap 14px), mobile full-width. */
+.worker-cap-field {
+  width: calc(50% - 7px);
+  align-self: flex-start;
+}
+
+@media (max-width: 560px) {
+  .worker-cap-field {
+    width: 100%;
+  }
+}
+
+/* Lưới bước 2 Kaggle kiểu demo (.form-grid: 2 cột, gap 12px 14px; field
+   full chiếm cả hàng; mobile ≤560px 1 cột). */
+.kaggle-step2-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 14px;
+}
+
+.kaggle-field {
+  min-width: 0;
+}
+
+.kaggle-field-full {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 560px) {
+  .kaggle-step2-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Phần trong ngoặc của nhãn mờ như demo (.field label small: #6d6d7c). */
+.kaggle-label-small {
+  color: #6d6d7c;
+  font-weight: 500;
+}
+
+/* Dòng giải thích dưới ô (demo .field .hint). */
+.kaggle-field-hint {
+  color: #6d6d7c;
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 6px;
+}
+
+/* Chân bước 2 kiểu demo (.modal-foot): vạch ngăn trên + khoảng đệm. */
+.kaggle-step2-foot {
+  border-top: 1px solid #26262f;
+  padding-top: 16px;
 }

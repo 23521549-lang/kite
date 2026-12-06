@@ -1,11 +1,18 @@
 // Shared state: who is signed in, and what Kite is doing now (the /api/ws events stream).
 import { create } from 'zustand'
-import { ApiError, get, setCsrf, wsUrl, type Activity, type Me } from './api'
+import { get, setCsrf, wsUrl, type Activity, type Me } from './api'
+import { LOAD_ME_TIMEOUT_MS, loadMeWithRetryOutcome } from './authRetryLogic'
+
+export { LOAD_ME_BACKOFF_MS, LOAD_ME_RETRIES, LOAD_ME_TIMEOUT_MS, loadMeWithRetry } from './authRetryLogic'
 
 export type LiveEvent = { file: string; record: Record<string, any>; at: number }
 
 type State = {
   me: Me | null | undefined // undefined: not known yet
+  /** loadMe hết lượt thử lại vì máy chủ không trả lời được (5xx/rớt
+   * kết nối/hết hạn chờ): phiên có thể vẫn còn, App hiện thẻ lỗi kết
+   * nối + nút thử lại thay vì form đăng nhập (Pha 3 Việc 4). */
+  meLoadFailed: boolean
   setMe: (me: Me | null) => void
   connected: boolean
   gatewayUp: boolean | null
@@ -16,9 +23,10 @@ type State = {
 
 export const useKite = create<State>((set) => ({
   me: undefined,
+  meLoadFailed: false,
   setMe: (me) => {
     setCsrf(me?.csrf ?? '')
-    set({ me })
+    set({ me, meLoadFailed: false })
   },
   connected: false,
   gatewayUp: null,
@@ -31,47 +39,22 @@ let loadMeRun = 0
 
 export async function loadMe(): Promise<void> {
   const run = ++loadMeRun
-  const me = await loadMeWithRetry(
-    () => get<Me>('/api/auth/me'),
+  const { me, retryableExhausted } = await loadMeWithRetryOutcome(
+    () => get<Me>('/api/auth/me', AbortSignal.timeout(LOAD_ME_TIMEOUT_MS)),
     (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   )
   // A newer loadMe started while this one was retrying (e.g. the owner just
   // logged in): its result is fresher, so this stale one must not overwrite it.
   if (run !== loadMeRun) return
   useKite.getState().setMe(me)
+  if (me === null && retryableExhausted) useKite.setState({ meLoadFailed: true })
 }
 
-// How a transient failure is retried before the owner is sent back to the
-// login form: 3 retries, waiting 1s, then 2s, then 4s. A dropped tunnel or a
-// hiccuping server used to show the login form at once; now it shows the
-// loader a few seconds longer instead.
-export const LOAD_ME_RETRIES = 3
-export const LOAD_ME_BACKOFF_MS = [1000, 2000, 4000]
-
-function isRetryableLoadMeError(e: unknown): boolean {
-  // The fetch itself threw (TypeError on a dropped connection, tunnel down,
-  // DNS failure, ...): the server never answered, so this says nothing about
-  // the session. A 5xx is the server failing to answer. Anything else — 401
-  // included — is an answer about the session, not the network.
-  if (e instanceof ApiError) return e.status >= 500
-  return true
-}
-
-/** Pure retry loop behind loadMe: fetchMe until it succeeds, return null on a
- * non-retryable error, or after `retries` retries on a retryable one. */
-export async function loadMeWithRetry(
-  fetchMe: () => Promise<Me>,
-  sleep: (ms: number) => Promise<void>,
-  retries: number = LOAD_ME_RETRIES,
-): Promise<Me | null> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await fetchMe()
-    } catch (e) {
-      if (!isRetryableLoadMeError(e) || attempt >= retries) return null
-      await sleep(LOAD_ME_BACKOFF_MS[attempt] ?? 4000)
-    }
-  }
+/** Nút thử lại ở thẻ lỗi kết nối cổng đăng nhập: về trạng thái đang
+ * kiểm tra (skeleton) rồi loadMe lại — không tải lại cả trang. */
+export function retryLoadMe(): void {
+  useKite.setState({ me: undefined, meLoadFailed: false })
+  void loadMe()
 }
 
 let socket: WebSocket | null = null

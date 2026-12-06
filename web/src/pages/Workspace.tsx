@@ -135,7 +135,7 @@ function ProxyChat({ base, title, messageHeight }: { base: string; title: string
         </Button>
       </Group>
       {sessions === null ? (
-        <Loading />
+        <Loading rows={4} />
       ) : !sessionId ? (
         <Text size="sm" c="dimmed">
           {t('workspace.review.no-session')}
@@ -164,8 +164,8 @@ function ProxyChat({ base, title, messageHeight }: { base: string; title: string
                 }
               }}
             />
-            <Button leftSection={<IconSend size={16} />} onClick={send} loading={sending}>
-              {t('workspace.review.send')}
+            <Button leftSection={<IconSend size={16} />} onClick={send} disabled={sending} aria-busy={sending}>
+              {sending ? t('workspace.review.sending') : t('workspace.review.send')}
             </Button>
           </Group>
         </>
@@ -226,7 +226,7 @@ function Queue() {
           </Stack>
         )
       ) : (
-        <Loading error={queue.error} />
+        <Loading error={queue.error} rows={4} onRetry={queue.reload} />
       )}
       {reviewTask?.task_id ? (
         <Stack gap="sm" mt="md">
@@ -278,7 +278,7 @@ function NeedsDecision() {
           </Stack>
         )
       ) : (
-        <Loading error={needs.error} />
+        <Loading error={needs.error} rows={4} onRetry={needs.reload} />
       )}
     </Card>
   )
@@ -359,6 +359,7 @@ function Schedules() {
                     label={t('workspace.schedules.delete-label')}
                     title={t('workspace.schedules.delete-title')}
                     message={t('workspace.schedules.delete')}
+                    busyLabel={t('common.deleting')}
                     onConfirm={() => remove(row)}
                   />
                 </Group>
@@ -367,7 +368,7 @@ function Schedules() {
           </Stack>
         )
       ) : (
-        <Loading error={schedules.error} />
+        <Loading error={schedules.error} rows={3} onRetry={schedules.reload} />
       )}
       <Stack gap="xs" mt="md">
         <TextInput
@@ -442,7 +443,7 @@ function Secretary() {
           </Stack>
         )
       ) : (
-        <Loading error={reports.error} />
+        <Loading error={reports.error} rows={3} onRetry={reports.reload} />
       )}
       {current ? (
         <Stack gap="xs" mt="md">

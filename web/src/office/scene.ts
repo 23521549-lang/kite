@@ -480,9 +480,11 @@ export class OfficeScene {
   private shadows: boolean
   private still: boolean
   private stations = new Map<string, Station>()
-  private lead: Station
-  private knowledge: Prop
-  private tool: Prop
+  // Lead/props dựng theo bước sau khung hình đầu (xem buildSteps) nên có thể
+  // chưa tồn tại trong vài khung hình đầu tiên.
+  private lead: Station | null = null
+  private knowledge: Prop | null = null
+  private tool: Prop | null = null
   private knowledgePos = new THREE.Vector3(-8, 0, -1.2)
   private toolPos = new THREE.Vector3(8, 0, -1.2)
   private queuePos = new THREE.Vector3(6.6, 0, 4.2)
@@ -514,6 +516,42 @@ export class OfficeScene {
   private state: OfficeState | null = null
   private wasCompact: boolean | null = null
   private dirty = true // something changed since the last frame was drawn
+  // Dựng cảnh tăng dần (Việc 8, perf-3d): constructor chỉ dựng nền + đèn rồi
+  // vẽ khung đầu ngay; bàn/ghế/kệ/nhãn dựng theo từng bước trong vòng lặp
+  // (mỗi khung một bước, vẽ ngay sau bước đó) để việc biên dịch shader của
+  // vật liệu mới và upload texture nhãn dàn theo khung hình thay vì dồn
+  // thành một longtask lúc mở trang (đo Việc 8: ngân sách 6ms/khung vẫn
+  // chạy hết các bước trong 1–2 khung vì bước dựng rẻ về JS, lần vẽ đầu
+  // sau đó biên dịch mọi chương trình cùng lúc — longtask 1,0–1,5s).
+  private buildSteps: (() => void)[] = []
+  private labelStep = () => {
+    // Nhãn worker: mỗi bước một worker để upload texture dàn theo khung
+    // hình thay vì dồn vào một lần vẽ; còn worker chưa có nhãn thì bước
+    // này tự xếp lại vào đầu hàng đợi cho khung hình sau.
+    const state = this.state
+    if (!state) return
+    const pending = state.workers.filter((w) => {
+      const station = this.stations.get(w.id)
+      return station && !station.label
+    })
+    const next = pending[0]
+    if (!next) return
+    this.applyWorkerLabels(state, next.id)
+    if (pending.length > 1) this.buildSteps.unshift(this.labelStep)
+  }
+  private built = false
+  // Fence GPU sau lần hâm nóng chương trình: vòng lặp chờ fence báo GPU đã
+  // biên dịch xong mới vẽ canvas lần đầu (xem prewarmPrograms).
+  private gpuFence: WebGLSync | null = null
+  private gpuReady = false
+  // Bóng chỉ vẽ khi cảnh đã dựng xong (hoặc nội dung đổi sau đó): vẽ bóng
+  // giữa chừng vừa tốn raster vừa biên dịch chương trình depth sớm dồn vào
+  // lần vẽ đầu; bóng xuất hiện cùng lúc cảnh hoàn chỉnh là đủ.
+  private shadowDirty = false // shadow map cần vẽ lại (nội dung cảnh đổi)
+  private frameCount = 0
+  private lastRenderAt = 0
+  private inViewport = true
+  private io: IntersectionObserver | null = null
 
   constructor(
     private container: HTMLElement,
@@ -524,13 +562,26 @@ export class OfficeScene {
     this.shadows = width >= 700
     this.still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'low-power' })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
+    // Shader của cảnh đều là vật liệu dựng sẵn của three (đã kiểm ở dev):
+    // bỏ kiểm tra lỗi shader lúc chạy để lần dùng đầu không phải chờ truy
+    // vấn info-log đồng bộ (đo được 160–240ms trên SwiftShader, Việc 8).
+    this.renderer.debug.checkShaderErrors = false
+    // Lúc dựng cảnh vẽ ở tỉ lệ pixel 1: raster + readback khi composite
+    // rẻ hơn ~3 lần ở 1,75 (chi phí tỉ lệ theo số pixel, đo Việc 8);
+    // dựng xong khôi phục tỉ lệ đầy đủ ở bước cuối.
+    this.renderer.setPixelRatio(1)
     this.renderer.shadowMap.enabled = this.shadows
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    // Shadow map chỉ vẽ lại khi nội dung cảnh đổi (hoặc mỗi 3 khung khi có
+    // robot đang chuyển động) — xoay camera không cần vẽ lại bóng.
+    this.renderer.shadowMap.autoUpdate = false
     this.renderer.domElement.style.display = 'block'
     this.renderer.domElement.style.touchAction = 'none'
     this.renderer.domElement.setAttribute('aria-label', this.labels.aria)
-    container.appendChild(this.renderer.domElement)
+    // Canvas chỉ gắn vào DOM khi GPU hâm nóng xong (vòng lặp, lúc fence
+    // sẵn sàng): canvas nằm trong DOM thì mỗi lần composite trình duyệt
+    // phải ReadPixels chờ GPU biên dịch xong, chặn main thread ngay cả
+    // khi chưa vẽ khung nào (đo Việc 8).
 
     this.shared = {
       desk: new THREE.MeshStandardMaterial({ color: 0xc8a47e, roughness: 0.7 }),
@@ -565,44 +616,89 @@ export class OfficeScene {
     this.scene.add(this.grid)
 
     // Lead agent, the two stores, and the queue — the gateway has no pedestal:
-    // its status lives in the info tab beside the office.
-    this.lead = new Station({ kind: 'lead', id: 'lead' }, LEAD_COLOR, this.shared, this.shadows, true)
-    this.lead.group.position.copy(LEAD_POS)
-    this.scene.add(this.lead.group)
-    this.pickables.push(this.lead.hit)
-    this.knowledge = new Prop({ kind: 'knowledge', id: 'knowledge' }, 0x6c6ce5, this.shared, this.shadows, buildBookshelf)
-    this.knowledge.group.position.copy(this.knowledgePos)
-    this.scene.add(this.knowledge.group)
-    this.pickables.push(this.knowledge.hit)
-    this.tool = new Prop({ kind: 'tool', id: 'tool' }, 0x20c997, this.shared, this.shadows, buildWorkbench)
-    this.tool.group.position.copy(this.toolPos)
-    this.scene.add(this.tool.group)
-    this.pickables.push(this.tool.hit)
-    this.queue.position.copy(this.queuePos)
-    this.scene.add(this.queue)
-    const platform = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.5, 1.7, 0.22, 40),
-      new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.9 }),
+    // its status lives in the info tab beside the office. Dựng theo bước (xem
+    // buildSteps ở trên): khung hình đầu chỉ có sàn + lưới, các bệ hiện dần
+    // trong vài khung hình tiếp theo thay vì chặn main thread một lần.
+    this.buildSteps.push(
+      // Khung đầu chỉ sàn + lưới: chương trình của sàn/lưới đã hâm nóng ở
+      // constructor; các chương trình còn lại cũng đã hâm nóng, khung này
+      // chỉ còn raster sàn.
+      () => {},
+      () => {
+        this.lead = new Station({ kind: 'lead', id: 'lead' }, LEAD_COLOR, this.shared, this.shadows, true)
+        this.lead.group.position.copy(LEAD_POS)
+        this.scene.add(this.lead.group)
+        this.pickables.push(this.lead.hit)
+      },
+      () => {
+        this.knowledge = new Prop({ kind: 'knowledge', id: 'knowledge' }, 0x6c6ce5, this.shared, this.shadows, buildBookshelf)
+        this.knowledge.group.position.copy(this.knowledgePos)
+        this.scene.add(this.knowledge.group)
+        this.pickables.push(this.knowledge.hit)
+        this.knowledge.hit.userData.tip = `${this.labels.knowledgeName} ${this.labels.knowledgeTip}`
+      },
+      () => {
+        this.tool = new Prop({ kind: 'tool', id: 'tool' }, 0x20c997, this.shared, this.shadows, buildWorkbench)
+        this.tool.group.position.copy(this.toolPos)
+        this.scene.add(this.tool.group)
+        this.pickables.push(this.tool.hit)
+        this.tool.hit.userData.tip = `${this.labels.toolName} ${this.labels.toolTip}`
+      },
+      () => {
+        this.queue.position.copy(this.queuePos)
+        this.scene.add(this.queue)
+        const platform = new THREE.Mesh(
+          new THREE.CylinderGeometry(1.5, 1.7, 0.22, 40),
+          new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.9 }),
+        )
+        platform.position.y = 0.11
+        platform.castShadow = this.shadows
+        platform.receiveShadow = this.shadows
+        this.queue.add(platform)
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(1.55, 1.7, 56),
+          new THREE.MeshBasicMaterial({ color: 0xfab005, transparent: true, opacity: 0.75 }),
+        )
+        ring.rotation.x = -Math.PI / 2
+        ring.position.y = 0.225
+        this.queue.add(ring)
+        const queueHit = new THREE.Mesh(this.shared.boxGeo, new THREE.MeshBasicMaterial({ visible: false }))
+        queueHit.scale.set(2.6, 2.5, 2.6)
+        queueHit.position.y = 1.2
+        queueHit.userData.pick = { kind: 'queue', id: 'queue' } satisfies Pick
+        queueHit.userData.tip = this.labels.queueTip
+        this.queueHit = queueHit
+        this.queue.add(queueHit)
+        this.pickables.push(queueHit)
+      },
+      () => {
+        // Bàn worker + trạng thái (chưa nhãn) theo state mới nhất đã nhận.
+        const state = this.state
+        if (state) {
+          this.applyLayout(state)
+          this.applyWorkerStates(state)
+        }
+      },
+      () => {
+        const state = this.state
+        if (state) this.applyLeadAndProps(state)
+      },
+      this.labelStep,
+      () => {
+        const state = this.state
+        if (state) {
+          this.applyQueueBeams(state)
+          this.sizeLabels()
+          this.fit()
+        }
+        this.built = true
+        // Cảnh hoàn chỉnh: khôi phục tỉ lệ pixel đầy đủ (lúc dựng vẽ ở 1).
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
+        this.resize()
+        // State đổi trong lúc dựng (poll về giữa chừng): áp bản mới nhất ngay.
+        if (this.state) this.applyFull(this.state)
+      },
     )
-    platform.position.y = 0.11
-    platform.castShadow = this.shadows
-    platform.receiveShadow = this.shadows
-    this.queue.add(platform)
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(1.55, 1.7, 56),
-      new THREE.MeshBasicMaterial({ color: 0xfab005, transparent: true, opacity: 0.75 }),
-    )
-    ring.rotation.x = -Math.PI / 2
-    ring.position.y = 0.225
-    this.queue.add(ring)
-    const queueHit = new THREE.Mesh(this.shared.boxGeo, new THREE.MeshBasicMaterial({ visible: false }))
-    queueHit.scale.set(2.6, 2.5, 2.6)
-    queueHit.position.y = 1.2
-    queueHit.userData.pick = { kind: 'queue', id: 'queue' } satisfies Pick
-    queueHit.userData.tip = this.labels.queueTip
-    this.queueHit = queueHit
-    this.queue.add(queueHit)
-    this.pickables.push(queueHit)
 
     this.camera.position.set(14, 15, 18)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
@@ -618,10 +714,87 @@ export class OfficeScene {
     canvas.addEventListener('pointerdown', this.onDown)
     canvas.addEventListener('pointerup', this.onUp)
     canvas.addEventListener('pointerleave', this.onLeave)
+    canvas.addEventListener('wheel', this.wake, { passive: true })
+    this.controls.addEventListener('start', this.wake)
+    document.addEventListener('visibilitychange', this.onVisibility)
+    this.io = new IntersectionObserver(
+      (entries) => {
+        this.inViewport = entries.some((e) => e.isIntersecting)
+        if (this.inViewport) this.wake()
+      },
+      { threshold: 0.05 },
+    )
+    this.io.observe(container)
     this.observer = new ResizeObserver(() => this.resize())
     this.observer.observe(container)
+    this.prewarmPrograms()
     this.resize()
-    this.loop()
+    // Khung đầu ở rAF kế tiếp thay vì vẽ đồng bộ trong effect mount: main
+    // thread được nhả cho React vẽ trang + API xong trước, GPU biên dịch
+    // chương trình đã hâm nóng trong lúc đó.
+    this.wake()
+  }
+
+  /** Hâm nóng mọi chương trình shader của cảnh vào một render-target nhỏ.
+   *
+   * Lần vẽ đầu của một WebGL context phải biên dịch + link mọi chương trình
+   * (standard/basic/sprite/line/depth của bóng): trên SwiftShader việc này
+   * nằm trong lần composite đầu (ReadPixels chờ command buffer) và chặn
+   * main thread 0,7–0,9s (đo Việc 8). Vẽ một cảnh mẫu chứa đủ loại vật
+   * liệu vào target 4×4 ngay lúc dựng scene sẽ đẩy việc biên dịch sang GPU
+   * process sớm; các lần vẽ thật sau đó chỉ còn raster. Target không lên
+   * màn hình nên không tốn composite/readback. */
+  private prewarmPrograms() {
+    const scene = new THREE.Scene()
+    const sun = new THREE.DirectionalLight(0xffffff, 1)
+    sun.position.set(2, 4, 2)
+    sun.castShadow = this.shadows
+    scene.add(sun)
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 1))
+    const geo = new THREE.BoxGeometry(1, 1, 1)
+    const std = new THREE.Mesh(geo, this.shared.desk)
+    std.castShadow = this.shadows
+    std.receiveShadow = this.shadows
+    scene.add(std)
+    scene.add(new THREE.Mesh(geo, this.shared.eye))
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), this.floorMat)
+    floor.rotation.x = -Math.PI / 2
+    floor.receiveShadow = this.shadows
+    scene.add(floor)
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 1, 0)])
+    lineGeo.setAttribute('color', new THREE.Float32BufferAttribute([1, 1, 1, 1, 1, 1], 3))
+    const lineMat = new THREE.LineBasicMaterial({ vertexColors: true })
+    scene.add(new THREE.Line(lineGeo, lineMat))
+    scene.add(new THREE.Line(lineGeo, this.beamMat))
+    const texCanvas = document.createElement('canvas')
+    texCanvas.width = 2
+    texCanvas.height = 2
+    const tex = new THREE.CanvasTexture(texCanvas)
+    const spriteMat = new THREE.SpriteMaterial({ map: tex })
+    scene.add(new THREE.Sprite(spriteMat))
+    const target = new THREE.WebGLRenderTarget(4, 4)
+    this.renderer.shadowMap.needsUpdate = true
+    this.renderer.setRenderTarget(target)
+    this.renderer.render(scene, this.camera)
+    this.renderer.setRenderTarget(null)
+    // Fence: vòng lặp hỏi fence mỗi khung (không chặn) và chỉ vẽ canvas
+    // khi GPU đã xong việc hâm nóng — trong lúc chờ, main thread rảnh cho
+    // trang tương tác + API, thay vì bị lần composite đầu chặn chờ GPU
+    // biên dịch (ReadPixels chờ command buffer, đo Việc 8: 0,4–0,75s).
+    const gl = this.renderer.getContext() as WebGL2RenderingContext
+    if (typeof gl.fenceSync === 'function') {
+      this.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+      gl.flush()
+    } else {
+      this.gpuReady = true
+    }
+    target.dispose()
+    geo.dispose()
+    floor.geometry.dispose()
+    lineGeo.dispose()
+    lineMat.dispose()
+    spriteMat.dispose()
+    tex.dispose()
   }
 
   /** Where each worker's desk goes: rows behind the lead desk, centred. */
@@ -642,12 +815,12 @@ export class OfficeScene {
     if (labels) this.labels = labels
     // Tooltip của hit tạo lúc khởi tạo — làm mới theo ngôn ngữ hiện tại.
     if (this.queueHit) this.queueHit.userData.tip = this.labels.queueTip
-    this.knowledge.hit.userData.tip = `${this.labels.knowledgeName} ${this.labels.knowledgeTip}`
-    this.tool.hit.userData.tip = `${this.labels.toolName} ${this.labels.toolTip}`
+    if (this.knowledge) this.knowledge.hit.userData.tip = `${this.labels.knowledgeName} ${this.labels.knowledgeTip}`
+    if (this.tool) this.tool.hit.userData.tip = `${this.labels.toolName} ${this.labels.toolTip}`
     this.state = state
     this.dirty = true
+    this.wake()
     const dark = state.dark
-    const compact = this.compact()
     const background = new THREE.Color(dark ? 0x17191e : 0xeef1f5)
     this.scene.background = background
     this.scene.fog = new THREE.Fog(background, 34, 75)
@@ -661,7 +834,25 @@ export class OfficeScene {
     // mỗi khi Overview tính lại state (kể cả khi đổi ngôn ngữ) nên luôn mới.
     this.renderer.domElement.setAttribute('aria-label', translate('overview.office.aria-label'))
 
-    // Desks: add, move or remove when the worker list changes.
+    // Cảnh chưa dựng xong: các bước dựng đọc this.state mới nhất; bước cuối
+    // áp lại toàn bộ nên không mất cập nhật nào đến giữa chừng.
+    if (!this.built) return
+    this.applyFull(state)
+  }
+
+  private applyFull(state: OfficeState) {
+    const relayout = this.applyLayout(state)
+    this.applyWorkerStates(state)
+    this.applyWorkerLabels(state)
+    this.applyLeadAndProps(state)
+    this.applyQueueBeams(state)
+    this.sizeLabels()
+    if (relayout) this.fit()
+  }
+
+  /** Desks: add, move or remove when the worker list changes. Returns whether the layout changed. */
+  private applyLayout(state: OfficeState): boolean {
+    const compact = this.compact()
     const ids = state.workers.map((w) => w.id)
     const key = `${ids.join('|')}${compact ? '#compact' : ''}`
     const relayout = key !== this.layoutKey
@@ -692,20 +883,37 @@ export class OfficeScene {
       this.knowledgePos.set(Math.min(-2.2, ...xs) - 3.6, 0, -1.2)
       this.toolPos.set(Math.max(2.2, ...xs) + 3.6, 0, -1.2)
       this.queuePos.set(Math.max(4.4, ...xs), 0, 4.2)
-      this.knowledge.group.position.copy(this.knowledgePos)
-      this.tool.group.position.copy(this.toolPos)
+      this.knowledge?.group.position.copy(this.knowledgePos)
+      this.tool?.group.position.copy(this.toolPos)
       this.queue.position.copy(this.queuePos)
+      this.shadowDirty = true
     }
+    return relayout
+  }
 
-    const waiting: TaskView[] = []
-    for (const task of state.tasks) {
-      if (!(task.worker && this.stations.has(task.worker))) waiting.push(task)
-    }
+  private workerStateOf(w: WorkerView): WorkerState {
+    return w.state === 'idle' && w.task ? 'busy' : w.state
+  }
+
+  private applyWorkerStates(state: OfficeState) {
+    const dark = state.dark
     for (const w of state.workers) {
-      const station = this.stations.get(w.id)!
-      const state2: WorkerState = w.state === 'idle' && w.task ? 'busy' : w.state
+      const station = this.stations.get(w.id)
+      if (!station) continue
+      const state2 = this.workerStateOf(w)
       station.setState(state2, `${w.id} · ${w.stateLabel}${w.model ? ` · ${w.model}` : ''} ${this.labels.workerTip}`)
       station.setSleeping(state2 === 'off', dark)
+    }
+  }
+
+  private applyWorkerLabels(state: OfficeState, onlyId?: string) {
+    const dark = state.dark
+    const compact = this.compact()
+    for (const w of state.workers) {
+      if (onlyId && w.id !== onlyId) continue
+      const station = this.stations.get(w.id)
+      if (!station) continue
+      const state2 = this.workerStateOf(w)
       const lines: Line[] = [
         { text: w.id, bold: true, color: dark ? '#f1f3f5' : '#212529' },
         {
@@ -724,7 +932,11 @@ export class OfficeScene {
       )
       this.trackLabel(oldLabel, station.label, { kind: 'worker', id: w.id })
     }
+  }
 
+  private applyLeadAndProps(state: OfficeState) {
+    const dark = state.dark
+    if (!this.lead || !this.knowledge || !this.tool) return
     this.lead.setState(state.chatBusy ? 'busy' : 'idle', this.labels.leadTip)
     const leadLines: Line[] = [
       { text: this.labels.leadName, bold: true, color: dark ? '#f1f3f5' : '#212529' },
@@ -743,18 +955,24 @@ export class OfficeScene {
     this.tool.setLabel([{ text: this.labels.toolName, bold: true, color: dark ? '#f1f3f5' : '#212529' }], dark)
     this.trackLabel(oldToolLabel, this.tool.label, { kind: 'tool', id: 'tool' })
 
+  }
+
+  private applyQueueBeams(state: OfficeState) {
+    const dark = state.dark
+    const waiting: TaskView[] = []
+    for (const task of state.tasks) {
+      if (!(task.worker && this.stations.has(task.worker))) waiting.push(task)
+    }
     this.updateQueue(waiting, dark)
     // Star bridges: the lead desk to each of the other eight pedestals
     // (five workers + knowledge + tool + queue). No bridge between the queue
     // and a worker — the star is lead-centred.
     this.updateBeams([
-      ...state.workers.map((w) => ({ id: w.id, pos: this.stations.get(w.id)!.group.position })),
+      ...state.workers.filter((w) => this.stations.has(w.id)).map((w) => ({ id: w.id, pos: this.stations.get(w.id)!.group.position })),
       { id: 'knowledge', pos: this.knowledgePos },
       { id: 'tool', pos: this.toolPos },
       { id: 'queue', pos: this.queuePos },
     ])
-    this.sizeLabels()
-    if (relayout) this.fit()
   }
 
   /** A label sprite is clickable like its model: drop the old sprite, track the new one. */
@@ -772,6 +990,7 @@ export class OfficeScene {
     const key = JSON.stringify([waiting.map((t) => t.id), dark, this.labels.queueName, queueText, extra])
     if (key === this.queueKey) return
     this.queueKey = key
+    this.shadowDirty = true
     for (const child of [...this.queue.children]) {
       if (child.userData.queueItem) {
         this.queue.remove(child)
@@ -852,10 +1071,12 @@ export class OfficeScene {
     this.scene.add(meshObj)
     this.packets.push({ mesh: meshObj, curve: new THREE.QuadraticBezierCurve3(from, mid, to), start: performance.now(), duration: 1100 })
     this.trafficUntil = performance.now() + 1500
+    this.wake()
   }
 
   /** Point the camera at the whole office, labels included, from as close as it can, and centre it. */
   private fit() {
+    if (!this.lead || !this.knowledge || !this.tool) return
     type Spot = { p: THREE.Vector3; up: number; half: number } // world point, label pixels above it, half width
     const k = this.compact() ? 0.82 : 1
     const spots: Spot[] = []
@@ -952,6 +1173,7 @@ export class OfficeScene {
     this.camera.updateProjectionMatrix()
     this.wasCompact = this.compact()
     this.dirty = true
+    this.wake()
     if (this.state && wasCompact !== this.wasCompact) this.update(this.state)
     if (first && this.layoutKey) this.fit()
     this.sizeLabels()
@@ -961,21 +1183,62 @@ export class OfficeScene {
     return (this.container.clientWidth || 800) < COMPACT_WIDTH
   }
 
+  /** Khởi động lại vòng lặp khi nó đang dừng (cảnh yên / tab vừa hiện lại). */
+  private wake = () => {
+    if (!this.raf && !document.hidden && this.inViewport) this.raf = requestAnimationFrame(this.loop)
+  }
+
+  private onVisibility = () => {
+    if (!document.hidden) this.wake()
+  }
+
   private loop = () => {
-    this.raf = requestAnimationFrame(this.loop)
-    if (document.hidden) return
+    this.raf = 0
+    // Tab ẩn hoặc canvas ngoài viewport: dừng hẳn vòng lặp (không vẽ, không
+    // tính chuyển động) cho tới khi visibilitychange / IntersectionObserver
+    // gọi wake() — văn phòng ngoài màn hình không tốn CPU/GPU.
+    if (document.hidden || !this.inViewport) return
+    // Chờ GPU hâm nóng xong mới vẽ canvas (hỏi fence không chặn mỗi khung).
+    if (!this.gpuReady) {
+      const gl = this.renderer.getContext() as WebGL2RenderingContext
+      const status = this.gpuFence ? gl.clientWaitSync(this.gpuFence, 0, 0) : gl.ALREADY_SIGNALED
+      if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
+        this.gpuReady = true
+        if (this.gpuFence) gl.deleteSync(this.gpuFence)
+        this.gpuFence = null
+        if (!this.renderer.domElement.parentElement) {
+          this.container.appendChild(this.renderer.domElement)
+          this.resize()
+        }
+      } else {
+        this.raf = requestAnimationFrame(this.loop)
+        return
+      }
+    }
     const now = performance.now()
-    if (now - this.last < 1000 / 45) return
+    if (now - this.last < 1000 / 30) {
+      this.raf = requestAnimationFrame(this.loop)
+      return
+    }
     this.last = now
+    // Dựng cảnh tăng dần: mỗi khung tối đa hai bước dựng rồi vẽ ngay — lần
+    // vẽ của khung đó chỉ còn raster phần vừa thêm (chương trình đã hâm
+    // nóng), main thread được nhả giữa các khung cho trang tiến triển.
+    if (this.buildSteps.length) {
+      this.buildSteps.shift()!()
+      if (this.buildSteps.length) this.buildSteps.shift()!()
+      this.dirty = true
+      if (!this.buildSteps.length) this.shadowDirty = true
+    }
     const t = (now - this.start) / 1000
     const turning = this.controls.update()
-    this.lead.animate(t, this.still)
+    this.lead?.animate(t, this.still)
     for (const s of this.stations.values()) s.animate(t, this.still)
     // Nothing happening and nothing changed: skip drawing, so an idle office costs no CPU or GPU.
     // The star bridges are static lines; their tokens only flow while a request is in flight.
     const traffic = now < this.trafficUntil
     const live =
-      !this.still && (this.lead.moving || [...this.stations.values()].some((s) => s.moving) || traffic)
+      !this.still && ((this.lead?.moving ?? false) || [...this.stations.values()].some((s) => s.moving) || traffic)
     if (this.tokensShown && !traffic) {
       // The last request finished: hide the tokens with one final frame,
       // or they would stay frozen mid-bridge.
@@ -983,8 +1246,16 @@ export class OfficeScene {
       this.tokensShown = false
       this.dirty = true
     }
-    if (!turning && !live && !this.packets.length && !this.dirty) return
+    if (!turning && !live && !this.packets.length && !this.dirty && !this.buildSteps.length) return
+    // Chỉ chuyển động nền (robot bận/gói bay, camera đứng yên): vẽ 20fps là
+    // đủ mượt cho chuyển động chậm này và giảm 1/3 chi phí raster; camera
+    // đang quay hoặc cảnh vừa đổi thì vẽ ngay ở trần 30fps như trên.
+    if (live && !turning && !this.dirty && !this.buildSteps.length && now - this.lastRenderAt < 50) {
+      this.raf = requestAnimationFrame(this.loop)
+      return
+    }
     this.dirty = false
+    this.lastRenderAt = now
     for (const beam of this.beams.values()) {
       beam.token.visible = traffic
       if (!traffic) continue
@@ -1001,7 +1272,21 @@ export class OfficeScene {
       p.mesh.position.copy(p.curve.getPoint(k))
       return true
     })
+    // Bóng: vẽ lại khi nội dung đổi; khi robot đang chuyển động thì mỗi 3
+    // khung một lần (bóng trễ 2 khung không nhìn thấy được, chi phí giảm 3×).
+    // Đang dựng cảnh thì hoãn bóng tới khung dựng cuối (shadowDirty giữ
+    // nguyên, vẽ một lần khi cảnh hoàn chỉnh).
+    this.frameCount++
+    if (!this.buildSteps.length && (this.shadowDirty || (live && this.frameCount % 4 === 0))) {
+      this.renderer.shadowMap.needsUpdate = true
+      this.shadowDirty = false
+    }
     this.renderer.render(this.scene, this.camera)
+    // Cảnh yên hẳn (không chuyển động, không gói bay, không bước dựng dở):
+    // dừng vòng lặp; update()/resize()/tương tác sẽ gọi wake() khi cần vẽ lại.
+    if (turning || live || this.packets.length || this.buildSteps.length || this.dirty) {
+      this.raf = requestAnimationFrame(this.loop)
+    }
   }
 
   private pickAt(event: PointerEvent): THREE.Object3D | null {
@@ -1021,6 +1306,7 @@ export class OfficeScene {
 
   private onDown = (event: PointerEvent) => {
     this.down = { x: event.clientX, y: event.clientY }
+    this.wake()
   }
 
   private onUp = (event: PointerEvent) => {
@@ -1047,13 +1333,21 @@ export class OfficeScene {
 
   dispose() {
     cancelAnimationFrame(this.raf)
+    if (this.gpuFence) {
+      (this.renderer.getContext() as WebGL2RenderingContext).deleteSync(this.gpuFence)
+      this.gpuFence = null
+    }
     this.observer.disconnect()
+    this.io?.disconnect()
+    document.removeEventListener('visibilitychange', this.onVisibility)
+    this.controls.removeEventListener('start', this.wake)
     this.controls.dispose()
     const canvas = this.renderer.domElement
     canvas.removeEventListener('pointermove', this.onMove)
     canvas.removeEventListener('pointerdown', this.onDown)
     canvas.removeEventListener('pointerup', this.onUp)
     canvas.removeEventListener('pointerleave', this.onLeave)
+    canvas.removeEventListener('wheel', this.wake)
     this.disposeTree(this.scene)
     for (const value of Object.values(this.shared)) value.dispose()
     this.beamMat.dispose()
@@ -1062,6 +1356,10 @@ export class OfficeScene {
     this.packetOk.dispose()
     this.packetBad.dispose()
     this.renderer.dispose()
+    // Trả WebGL context ngay: dispose() không hủy context, phiên dài vào/
+    // ra trang 3D nhiều lần sẽ tích lũy context sống làm chậm dần mọi
+    // lần dựng cảnh sau (đo Việc 8).
+    this.renderer.forceContextLoss()
     canvas.remove()
     this.state = null
   }
