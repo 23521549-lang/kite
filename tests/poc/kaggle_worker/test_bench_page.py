@@ -641,13 +641,20 @@ def test_create_bench_set_upload_contract(site):  # noqa: F811 — the imported 
     assert body["task_ids"] == ["tb-hello"]
 
 
-def test_create_bench_set_link_contract(site):  # noqa: F811 — the imported fixture, used as a parameter
+def test_create_bench_set_link_contract(site, monkeypatch):  # noqa: F811 — the imported fixture, used as a parameter
     """Mounted contract (wave 3: the router is mounted in ``create_app``).
 
     A pasted link is downloaded by the back end itself; the test serves
     the same .zip from a local server (a stand-in for the github link
     the contract names — the real back end downloads over HTTP(S)).
     """
+    # Server fixture bind 127.0.0.1 (loopback) — từ quyết 05/12 loopback
+    # bị chặn như mọi IP nội bộ, nên ca "tải hợp lệ" này tắt điểm kiểm IP
+    # để kiểm hợp đồng route; cổng IP được kiểm thật ở test_bench_api.py
+    # (test_download_refuses_* / test_private_host_*).
+    from poc.kaggle_worker.web import bench_api
+
+    monkeypatch.setattr(bench_api, "_refuse_private_host", lambda url: None)
     server = _serve_bytes(_tb_hello_zip())
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}/tb-hello.zip"
