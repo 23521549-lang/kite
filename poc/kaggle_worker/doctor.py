@@ -120,7 +120,7 @@ def gpu_quota(p: Probes, command: str, token_file: str) -> tuple[str, str, str]:
                               command, "quota", "-v"], 60)
     row = next((line.split(",") for line in output.splitlines() if line.startswith("GPU,")), None)
     if code != 0 or not row or len(row) < 4:
-        return SKIP, "không đọc được (kaggle CLI cũ chưa có lệnh quota?)", ""
+        return SKIP, "không đọc được quota GPU (bản Kaggle trên máy Kite chưa hỗ trợ đọc quota?)", ""
     from .launcher import gpu_hours_left
 
     remaining, total = row[2].strip(), row[3].strip()
@@ -176,11 +176,154 @@ def browser_missing() -> str:
     lacking = [name for name in ("playwright", "cryptography") if importlib.util.find_spec(name) is None]
     if lacking:
         return "gói " + ", ".join(lacking)
-    roots = [Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])] if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") else []
-    roots.append(Path.home() / ".cache" / "ms-playwright")
-    if not any(root.is_dir() and any(child.name.startswith("chromium") for child in root.iterdir()) for root in roots):
-        return "Chromium của Playwright"
-    return ""
+    from .browser import browser_executable, resolve_browser_executable
+
+    # Doctor answers from the same resolver launch uses (env, then
+    # Playwright's Chromium, puppeteer cache, PATH): a machine launch can
+    # start a browser on is never reported missing, and one it cannot is
+    # named by its actionable fix — a set-but-unusable env first.
+    _path, source = resolve_browser_executable()
+    if source != "none":
+        return ""
+    executable = browser_executable()
+    if executable:
+        return f"KITE_BROWSER_EXECUTABLE không thực thi được: {executable}"
+    return "Chromium của Playwright"
+
+
+def _prefetch_probes(config: KiteConfig, config_path: Path, p: Probes) -> dict[str, Any]:
+    """Every independent probe run_checks needs, run concurrently (Việc 8).
+
+    The checks below are built in their original order from these results —
+    only the waiting overlaps: gateway HTTP, the Kaggle quota CLI, Temporal
+    TCP, systemctl, ss, the Docker trio and the journal reads used to run one
+    after another, so /api/system/doctor paid their sum (~0.5–0.8s under
+    load). Probe calls keep their original arguments; a probe that fails the
+    way the sequential code handled (gateway unreachable, disk unreadable)
+    returns its exception for the check builder to report identically."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    state_dir = Path(config_path).parent
+    pulls = [pr for pr in config.providers if pr.adapter == "pull" and pr.enabled]
+    relays = [pr for pr in config.providers if pr.adapter == "relay" and pr.enabled and pr.relay is not None]
+    autostart = [pr for pr in pulls if pr.launch is not None]
+    browser_workers = [pr.effective_worker_id for pr in pulls
+                       if pr.launch is not None and pr.launch.via == "browser"]
+    from . import stack
+
+    in_compose = stack.in_compose()
+    gateway_url = f"http://{config.gateway.host}:{config.gateway.port}"
+    host, port = _host_port(config.temporal_endpoint, 7233)
+    sandbox = config.sandbox
+    docker_skip = sandbox is not None and in_compose and not Path("/var/run/docker.sock").exists()
+
+    def gateway_status() -> tuple[Any, Exception | None]:
+        if not (pulls or relays):
+            return None, None
+        try:
+            return p.http_json(gateway_url + "/status", 5), None
+        except Exception as exc:
+            return None, exc
+
+    def browser_state() -> tuple[str, str]:
+        if not browser_workers:
+            return "", ""
+        from .browser import resolve_browser_executable
+
+        missing = browser_missing()
+        path, source = resolve_browser_executable()
+        return missing, (path if source in ("env", "puppeteer", "path") else "")
+
+    def web_page() -> dict | None:
+        from .update import UNIT_DIR
+
+        if not (UNIT_DIR / "kite-web.service").exists():
+            return None
+        from . import webui
+
+        return webui.status()
+
+    def spend_records() -> list[dict]:
+        if not relays:
+            return []
+        from .journal import Journal
+
+        return Journal(state_dir / "journal").read("spend")
+
+    def kaggle_state() -> dict[str, Any]:
+        if not autostart:
+            return {}
+        from .launcher import NOTEBOOK, kaggle_command
+
+        command = kaggle_command()
+        found = Path(command).exists() or p.which(command)
+        per_worker: dict[str, Any] = {}
+        if found:
+            slugs = mtp_datasets(NOTEBOOK)
+            for provider in autostart:
+                reference = provider.secrets.get("kaggle_api_token", "")
+                if not reference.startswith("file:"):
+                    continue
+                wid = provider.effective_worker_id
+                per_worker[wid] = {
+                    "quota": gpu_quota(p, command, reference[5:]),
+                    "slugs": slugs,
+                    "attached": (kernel_datasets(p, command, reference[5:], provider.launch.kernel)
+                                 if slugs else None),
+                }
+        return {"command": command, "found": bool(found), "per_worker": per_worker}
+
+    def week_records() -> list[dict]:
+        from .journal import Journal
+
+        return Journal(state_dir / "journal").read("gateway", since=time.time() - 7 * 86400)
+
+    def systemctl_states() -> dict[str, tuple[int, str, str]] | None:
+        if not p.which("systemctl") or in_compose:
+            return None
+        # LoadState rides along: on a machine where Kite runs as plain
+        # processes (no systemd units installed), is-active answers
+        # "inactive" for a unit that does not exist — reporting FAIL there
+        # contradicts the gateway/temporal checks that just passed and
+        # sends the owner to restart a unit that was never installed
+        # (V6-7: fresh VM deploy, gateway healthy, doctor red).
+        states: dict[str, tuple[int, str, str]] = {}
+        for unit in ("kite-gateway", "kite-workflow-worker"):
+            code, output = p.run(["systemctl", "is-active", unit], 10)
+            _load_code, load_output = p.run(
+                ["systemctl", "show", "-p", "LoadState", "--value", unit], 10)
+            states[unit] = (code, output, load_output.strip())
+        return states
+
+    def ss_state() -> tuple[int, str] | None:
+        return p.run(["ss", "-ltnH"], 10) if p.which("ss") else None
+
+    def docker_state() -> dict[str, tuple[int, str]] | None:
+        if sandbox is None or docker_skip:
+            return None
+        docker = list(sandbox.docker_command)
+        return {"version": p.run([*docker, "version", "--format", "{{.Server.Version}}"], 20),
+                "image": p.run([*docker, "image", "inspect", "-f", "{{.Id}}", sandbox.image], 20),
+                "network": p.run([*docker, "network", "inspect", "-f", "{{.Internal}}",
+                                  sandbox.network], 20)}
+
+    def disk_state() -> dict[str, float | OSError]:
+        out: dict[str, float | OSError] = {}
+        for label, path in (("đĩa dữ liệu", state_dir), ("đĩa home", Path.home())):
+            try:
+                out[label] = p.disk_free(path)
+            except OSError as exc:
+                out[label] = exc
+        return out
+
+    jobs = {"gateway": gateway_status, "browser": browser_state, "web_page": web_page,
+            "spend": spend_records, "kaggle": kaggle_state, "week": week_records,
+            "temporal": lambda: p.tcp(host, port, 3),
+            "systemctl": systemctl_states, "ss": ss_state,
+            "docker": docker_state, "disk": disk_state}
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="kite-doctor") as pool:
+        futures = {name: pool.submit(job) for name, job in jobs.items()}
+        return {name: future.result() for name, future in futures.items()}
 
 
 def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = None) -> list[Check]:
@@ -191,15 +334,15 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
     pulls = [pr for pr in config.providers if pr.adapter == "pull" and pr.enabled]
     autostart = [pr.effective_worker_id for pr in pulls if pr.launch is not None]
     relays = [pr for pr in config.providers if pr.adapter == "relay" and pr.enabled and pr.relay is not None]
+    pre = _prefetch_probes(config, config_path, p)
 
     add("cấu hình", OK, f"{config_path}: {len(pulls)} worker ({', '.join(pr.effective_worker_id for pr in pulls) or 'không có'})"
         + (f"; tự bật: {', '.join(autostart)}" if autostart else "")
         + (f"; worker API: {', '.join(pr.effective_worker_id for pr in relays)}" if relays else ""))
     if relays:
-        from .journal import Journal
         from .relay import SpendLedger
 
-        ledger = SpendLedger(Journal(state_dir / "journal").read("spend"))
+        ledger = SpendLedger(pre["spend"])
         for provider in relays:
             r = provider.relay
             day, month = ledger.spent(provider.effective_worker_id)
@@ -216,20 +359,18 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
     # ---- Kite's browser for kaggle.com (launch.via: browser, or Save Version by hand through Kite)
     browser_workers = [pr.effective_worker_id for pr in pulls if pr.launch is not None and pr.launch.via == "browser"]
     if browser_workers:
-        missing = browser_missing()
+        missing, executable = pre["browser"]
         add("trình duyệt Kite", FAIL if missing else OK,
-            f"thiếu {missing}" if missing else f"có Playwright và Chromium (cho {', '.join(browser_workers)})",
+            f"thiếu {missing}" if missing else
+            f"có Playwright và Chromium{f' ở {executable}' if executable else ''} (cho {', '.join(browser_workers)})",
             "cd ~/kite && ~/.local/bin/uv pip install --python .venv/bin/python -e '.[browser]' && "
             "sudo apt-get install -y libatomic1 && sudo .venv/bin/playwright install-deps chromium && "
-            ".venv/bin/playwright install chromium" if missing else "")
+            ".venv/bin/playwright install chromium; hoặc đặt KITE_BROWSER_EXECUTABLE=<đường dẫn Chromium sẵn có> "
+            "rồi khởi động lại gateway" if missing else "")
 
     # ---- the web page (only where the kite-web service is installed)
-    from .update import UNIT_DIR
-
-    if (UNIT_DIR / "kite-web.service").exists():
-        from . import webui
-
-        page = webui.status()
+    page = pre["web_page"]
+    if page is not None:
         if page.get("present"):
             add("giao diện web", OK if page["current"] else WARN,
                 "đã build, đúng bản code" if page["current"] else
@@ -248,7 +389,10 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
                     "" if status == OK else "kiểm tra biến này trong unit systemd của dịch vụ")
                 continue
             path = Path(reference[5:])
-            if not path.exists():
+            if path.is_symlink():
+                add(label, WARN, f"{path} là symlink tới {os.readlink(path)}: secret phải là file thật 0600 "
+                                 "trong thư mục secrets", f"thay symlink {path} bằng file thật (chmod 600)")
+            elif not path.exists():
                 fix = (f"kite worker token {provider.effective_worker_id}" if key == "worker_token"
                        else f"kite worker autostart {provider.effective_worker_id} --kernel <user>/<slug>"
                        if key == "kaggle_api_token" else f"tạo file {path} (chmod 600)")
@@ -261,13 +405,10 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
 
     # ---- gateway and workers
     gateway_url = f"http://{config.gateway.host}:{config.gateway.port}"
-    status: dict | None = None
-    if pulls or relays:
-        try:
-            status = p.http_json(gateway_url + "/status", 5)
-        except Exception as exc:
-            add("gateway", FAIL, f"không gọi được {gateway_url}/status: {exc}",
-                "sudo systemctl status kite-gateway; journalctl -u kite-gateway -n 50")
+    status, gateway_exc = pre["gateway"]
+    if gateway_exc is not None:
+        add("gateway", FAIL, f"không gọi được {gateway_url}/status: {gateway_exc}",
+            "sudo systemctl status kite-gateway; journalctl -u kite-gateway -n 50")
     if status is not None:
         workers = status.get("workers") or []
         alive = [w for w in workers if w.get("alive")]
@@ -303,10 +444,8 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
                 add(name, WARN, "chưa kết nối", "mở notebook Kaggle và chạy tới ô Worker mode "
                     f"(hoặc cấu hình tự bật: kite worker autostart {worker.get('worker_id')} --kernel <user>/<slug>)")
     if autostart:
-        from .launcher import kaggle_command
-
-        command = kaggle_command()
-        found = Path(command).exists() or p.which(command)
+        command = pre["kaggle"]["command"]
+        found = pre["kaggle"]["found"]
         add("kaggle CLI", OK if found else FAIL, command if found else "chưa cài (cần cho tự bật worker)",
             "" if found else '"$(command -v uv || echo ~/.local/bin/uv)" pip install --python .venv/bin/python '
                              '-e ".[codemap,kaggle]"')
@@ -327,24 +466,22 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
                     f"(giờ Bangkok), khi quota GPU tuần còn từ {warm.min_quota_hours:g} giờ")
             reference = provider.secrets.get("kaggle_api_token", "")
             if found and reference.startswith("file:"):
-                add(f"quota GPU {wid}", *gpu_quota(p, command, reference[5:]))
-                from .launcher import NOTEBOOK
-
-                if slugs := mtp_datasets(NOTEBOOK):
-                    add(f"MTP {wid}", *mtp_check(slugs, kernel_datasets(p, command, reference[5:],
-                                                                         provider.launch.kernel)))
+                kaggle = pre["kaggle"]["per_worker"][wid]
+                add(f"quota GPU {wid}", *kaggle["quota"])
+                if slugs := kaggle["slugs"]:
+                    add(f"MTP {wid}", *mtp_check(slugs, kaggle["attached"]))
 
     # ---- speculative decoding: the share of drafted tokens each model accepted (last 7 days)
-    from .journal import Journal, draft_acceptance
+    from .journal import draft_acceptance
 
-    week = Journal(state_dir / "journal").read("gateway", since=time.time() - 7 * 86400)
+    week = pre["week"]
     for model, row in sorted(draft_acceptance(week).items()):
         add(f"đoán trước {model}", OK, f"model nhận {row['rate']:.0%} số token đoán trước "
             f"({row['accepted']}/{row['drafted']}, {row['requests']} request trong 7 ngày)")
 
     # ---- Temporal
     host, port = _host_port(config.temporal_endpoint, 7233)
-    if p.tcp(host, port, 3):
+    if pre["temporal"]:
         add("temporal", OK, f"{host}:{port} nhận kết nối")
     else:
         add("temporal", FAIL, f"không kết nối được {host}:{port}",
@@ -366,16 +503,20 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
                 + (f", tự cập nhật {'bật' if state.get('auto') else 'tắt'}" if "auto" in state else ""))
 
     # ---- systemd services
-    if p.which("systemctl") and not stack.in_compose():
+    if pre["systemctl"] is not None:
         for unit in ("kite-gateway", "kite-workflow-worker"):
-            code, output = p.run(["systemctl", "is-active", unit], 10)
+            code, output, load_state = pre["systemctl"][unit]
             state = output.strip().splitlines()[-1] if output.strip() else "unknown"
+            if code != 0 and load_state == "not-found":
+                add(f"dịch vụ {unit}", SKIP,
+                    "không có unit systemd này trên máy (Kite chạy ngoài systemd)")
+                continue
             add(f"dịch vụ {unit}", OK if code == 0 else FAIL, state,
                 "" if code == 0 else f"sudo systemctl restart {unit}; journalctl -u {unit} -n 50")
 
     # ---- listening sockets: Kite's ports must not listen on public addresses
-    if p.which("ss"):
-        code, output = p.run(["ss", "-ltnH"], 10)
+    if pre["ss"] is not None:
+        code, output = pre["ss"]
         ports = {config.gateway.port: "gateway", port: "temporal", config.opencode_port: "opencode"}
         if code == 0:
             for wanted, label in ports.items():
@@ -401,17 +542,22 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
         add("docker", SKIP, "chỉ container worker dùng Docker",
             "sudo kite-stack compose exec worker kite sandbox doctor")
     elif config.sandbox is not None:
-        docker = list(config.sandbox.docker_command)
-        code, output = p.run([*docker, "version", "--format", "{{.Server.Version}}"], 20)
+        code, output = pre["docker"]["version"]
         if code != 0:
-            add("docker", FAIL, output.strip()[-200:] or "không chạy được docker",
-                "sudo systemctl status docker; user phải thuộc nhóm docker")
+            # A missing docker CLI and a stopped daemon need different
+            # fixes: "systemctl status docker" on a machine without Docker
+            # installed only reports a missing unit (V6-7).
+            fix = ("cài Docker trên máy này (chưa có lệnh docker); "
+                   "hoặc bỏ sandbox khỏi config nếu không dùng sandbox"
+                   if "No such file" in output else
+                   "sudo systemctl status docker; user phải thuộc nhóm docker")
+            add("docker", FAIL, output.strip()[-200:] or "không chạy được docker", fix)
         else:
             add("docker", OK, f"server {output.strip()}")
-            code, _ = p.run([*docker, "image", "inspect", "-f", "{{.Id}}", config.sandbox.image], 20)
+            code, _ = pre["docker"]["image"]
             add("sandbox image", OK if code == 0 else FAIL, config.sandbox.image,
                 "" if code == 0 else "kite sandbox build")
-            code, output = p.run([*docker, "network", "inspect", "-f", "{{.Internal}}", config.sandbox.network], 20)
+            code, output = pre["docker"]["network"]
             internal = code == 0 and output.strip() == "true"
             add("sandbox network", OK if internal else FAIL,
                 f"{config.sandbox.network} " + ("internal (không Internet)" if internal else "thiếu hoặc không internal"),
@@ -429,10 +575,9 @@ def run_checks(config: KiteConfig, config_path: Path, probes: Probes | None = No
 
     # ---- disk
     for label, path in (("đĩa dữ liệu", state_dir), ("đĩa home", Path.home())):
-        try:
-            free = p.disk_free(path)
-        except OSError as exc:
-            add(label, WARN, f"không đọc được {path}: {exc}")
+        free = pre["disk"][label]
+        if isinstance(free, OSError):
+            add(label, WARN, f"không đọc được {path}: {free}")
             continue
         status_ = FAIL if free < 1 else WARN if free < 5 else OK
         add(label, status_, f"{path}: còn {free:.1f} GiB",

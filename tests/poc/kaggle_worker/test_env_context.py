@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import re
 import stat
 import sys
 
@@ -279,6 +280,37 @@ def test_request_rebuild_refuses_without_graphify(tmp_path, monkeypatch):
         codemap_job.request_rebuild(tmp_path, "default", None)
 
 
+def _assert_user_facing_clean(message: str) -> None:
+    # Luật UI 6: chữ lỗi hiện cho người dùng không chứa lệnh shell hay
+    # đường dẫn tuyệt đối — chỉ câu hướng dẫn hành động được.
+    assert "pip install" not in message, message
+    assert "playwright install" not in message, message
+    assert not re.search(r"(?<![\w.-])/(?:home|Users|var|etc|opt|tmp|root|srv|mnt)/", message), message
+    assert "config.yaml" not in message and "config.json" not in message, message
+
+
+def test_codemap_rebuild_errors_are_user_facing_clean(tmp_path, monkeypatch):
+    monkeypatch.setattr(codemap_mod, "graphify_cli", lambda: None)
+    with pytest.raises(ValueError) as graphify_exc:
+        codemap_job.request_rebuild(tmp_path, "1", "/repo")
+    message = str(graphify_exc.value)
+    assert "chưa cài graphify" in message and "gói còn thiếu" in message, message
+    _assert_user_facing_clean(message)
+
+    # graphify có mặt nhưng không tìm thấy cấu hình: lỗi vẫn sạch, không
+    # lộ đường dẫn state_dir hay tên file cấu hình.
+    monkeypatch.setattr(codemap_mod, "graphify_cli", lambda: ["graphify"])
+    with pytest.raises(ValueError) as config_exc:
+        codemap_job.request_rebuild(tmp_path, "1", "/repo")
+    _assert_user_facing_clean(str(config_exc.value))
+
+
+def test_codemap_summary_line_without_graphify_is_clean():
+    text = env_context.codemap_summary_line({"status": "not_built", "graphify_available": False})
+    assert "chưa cài graphify" in text, text
+    _assert_user_facing_clean(text)
+
+
 def test_run_rebuild_with_stub_cli(site):
     headers = signed_in(site)
     repo = _repo_with_agents(site["path"])
@@ -318,6 +350,7 @@ def test_rebuild_endpoint_without_graphify_is_503(site, monkeypatch):
     env = make_env(site, headers, path=str(repo))
     r = site["client"].post(f"/api/environments/{env['id']}/codemap/rebuild", headers=headers)
     assert r.status_code == 503, r.text
+    _assert_user_facing_clean(r.json()["error"])
     r = site["client"].post("/api/environments/default/codemap/rebuild", headers=headers)
     assert r.status_code == 409, r.text
 

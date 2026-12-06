@@ -34,7 +34,10 @@ def verify_password(hashed: str | None, password: str) -> bool:
 
     try:
         return _hasher().verify(hashed or _dummy_hash(), password) and hashed is not None
-    except (VerifyMismatchError, VerificationError, InvalidHashError):
+    except (VerifyMismatchError, VerificationError, InvalidHashError, UnicodeError):
+        # A password that is not valid UTF-8 (a lone surrogate from a JSON
+        # body) can never match a stored hash — it is a wrong password,
+        # counted like any other, not a codec error escaping to the caller.
         return False
 
 
@@ -48,6 +51,10 @@ def _dummy_hash() -> str:
 
 
 def password_problem(password: str) -> str | None:
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError:
+        return "mật khẩu phải là văn bản UTF-8 hợp lệ"
     if len(password) < MIN_PASSWORD:
         return f"mật khẩu cần ít nhất {MIN_PASSWORD} ký tự"
     if len(set(password)) < 6:
@@ -79,7 +86,10 @@ def totp_now(secret: str, now: float | None = None) -> str:
 def verify_totp(secret: str, code: str, *, now: float, last_counter: int = 0) -> int | None:
     """The counter the code matches (one step of clock drift either way), or None. A code at or before
     ``last_counter`` was already used: refused, so a code seen over someone's shoulder is spent."""
-    code = "".join(ch for ch in str(code) if ch.isdigit())
+    # ASCII digits only: str.isdigit() also keeps fullwidth digits, and
+    # hmac.compare_digest on non-ASCII str raises TypeError — a typed
+    # fullwidth code must be a wrong code (401), never a 500.
+    code = "".join(ch for ch in str(code) if "0" <= ch <= "9")
     if len(code) != TOTP_DIGITS:
         return None
     current = int(now // TOTP_STEP)
@@ -105,15 +115,39 @@ def digest(token: str) -> str:
 
 # ---------------------------------------------------------------- recovery codes (one-time, in place of TOTP)
 RECOVERY_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"     # no 0/O/1/I/L: read aloud without confusion
-RECOVERY_COUNT = 8
+RECOVERY_COUNT = 10
+
+
+RECOVERY_MAX_TRIES_PER_CODE = 100   # duplicate draws tolerated per code before giving up
 
 
 def new_recovery_codes(count: int = RECOVERY_COUNT) -> list[str]:
-    """Fresh one-time codes, shown to the owner exactly once; only their digests are ever stored."""
-    codes = []
-    for _ in range(count):
+    """Fresh one-time codes, shown to the owner exactly once; only their digests are ever stored.
+    Codes within a set are distinct by construction: a repeated code would store the same digest
+    twice, and the second row would let that one code sign in twice — breaking the one-time
+    promise the login route relies on.
+
+    The de-duplication loop is capped: with a working random source a
+    duplicate draw is vanishingly rare (31^12 codes), so
+    ``RECOVERY_MAX_TRIES_PER_CODE`` repeats in a row for one slot mean the
+    source is degenerate. That raises RuntimeError — fail closed with a
+    clear error instead of spinning forever."""
+    codes: list[str] = []
+    seen: set[str] = set()
+    tries = 0
+    while len(codes) < count:
         raw = "".join(token_secrets.choice(RECOVERY_ALPHABET) for _ in range(12))
-        codes.append(f"{raw[:4]}-{raw[4:8]}-{raw[8:]}")
+        code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
+        if code in seen:
+            tries += 1
+            if tries >= RECOVERY_MAX_TRIES_PER_CODE:
+                raise RuntimeError(
+                    "cannot generate distinct recovery codes: the random source looks degenerate "
+                    f"({RECOVERY_MAX_TRIES_PER_CODE} duplicate draws for one code)")
+            continue
+        tries = 0
+        seen.add(code)
+        codes.append(code)
     return codes
 
 
@@ -160,19 +194,50 @@ class Sealer:
     def __init__(self, key_file: Path) -> None:
         self.key_file = Path(key_file)
 
-    def _key(self) -> bytes:
+    def _read_key(self) -> bytes | None:
+        """The stored key, or None when there is no usable key file yet.
+
+        A symlinked key file is refused outright (RuntimeError): following
+        it would seal every secret under a key somebody else chose, and
+        tightening its mode would chmod the link's target. The read itself
+        uses O_NOFOLLOW so the check cannot be raced."""
+        if self.key_file.is_symlink():
+            raise RuntimeError(f"{self.key_file} is a symlink; restore the real key file from a backup")
         try:
-            key = base64.b64decode(self.key_file.read_text(encoding="ascii").strip())
-            if len(key) == 32:
-                return key
+            fd = os.open(self.key_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, "r", encoding="ascii") as stream:
+                key = base64.b64decode(stream.read().strip())
         except (OSError, ValueError):
-            pass
-        if self.key_file.exists():
+            return None
+        if len(key) != 32:
+            return None
+        if os.stat(self.key_file).st_mode & 0o077:
+            os.chmod(self.key_file, 0o600)  # a loose key file (copied in by hand) is tightened on use
+        return key
+
+    def _key(self) -> bytes:
+        key = self._read_key()
+        if key is not None:
+            return key
+        if self.key_file.exists() or self.key_file.is_symlink():
             raise RuntimeError(f"{self.key_file} is damaged; restore it from a backup")
+        if self.key_file.parent.is_symlink():
+            raise RuntimeError(f"{self.key_file.parent} is a symlink; the secrets folder must be a real folder")
         key = token_secrets.token_bytes(32)
         self.key_file.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.key_file.parent, 0o700)
-        fd = os.open(self.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            fd = os.open(self.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            # Another process created the key first: adopt the winner's key
+            # instead of crashing (or worse, sealing under a different one).
+            winner = self._read_key()
+            if winner is None:
+                raise RuntimeError(f"{self.key_file} is damaged; restore it from a backup") from None
+            return winner
         with os.fdopen(fd, "w", encoding="ascii") as stream:
             stream.write(base64.b64encode(key).decode("ascii") + "\n")
         return key

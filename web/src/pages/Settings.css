@@ -1,0 +1,235 @@
+/* Trang Cài đặt — token demo (demo-catalog.md §10, moi-truong-kite).
+ * Mọi quy tắc đều nằm dưới .settings-page để không rò sang trang khác.
+ * Màu: accent #6c6ce5, nền #070709, panel #17171d / card #1a1a21. */
+
+/* Luật 2 — không scrollbar ở đâu trong trang (vẫn cuộn được, chỉ ẩn);
+ * bao cả ScrollArea thumb của JsonView (khi kết quả Cập nhật hiện ra). */
+.settings-page,
+.settings-page * {
+  scrollbar-width: none;
+}
+.settings-page *::-webkit-scrollbar {
+  display: none;
+}
+
+/* D-05 — tiêu đề mục kiểu demo h2: 17px/800/#f2f2f5. */
+.settings-page .settings-section-title {
+  font-size: 17px;
+  font-weight: 800;
+  color: #f2f2f5;
+}
+
+/* D-07 — input 40px, nền #101016, viền #2e2e3a, chữ #f2f2f5, bo 8px (demo). */
+.settings-page .mantine-Input-input {
+  height: 40px;
+  min-height: 40px;
+  background-color: #101016;
+  border-color: #2e2e3a;
+  border-radius: 8px;
+  color: #f2f2f5;
+}
+/* Spinner số native: Mantine NumberInput đã hideControls, ẩn nốt phần
+ * spinner trình duyệt để ô số trông như ô text của demo. */
+.settings-page input[type='number']::-webkit-outer-spin-button,
+.settings-page input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.settings-page input[type='number'] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* D-08/D-09 — nút chính 40px, 14px/700, padding 0 20px, nền accent ép
+ * đúng #6c6ce5 (Mantine tự sinh shade hover hơi lệch nên ép biến). */
+.settings-page .settings-btn-primary {
+  --button-bg: #6c6ce5;
+  --button-hover: #5d5dd8;
+  height: 40px;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 0 20px;
+}
+
+/* D-19 — nút phụ 36px, 13px/700, nền #1d1d25, viền #2a2a34. */
+.settings-page .settings-btn-secondary {
+  --button-bg: #1d1d25;
+  --button-hover: #26262f;
+  height: 36px;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 0 12px;
+  background-color: #1d1d25;
+  border-color: #2a2a34;
+  color: #f2f2f5;
+}
+.settings-page .settings-btn-secondary:hover {
+  background-color: #26262f;
+  border-color: #2a2a34;
+}
+
+/* D-11/D-23 — toggle 46x26 kiểu demo. Mantine đặt các biến --switch-*
+ * bằng inline style trên root nên phải dùng !important mới đè được. */
+.settings-page .mantine-Switch-root {
+  --switch-width: 46px !important;
+  --switch-height: 26px !important;
+  --switch-thumb-size: 22px !important;
+  --switch-track-label-padding: 2px !important;
+}
+/* D-11 — toggle TOTP disabled nhưng đang bật vẫn tím #6c6ce5 như demo
+ * (luật Mantine `:disabled` đè `:checked` nên track thành xám). */
+.settings-page .mantine-Switch-input:disabled:checked + .mantine-Switch-track {
+  --switch-bg: #6c6ce5;
+  background-color: #6c6ce5;
+  border-color: #6c6ce5;
+}
+
+/* D-12 — mã khôi phục kiểu demo: lưới 2 cột, mỗi mã một ô #101016. */
+.settings-page .settings-recovery-code {
+  display: block;
+  text-align: center;
+  background-color: #101016;
+  border: 1px solid #2e2e3a;
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 14px;
+  color: #f2f2f5;
+}
+
+/* D-25 — thanh tiến độ cao 10px, track #23232c, bo 99px. */
+.settings-page .mantine-Progress-root {
+  background-color: #23232c;
+  border-radius: 99px;
+}
+.settings-page .mantine-Progress-bar {
+  border-radius: 99px;
+}
+
+/* --- skeleton trạng thái tải (Vòng 3, Việc 4) --------------------------
+ * Thanh mờ shimmer thuần CSS đúng hình dạng nội dung thật của từng thẻ
+ * (cùng kỹ thuật Chat.css/app.css: container role="status", thanh
+ * aria-hidden, tắt chuyển động khi prefers-reduced-motion). Tông màu
+ * lấy từ track tiến độ #23232c / viền #2a2a34 trên nền thẻ #1a1a21. */
+.settings-page .settings-skel {
+  display: block;
+  border-radius: 6px;
+  background: linear-gradient(100deg, #23232c 40%, #2f2f3b 50%, #23232c 60%);
+  background-size: 200% 100%;
+  animation: settings-shimmer 1.5s ease-in-out infinite;
+}
+@keyframes settings-shimmer {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
+}
+.settings-page .settings-skel-line {
+  height: 13px;
+}
+.settings-page .settings-skel-line-sm {
+  height: 10px;
+}
+/* Ô nhập: nhãn 12px + ô 40px bo 8px viền #2a2a34 (khớp D-07). */
+.settings-page .settings-skel-field {
+  height: 40px;
+  border-radius: 8px;
+  border: 1px solid #2a2a34;
+}
+.settings-page .settings-skel-btn {
+  height: 36px;
+  width: 128px;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+.settings-page .settings-skel-btn-primary {
+  height: 40px;
+  width: 150px;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+.settings-page .settings-skel-btn-sm {
+  height: 28px;
+  width: 64px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+/* Toggle 46x26 (khớp D-11). */
+.settings-page .settings-skel-switch {
+  width: 46px;
+  height: 26px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+.settings-page .settings-skel-progress {
+  height: 10px;
+  border-radius: 99px;
+}
+/* Bố cục: cột gap 10px như Stack xs, hàng space-between như Group. */
+.settings-page .settings-skel-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-page .settings-skel-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.settings-page .settings-skel-row-top {
+  align-items: flex-start;
+}
+.settings-page .settings-skel-grow {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.settings-page .settings-skel-fieldgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.settings-page .settings-skel-grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.settings-page .settings-skel-end {
+  display: flex;
+  justify-content: flex-end;
+}
+/* Bảng Hệ thống: hộp viền bo 10px, 3 hàng (khớp Table thật). */
+.settings-page .settings-skel-table {
+  border: 1px solid #2a2a34;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.settings-page .settings-skel-tablerow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 12px;
+  border-bottom: 1px solid #23232c;
+}
+.settings-page .settings-skel-tablerow:last-child {
+  border-bottom: none;
+}
+/* Hàng quy tắc cảnh báo: 2 dòng chữ + nút xóa, viền dưới như Table. */
+.settings-page .settings-skel-rulerow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid #23232c;
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-page .settings-skel {
+    animation: none;
+  }
+}

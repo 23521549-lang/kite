@@ -1,11 +1,17 @@
 // The 3D office of the Overview tab, drawn with three.js from simple shapes (no model files): one desk
-// and robot per worker, the lead agent's desk in front, the gateway rack at the back, the queue of
-// waiting tasks by the door. Tasks float above the desk of the worker that runs them, a line joins the
-// lead desk to every worker with a task, and each model request flies from the gateway (or from the lead
-// desk for the chat) to the worker that answered it.
+// and robot per worker, the lead agent's desk in front, a bookshelf for the
+// knowledge store, a workbench for the tool store, and the queue of waiting
+// tasks by the door — nine pedestals with the five created workers, joined by
+// star bridges from the lead desk to each of the other eight. The gateway has
+// no pedestal here: its status lives in the info tab beside the office. The
+// info box above each worker and the lead shows the task it is doing, and a
+// worker box carries a quota bar at the bottom when the back end returns a
+// real used/max pair; the queue box lists the waiting tasks, cut short. A
+// model request flies from the lead desk to the worker that answered it.
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { translate } from '../i18n'
+import type { QuotaBar } from '../pages/Overview.api'
 import { disposeSprite, labelSize, makeLabel, sizeLabel, type Line } from './labels'
 
 export type WorkerState = 'idle' | 'busy' | 'starting' | 'off' | 'error'
@@ -17,20 +23,28 @@ export type WorkerView = {
   model: string
   running: number
   slots: number
+  /** The task this worker is doing now (goal, step folded in), or null. */
+  task: string | null
+  /** Real used/max quota for the bar at the bottom of the info box, or null
+   *  when the back end gives no quota (no bar, never a made-up one). */
+  quota: QuotaBar | null
 }
 export type TaskView = { id: string; goal: string; worker: string | null; step: string | null }
-export type OfficeState = { workers: WorkerView[]; tasks: TaskView[]; chatBusy: boolean; gatewayUp: boolean; dark: boolean }
-export type Pick = { kind: 'worker' | 'task' | 'lead' | 'gateway' | 'queue'; id: string }
+export type OfficeState = {
+  workers: WorkerView[]
+  tasks: TaskView[]
+  chatBusy: boolean
+  /** The lead agent's own current task (a task with no worker yet), or null. */
+  leadTask: string | null
+  dark: boolean
+}
+export type Pick = { kind: 'worker' | 'task' | 'lead' | 'knowledge' | 'tool' | 'queue'; id: string }
 // Mọi chuỗi hiển thị trong scene 3D — do component React truyền vào (đã dịch
 // qua `overview.*`); scene không tự hard-code chuỗi UI, không tự đọc ngôn ngữ.
 export type OfficeLabels = {
   moreTasks: (n: number) => string
-  openTask: string
   aria: string
   queueTip: string
-  gatewayTip: string
-  gatewayUp: string
-  gatewayDown: string
   workerTip: string
   runningSuffix: (running: number, slots: number) => string
   leadTip: string
@@ -40,6 +54,12 @@ export type OfficeLabels = {
   queueName: string
   queueWaiting: (n: number) => string
   queueEmpty: string
+  knowledgeName: string
+  knowledgeTip: string
+  toolName: string
+  toolTip: string
+  /** "12,5 / 30 GPU-giờ/tuần" under a worker's quota bar. */
+  quotaText: (q: QuotaBar) => string
 }
 type Handlers = { onPick: (pick: Pick) => void; onHover: (tip: string | null, x: number, y: number) => void; labels: OfficeLabels }
 
@@ -62,8 +82,8 @@ const TYPE_COLOR: Record<string, number> = { kaggle: 0x22b8cf, openai: 0x51cf66,
 const LEAD_COLOR = 0x9775fa
 const LEAD_POS = new THREE.Vector3(0, 0, 4.6)
 const LABEL_Y = 2.1 // labels sit just above a robot's antenna
-const MAX_CARDS = 2 // task cards shown above one desk
-const COMPACT_WIDTH = 640 // narrower than this (phones): smaller labels, no task cards
+const COMPACT_WIDTH = 640 // narrower than this (phones): smaller labels, no model line
+const QUEUE_LIST_MAX = 3 // waiting tasks named in the queue box; the rest fold into "+n nữa"
 
 type Shared = {
   desk: THREE.Material
@@ -98,8 +118,6 @@ class Station {
   hit: THREE.Mesh
   label: THREE.Sprite | null = null
   labelKey = ''
-  cards: THREE.Sprite[] = []
-  cardsKey = ''
   zzz: THREE.Sprite | null = null
   state: WorkerState = 'idle'
   phase = Math.random() * 10
@@ -211,8 +229,8 @@ class Station {
     return state === 'off' ? [h, s * 0.15, l * 0.7] : [h, s, l]
   }
 
-  setLabel(lines: Line[], dark: boolean) {
-    const key = JSON.stringify([lines, dark])
+  setLabel(lines: Line[], dark: boolean, bar?: { fraction: number; color?: string; text?: string }) {
+    const key = JSON.stringify([lines, dark, bar])
     if (key === this.labelKey) return
     this.labelKey = key
     if (this.label) {
@@ -224,49 +242,11 @@ class Station {
       border: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)',
       maxWidth: 180,
       dark,
+      bar,
     })
     this.label.position.set(0, LABEL_Y, -0.4)
     this.label.center.set(0.5, 0)
     this.group.add(this.label)
-    this.stack()
-  }
-
-  /** Task cards go on top of the label, a few pixels apart, whatever the camera distance. */
-  private stack() {
-    let offset = (this.label ? labelSize(this.label)[1] : 0) + 5
-    for (const card of this.cards) {
-      const h = labelSize(card)[1] || 1
-      card.center.set(0.5, -offset / h)
-      offset += h + 4
-    }
-  }
-
-  setCards(tasks: TaskView[], dark: boolean, pickables: THREE.Object3D[], labels: OfficeLabels) {
-    const shown = tasks.slice(0, MAX_CARDS)
-    const extra = tasks.length > shown.length ? labels.moreTasks(tasks.length - shown.length) : ''
-    const key = JSON.stringify([shown, tasks.length, dark, extra])
-    if (key === this.cardsKey) return
-    this.cardsKey = key
-    for (const card of this.cards) {
-      this.group.remove(card)
-      drop(pickables, card)
-      disposeSprite(card)
-    }
-    this.cards = shown.map((task, i) => {
-      const lines: Line[] = [{ text: task.goal || task.id, color: '#212529', bold: true, size: 13 }]
-      if (task.step) lines.push({ text: task.step, color: '#495057', size: 12 })
-      if (i === shown.length - 1 && tasks.length > shown.length)
-        lines.push({ text: extra, color: '#868e96', size: 12 })
-      // Thẻ task nền vàng cố định ở cả hai chế độ → luôn dùng chữ đậm (dark: false), không theo theme.
-      const card = makeLabel(lines, { bg: '#fff3bf', border: '#fab005', maxWidth: 180, radius: 6, pad: 7, dark: false })
-      card.position.set(0, LABEL_Y, -0.4)
-      card.userData.pick = { kind: 'task', id: task.id } satisfies Pick
-      card.userData.tip = `${task.goal}${task.step ? ` — ${task.step}` : ''} ${labels.openTask}`
-      this.group.add(card)
-      pickables.push(card)
-      return card
-    })
-    this.stack()
   }
 
   animate(t: number, still: boolean) {
@@ -337,6 +317,151 @@ class Station {
 type Beam = { line: THREE.Line; token: THREE.Mesh; curve: THREE.QuadraticBezierCurve3; offset: number }
 type Packet = { mesh: THREE.Mesh; curve: THREE.QuadraticBezierCurve3; start: number; duration: number }
 
+/** A pedestal that is not a desk: the knowledge store (a bookshelf) and the
+ *  tool store (a workbench with a gear). No info box — a name label only,
+ *  fixed to the model — and a click opens its page. */
+class Prop {
+  group = new THREE.Group()
+  label: THREE.Sprite | null = null
+  labelKey = ''
+  hit: THREE.Mesh
+
+  constructor(
+    readonly pick: Pick,
+    accent: number,
+    shared: Shared,
+    shadows: boolean,
+    build: (g: THREE.Group, shared: Shared, shadows: boolean) => void,
+  ) {
+    const platform = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.5, 1.7, 0.22, 40),
+      new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.9 }),
+    )
+    platform.position.y = 0.11
+    platform.castShadow = shadows
+    platform.receiveShadow = shadows
+    this.group.add(platform)
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(1.55, 1.7, 56),
+      new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.75 }),
+    )
+    ring.rotation.x = -Math.PI / 2
+    ring.position.y = 0.225
+    this.group.add(ring)
+    build(this.group, shared, shadows)
+    this.hit = new THREE.Mesh(shared.boxGeo, new THREE.MeshBasicMaterial({ visible: false }))
+    this.hit.scale.set(3.6, 3.4, 3.6)
+    this.hit.position.set(0, 1.6, 0)
+    this.hit.userData.pick = pick
+    this.group.add(this.hit)
+  }
+
+  setLabel(lines: Line[], dark: boolean) {
+    const key = JSON.stringify([lines, dark])
+    if (key === this.labelKey) return
+    this.labelKey = key
+    if (this.label) {
+      this.group.remove(this.label)
+      disposeSprite(this.label)
+    }
+    this.label = makeLabel(lines, {
+      bg: dark ? 'rgba(24,26,32,0.86)' : 'rgba(255,255,255,0.9)',
+      border: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)',
+      maxWidth: 180,
+      dark,
+    })
+    this.label.position.set(0, 2.6, 0)
+    this.label.center.set(0.5, 0)
+    this.group.add(this.label)
+  }
+}
+
+const BOOK_COLORS = [0xe03131, 0xfab005, 0x2f9e44, 0x1971c2, 0x9775fa, 0xf76707]
+
+function buildBookshelf(g: THREE.Group, shared: Shared, shadows: boolean) {
+  const shelfMat = new THREE.MeshStandardMaterial({ color: 0x8a5a33, roughness: 0.7 })
+  const back = box(shared, 1.9, 2.0, 0.08, shelfMat, shadows)
+  back.position.set(0, 1.22, -0.32)
+  g.add(back)
+  for (const x of [-0.92, 0.92]) {
+    const side = box(shared, 0.08, 2.0, 0.7, shelfMat, shadows)
+    side.position.set(x, 1.22, 0)
+    g.add(side)
+  }
+  for (let row = 0; row < 3; row++) {
+    const y = 0.55 + row * 0.62
+    const shelf = box(shared, 1.9, 0.06, 0.7, shelfMat, shadows)
+    shelf.position.set(0, y, 0)
+    g.add(shelf)
+    let x = -0.82
+    let i = 0
+    while (x < 0.8) {
+      const w = 0.14 + ((i * 7) % 3) * 0.03
+      const h = 0.42 + ((i * 5) % 3) * 0.05
+      const book = box(
+        shared,
+        w,
+        h,
+        0.5,
+        new THREE.MeshStandardMaterial({ color: BOOK_COLORS[(row * 3 + i) % BOOK_COLORS.length], roughness: 0.8 }),
+        shadows,
+      )
+      book.position.set(x + w / 2, y + 0.03 + h / 2, 0)
+      book.rotation.z = i === 4 ? -0.16 : 0
+      g.add(book)
+      x += w + 0.02
+      i++
+    }
+  }
+}
+
+function buildWorkbench(g: THREE.Group, shared: Shared, shadows: boolean) {
+  const benchMat = new THREE.MeshStandardMaterial({ color: 0x495057, roughness: 0.6, metalness: 0.3 })
+  const top = box(shared, 2.0, 0.12, 0.9, benchMat, shadows)
+  top.position.set(0, 0.92, 0)
+  g.add(top)
+  for (const [x, z] of [
+    [-0.9, -0.35],
+    [0.9, -0.35],
+    [-0.9, 0.35],
+    [0.9, 0.35],
+  ]) {
+    const leg = box(shared, 0.09, 0.9, 0.09, shared.metal, shadows)
+    leg.position.set(x, 0.45, z)
+    g.add(leg)
+  }
+  // Gear standing on the bench.
+  const gear = new THREE.Group()
+  const rim = new THREE.Mesh(
+    new THREE.TorusGeometry(0.42, 0.09, 12, 32),
+    new THREE.MeshStandardMaterial({ color: 0xcc5de8, roughness: 0.4, metalness: 0.4 }),
+  )
+  rim.castShadow = shadows
+  gear.add(rim)
+  for (let i = 0; i < 8; i++) {
+    const tooth = box(shared, 0.16, 0.16, 0.1, rim.material as THREE.Material, shadows)
+    const a = (i / 8) * Math.PI * 2
+    tooth.position.set(Math.cos(a) * 0.52, Math.sin(a) * 0.52, 0)
+    tooth.rotation.z = a
+    gear.add(tooth)
+  }
+  const hub = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.14, 0.14, 0.14, 20),
+    new THREE.MeshStandardMaterial({ color: 0x868e96, roughness: 0.4, metalness: 0.6 }),
+  )
+  hub.rotation.x = Math.PI / 2
+  gear.add(hub)
+  gear.position.set(-0.45, 1.5, 0)
+  g.add(gear)
+  // Toolbox + wrench lying on the bench.
+  const toolbox = box(shared, 0.7, 0.32, 0.4, new THREE.MeshStandardMaterial({ color: 0xe8590c, roughness: 0.6 }), shadows)
+  toolbox.position.set(0.55, 1.14, 0)
+  g.add(toolbox)
+  const handle = box(shared, 0.5, 0.05, 0.08, shared.metal, shadows)
+  handle.position.set(0.55, 1.33, 0)
+  g.add(handle)
+}
+
 export function webglAvailable(): boolean {
   try {
     const canvas = document.createElement('canvas')
@@ -355,19 +480,19 @@ export class OfficeScene {
   private shadows: boolean
   private still: boolean
   private stations = new Map<string, Station>()
-  private lead: Station
-  private rackLeds: THREE.MeshStandardMaterial[] = []
-  private rackPos = new THREE.Vector3(-8, 0, -1.2)
-  private rack = new THREE.Group()
-  private rackLabel: THREE.Sprite | null = null
-  private rackKey = ''
+  // Lead/props dựng theo bước sau khung hình đầu (xem buildSteps) nên có thể
+  // chưa tồn tại trong vài khung hình đầu tiên.
+  private lead: Station | null = null
+  private knowledge: Prop | null = null
+  private tool: Prop | null = null
+  private knowledgePos = new THREE.Vector3(-8, 0, -1.2)
+  private toolPos = new THREE.Vector3(8, 0, -1.2)
   private queuePos = new THREE.Vector3(6.6, 0, 4.2)
   private queueLabel: THREE.Sprite | null = null
   private queue = new THREE.Group()
   private queueKey = ''
   private labels: OfficeLabels
   private queueHit: THREE.Mesh | null = null
-  private gatewayHit: THREE.Mesh | null = null
   private beams = new Map<string, Beam>()
   private beamMat = new THREE.LineDashedMaterial({ color: 0x748ffc, dashSize: 0.25, gapSize: 0.18, transparent: true, opacity: 0.8 })
   private tokenGeo = new THREE.SphereGeometry(0.09, 10, 8)
@@ -383,7 +508,7 @@ export class OfficeScene {
   private last = 0
   private start = performance.now()
   private trafficUntil = 0
-  private gatewayUp = true
+  private tokensShown = false
   private observer: ResizeObserver
   private raycaster = new THREE.Raycaster()
   private pointer = new THREE.Vector2()
@@ -391,6 +516,42 @@ export class OfficeScene {
   private state: OfficeState | null = null
   private wasCompact: boolean | null = null
   private dirty = true // something changed since the last frame was drawn
+  // Dựng cảnh tăng dần (Việc 8, perf-3d): constructor chỉ dựng nền + đèn rồi
+  // vẽ khung đầu ngay; bàn/ghế/kệ/nhãn dựng theo từng bước trong vòng lặp
+  // (mỗi khung một bước, vẽ ngay sau bước đó) để việc biên dịch shader của
+  // vật liệu mới và upload texture nhãn dàn theo khung hình thay vì dồn
+  // thành một longtask lúc mở trang (đo Việc 8: ngân sách 6ms/khung vẫn
+  // chạy hết các bước trong 1–2 khung vì bước dựng rẻ về JS, lần vẽ đầu
+  // sau đó biên dịch mọi chương trình cùng lúc — longtask 1,0–1,5s).
+  private buildSteps: (() => void)[] = []
+  private labelStep = () => {
+    // Nhãn worker: mỗi bước một worker để upload texture dàn theo khung
+    // hình thay vì dồn vào một lần vẽ; còn worker chưa có nhãn thì bước
+    // này tự xếp lại vào đầu hàng đợi cho khung hình sau.
+    const state = this.state
+    if (!state) return
+    const pending = state.workers.filter((w) => {
+      const station = this.stations.get(w.id)
+      return station && !station.label
+    })
+    const next = pending[0]
+    if (!next) return
+    this.applyWorkerLabels(state, next.id)
+    if (pending.length > 1) this.buildSteps.unshift(this.labelStep)
+  }
+  private built = false
+  // Fence GPU sau lần hâm nóng chương trình: vòng lặp chờ fence báo GPU đã
+  // biên dịch xong mới vẽ canvas lần đầu (xem prewarmPrograms).
+  private gpuFence: WebGLSync | null = null
+  private gpuReady = false
+  // Bóng chỉ vẽ khi cảnh đã dựng xong (hoặc nội dung đổi sau đó): vẽ bóng
+  // giữa chừng vừa tốn raster vừa biên dịch chương trình depth sớm dồn vào
+  // lần vẽ đầu; bóng xuất hiện cùng lúc cảnh hoàn chỉnh là đủ.
+  private shadowDirty = false // shadow map cần vẽ lại (nội dung cảnh đổi)
+  private frameCount = 0
+  private lastRenderAt = 0
+  private inViewport = true
+  private io: IntersectionObserver | null = null
 
   constructor(
     private container: HTMLElement,
@@ -401,13 +562,26 @@ export class OfficeScene {
     this.shadows = width >= 700
     this.still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'low-power' })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
+    // Shader của cảnh đều là vật liệu dựng sẵn của three (đã kiểm ở dev):
+    // bỏ kiểm tra lỗi shader lúc chạy để lần dùng đầu không phải chờ truy
+    // vấn info-log đồng bộ (đo được 160–240ms trên SwiftShader, Việc 8).
+    this.renderer.debug.checkShaderErrors = false
+    // Lúc dựng cảnh vẽ ở tỉ lệ pixel 1: raster + readback khi composite
+    // rẻ hơn ~3 lần ở 1,75 (chi phí tỉ lệ theo số pixel, đo Việc 8);
+    // dựng xong khôi phục tỉ lệ đầy đủ ở bước cuối.
+    this.renderer.setPixelRatio(1)
     this.renderer.shadowMap.enabled = this.shadows
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    // Shadow map chỉ vẽ lại khi nội dung cảnh đổi (hoặc mỗi 3 khung khi có
+    // robot đang chuyển động) — xoay camera không cần vẽ lại bóng.
+    this.renderer.shadowMap.autoUpdate = false
     this.renderer.domElement.style.display = 'block'
     this.renderer.domElement.style.touchAction = 'none'
     this.renderer.domElement.setAttribute('aria-label', this.labels.aria)
-    container.appendChild(this.renderer.domElement)
+    // Canvas chỉ gắn vào DOM khi GPU hâm nóng xong (vòng lặp, lúc fence
+    // sẵn sàng): canvas nằm trong DOM thì mỗi lần composite trình duyệt
+    // phải ReadPixels chờ GPU biên dịch xong, chặn main thread ngay cả
+    // khi chưa vẽ khung nào (đo Việc 8).
 
     this.shared = {
       desk: new THREE.MeshStandardMaterial({ color: 0xc8a47e, roughness: 0.7 }),
@@ -441,27 +615,90 @@ export class OfficeScene {
     this.grid.position.y = 0.005
     this.scene.add(this.grid)
 
-    // Lead agent, gateway rack, queue.
-    this.lead = new Station({ kind: 'lead', id: 'lead' }, LEAD_COLOR, this.shared, this.shadows, true)
-    this.lead.group.position.copy(LEAD_POS)
-    this.scene.add(this.lead.group)
-    this.pickables.push(this.lead.hit)
-    this.buildRack()
-    this.queue.position.copy(this.queuePos)
-    this.scene.add(this.queue)
-    const mat = new THREE.MeshStandardMaterial({ color: 0x364fc7, roughness: 0.9 })
-    const rug = new THREE.Mesh(new THREE.CircleGeometry(1.0, 40), mat)
-    rug.rotation.x = -Math.PI / 2
-    rug.position.y = 0.01
-    this.queue.add(rug)
-    const queueHit = new THREE.Mesh(this.shared.boxGeo, new THREE.MeshBasicMaterial({ visible: false }))
-    queueHit.scale.set(2.6, 2.5, 2.6)
-    queueHit.position.y = 1.2
-    queueHit.userData.pick = { kind: 'queue', id: 'queue' } satisfies Pick
-    queueHit.userData.tip = this.labels.queueTip
-    this.queueHit = queueHit
-    this.queue.add(queueHit)
-    this.pickables.push(queueHit)
+    // Lead agent, the two stores, and the queue — the gateway has no pedestal:
+    // its status lives in the info tab beside the office. Dựng theo bước (xem
+    // buildSteps ở trên): khung hình đầu chỉ có sàn + lưới, các bệ hiện dần
+    // trong vài khung hình tiếp theo thay vì chặn main thread một lần.
+    this.buildSteps.push(
+      // Khung đầu chỉ sàn + lưới: chương trình của sàn/lưới đã hâm nóng ở
+      // constructor; các chương trình còn lại cũng đã hâm nóng, khung này
+      // chỉ còn raster sàn.
+      () => {},
+      () => {
+        this.lead = new Station({ kind: 'lead', id: 'lead' }, LEAD_COLOR, this.shared, this.shadows, true)
+        this.lead.group.position.copy(LEAD_POS)
+        this.scene.add(this.lead.group)
+        this.pickables.push(this.lead.hit)
+      },
+      () => {
+        this.knowledge = new Prop({ kind: 'knowledge', id: 'knowledge' }, 0x6c6ce5, this.shared, this.shadows, buildBookshelf)
+        this.knowledge.group.position.copy(this.knowledgePos)
+        this.scene.add(this.knowledge.group)
+        this.pickables.push(this.knowledge.hit)
+        this.knowledge.hit.userData.tip = `${this.labels.knowledgeName} ${this.labels.knowledgeTip}`
+      },
+      () => {
+        this.tool = new Prop({ kind: 'tool', id: 'tool' }, 0x20c997, this.shared, this.shadows, buildWorkbench)
+        this.tool.group.position.copy(this.toolPos)
+        this.scene.add(this.tool.group)
+        this.pickables.push(this.tool.hit)
+        this.tool.hit.userData.tip = `${this.labels.toolName} ${this.labels.toolTip}`
+      },
+      () => {
+        this.queue.position.copy(this.queuePos)
+        this.scene.add(this.queue)
+        const platform = new THREE.Mesh(
+          new THREE.CylinderGeometry(1.5, 1.7, 0.22, 40),
+          new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.9 }),
+        )
+        platform.position.y = 0.11
+        platform.castShadow = this.shadows
+        platform.receiveShadow = this.shadows
+        this.queue.add(platform)
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(1.55, 1.7, 56),
+          new THREE.MeshBasicMaterial({ color: 0xfab005, transparent: true, opacity: 0.75 }),
+        )
+        ring.rotation.x = -Math.PI / 2
+        ring.position.y = 0.225
+        this.queue.add(ring)
+        const queueHit = new THREE.Mesh(this.shared.boxGeo, new THREE.MeshBasicMaterial({ visible: false }))
+        queueHit.scale.set(2.6, 2.5, 2.6)
+        queueHit.position.y = 1.2
+        queueHit.userData.pick = { kind: 'queue', id: 'queue' } satisfies Pick
+        queueHit.userData.tip = this.labels.queueTip
+        this.queueHit = queueHit
+        this.queue.add(queueHit)
+        this.pickables.push(queueHit)
+      },
+      () => {
+        // Bàn worker + trạng thái (chưa nhãn) theo state mới nhất đã nhận.
+        const state = this.state
+        if (state) {
+          this.applyLayout(state)
+          this.applyWorkerStates(state)
+        }
+      },
+      () => {
+        const state = this.state
+        if (state) this.applyLeadAndProps(state)
+      },
+      this.labelStep,
+      () => {
+        const state = this.state
+        if (state) {
+          this.applyQueueBeams(state)
+          this.sizeLabels()
+          this.fit()
+        }
+        this.built = true
+        // Cảnh hoàn chỉnh: khôi phục tỉ lệ pixel đầy đủ (lúc dựng vẽ ở 1).
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
+        this.resize()
+        // State đổi trong lúc dựng (poll về giữa chừng): áp bản mới nhất ngay.
+        if (this.state) this.applyFull(this.state)
+      },
+    )
 
     this.camera.position.set(14, 15, 18)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
@@ -477,60 +714,87 @@ export class OfficeScene {
     canvas.addEventListener('pointerdown', this.onDown)
     canvas.addEventListener('pointerup', this.onUp)
     canvas.addEventListener('pointerleave', this.onLeave)
+    canvas.addEventListener('wheel', this.wake, { passive: true })
+    this.controls.addEventListener('start', this.wake)
+    document.addEventListener('visibilitychange', this.onVisibility)
+    this.io = new IntersectionObserver(
+      (entries) => {
+        this.inViewport = entries.some((e) => e.isIntersecting)
+        if (this.inViewport) this.wake()
+      },
+      { threshold: 0.05 },
+    )
+    this.io.observe(container)
     this.observer = new ResizeObserver(() => this.resize())
     this.observer.observe(container)
+    this.prewarmPrograms()
     this.resize()
-    this.loop()
+    // Khung đầu ở rAF kế tiếp thay vì vẽ đồng bộ trong effect mount: main
+    // thread được nhả cho React vẽ trang + API xong trước, GPU biên dịch
+    // chương trình đã hâm nóng trong lúc đó.
+    this.wake()
   }
 
-  private buildRack() {
-    const group = this.rack
-    group.position.copy(this.rackPos)
-    const body = box(this.shared, 1.2, 2.5, 1.0, this.shared.dark, this.shadows)
-    body.position.y = 1.25
-    group.add(body)
-    for (let i = 0; i < 6; i++) {
-      const slot = box(this.shared, 1.0, 0.24, 0.02, this.shared.metal, false)
-      slot.position.set(0, 0.45 + i * 0.36, 0.51)
-      group.add(slot)
-      for (let j = 0; j < 3; j++) {
-        const led = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x40c057, emissiveIntensity: 1 })
-        const m = box(this.shared, 0.07, 0.07, 0.02, led, false)
-        m.position.set(0.25 + j * 0.13, 0.45 + i * 0.36, 0.53)
-        group.add(m)
-        this.rackLeds.push(led)
-      }
+  /** Hâm nóng mọi chương trình shader của cảnh vào một render-target nhỏ.
+   *
+   * Lần vẽ đầu của một WebGL context phải biên dịch + link mọi chương trình
+   * (standard/basic/sprite/line/depth của bóng): trên SwiftShader việc này
+   * nằm trong lần composite đầu (ReadPixels chờ command buffer) và chặn
+   * main thread 0,7–0,9s (đo Việc 8). Vẽ một cảnh mẫu chứa đủ loại vật
+   * liệu vào target 4×4 ngay lúc dựng scene sẽ đẩy việc biên dịch sang GPU
+   * process sớm; các lần vẽ thật sau đó chỉ còn raster. Target không lên
+   * màn hình nên không tốn composite/readback. */
+  private prewarmPrograms() {
+    const scene = new THREE.Scene()
+    const sun = new THREE.DirectionalLight(0xffffff, 1)
+    sun.position.set(2, 4, 2)
+    sun.castShadow = this.shadows
+    scene.add(sun)
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 1))
+    const geo = new THREE.BoxGeometry(1, 1, 1)
+    const std = new THREE.Mesh(geo, this.shared.desk)
+    std.castShadow = this.shadows
+    std.receiveShadow = this.shadows
+    scene.add(std)
+    scene.add(new THREE.Mesh(geo, this.shared.eye))
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), this.floorMat)
+    floor.rotation.x = -Math.PI / 2
+    floor.receiveShadow = this.shadows
+    scene.add(floor)
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 1, 0)])
+    lineGeo.setAttribute('color', new THREE.Float32BufferAttribute([1, 1, 1, 1, 1, 1], 3))
+    const lineMat = new THREE.LineBasicMaterial({ vertexColors: true })
+    scene.add(new THREE.Line(lineGeo, lineMat))
+    scene.add(new THREE.Line(lineGeo, this.beamMat))
+    const texCanvas = document.createElement('canvas')
+    texCanvas.width = 2
+    texCanvas.height = 2
+    const tex = new THREE.CanvasTexture(texCanvas)
+    const spriteMat = new THREE.SpriteMaterial({ map: tex })
+    scene.add(new THREE.Sprite(spriteMat))
+    const target = new THREE.WebGLRenderTarget(4, 4)
+    this.renderer.shadowMap.needsUpdate = true
+    this.renderer.setRenderTarget(target)
+    this.renderer.render(scene, this.camera)
+    this.renderer.setRenderTarget(null)
+    // Fence: vòng lặp hỏi fence mỗi khung (không chặn) và chỉ vẽ canvas
+    // khi GPU đã xong việc hâm nóng — trong lúc chờ, main thread rảnh cho
+    // trang tương tác + API, thay vì bị lần composite đầu chặn chờ GPU
+    // biên dịch (ReadPixels chờ command buffer, đo Việc 8: 0,4–0,75s).
+    const gl = this.renderer.getContext() as WebGL2RenderingContext
+    if (typeof gl.fenceSync === 'function') {
+      this.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+      gl.flush()
+    } else {
+      this.gpuReady = true
     }
-    const hit = new THREE.Mesh(this.shared.boxGeo, new THREE.MeshBasicMaterial({ visible: false }))
-    hit.scale.set(1.8, 3.2, 1.8)
-    hit.position.y = 1.5
-    hit.userData.pick = { kind: 'gateway', id: 'gateway' } satisfies Pick
-    hit.userData.tip = this.labels.gatewayTip
-    this.gatewayHit = hit
-    group.add(hit)
-    this.pickables.push(hit)
-    this.scene.add(group)
-  }
-
-  private updateRackLabel(up: boolean, dark: boolean) {
-    const statusText = up ? this.labels.gatewayUp : this.labels.gatewayDown
-    const key = JSON.stringify([up, dark, statusText])
-    if (key === this.rackKey) return
-    this.rackKey = key
-    if (this.rackLabel) {
-      this.rack.remove(this.rackLabel)
-      disposeSprite(this.rackLabel)
-    }
-    this.rackLabel = makeLabel(
-      [
-        { text: 'Gateway', bold: true, color: dark ? '#f1f3f5' : '#212529' },
-        { text: statusText, color: up ? '#20c997' : '#fa5252', size: 13 },
-      ],
-      { bg: dark ? 'rgba(24,26,32,0.86)' : 'rgba(255,255,255,0.9)', border: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)', dark },
-    )
-    this.rackLabel.position.set(0, 2.75, 0)
-    this.rackLabel.center.set(0.5, 0)
-    this.rack.add(this.rackLabel)
+    target.dispose()
+    geo.dispose()
+    floor.geometry.dispose()
+    lineGeo.dispose()
+    lineMat.dispose()
+    spriteMat.dispose()
+    tex.dispose()
   }
 
   /** Where each worker's desk goes: rows behind the lead desk, centred. */
@@ -549,13 +813,14 @@ export class OfficeScene {
 
   update(state: OfficeState, labels?: OfficeLabels) {
     if (labels) this.labels = labels
-    // Tooltip của 2 hit tạo lúc khởi tạo — làm mới theo ngôn ngữ hiện tại.
+    // Tooltip của hit tạo lúc khởi tạo — làm mới theo ngôn ngữ hiện tại.
     if (this.queueHit) this.queueHit.userData.tip = this.labels.queueTip
-    if (this.gatewayHit) this.gatewayHit.userData.tip = this.labels.gatewayTip
+    if (this.knowledge) this.knowledge.hit.userData.tip = `${this.labels.knowledgeName} ${this.labels.knowledgeTip}`
+    if (this.tool) this.tool.hit.userData.tip = `${this.labels.toolName} ${this.labels.toolTip}`
     this.state = state
     this.dirty = true
+    this.wake()
     const dark = state.dark
-    const compact = this.compact()
     const background = new THREE.Color(dark ? 0x17191e : 0xeef1f5)
     this.scene.background = background
     this.scene.fog = new THREE.Fog(background, 34, 75)
@@ -565,12 +830,29 @@ export class OfficeScene {
     this.beamMat.color.setHex(dark ? 0x748ffc : 0x4263eb)
     this.tokenMat.color.setHex(dark ? 0xbac8ff : 0x5c7cfa)
     this.packetOk.color.setHex(dark ? 0x63e6be : 0x099268)
-    this.gatewayUp = state.gatewayUp
     // Nhãn truy cập + tooltip dịch theo ngôn ngữ hiện tại; update() chạy lại
     // mỗi khi Overview tính lại state (kể cả khi đổi ngôn ngữ) nên luôn mới.
     this.renderer.domElement.setAttribute('aria-label', translate('overview.office.aria-label'))
 
-    // Desks: add, move or remove when the worker list changes.
+    // Cảnh chưa dựng xong: các bước dựng đọc this.state mới nhất; bước cuối
+    // áp lại toàn bộ nên không mất cập nhật nào đến giữa chừng.
+    if (!this.built) return
+    this.applyFull(state)
+  }
+
+  private applyFull(state: OfficeState) {
+    const relayout = this.applyLayout(state)
+    this.applyWorkerStates(state)
+    this.applyWorkerLabels(state)
+    this.applyLeadAndProps(state)
+    this.applyQueueBeams(state)
+    this.sizeLabels()
+    if (relayout) this.fit()
+  }
+
+  /** Desks: add, move or remove when the worker list changes. Returns whether the layout changed. */
+  private applyLayout(state: OfficeState): boolean {
+    const compact = this.compact()
     const ids = state.workers.map((w) => w.id)
     const key = `${ids.join('|')}${compact ? '#compact' : ''}`
     const relayout = key !== this.layoutKey
@@ -580,7 +862,7 @@ export class OfficeScene {
         if (!ids.includes(id)) {
           this.scene.remove(station.group)
           drop(this.pickables, station.hit)
-          for (const card of station.cards) drop(this.pickables, card)
+          if (station.label) drop(this.pickables, station.label)
           this.disposeTree(station.group)
           this.stations.delete(id)
         }
@@ -596,27 +878,42 @@ export class OfficeScene {
         }
         station.group.position.copy(spots.get(w.id)!)
       }
-      // The gateway rack left of the desks, the queue rug right of the lead desk.
+      // The two stores flank the desks; the queue rug sits right of the lead desk.
       const xs = [...spots.values()].map((v) => v.x)
-      this.rackPos.set(Math.min(-2.2, ...xs) - 3.6, 0, -1.2)
+      this.knowledgePos.set(Math.min(-2.2, ...xs) - 3.6, 0, -1.2)
+      this.toolPos.set(Math.max(2.2, ...xs) + 3.6, 0, -1.2)
       this.queuePos.set(Math.max(4.4, ...xs), 0, 4.2)
-      this.rack.position.copy(this.rackPos)
+      this.knowledge?.group.position.copy(this.knowledgePos)
+      this.tool?.group.position.copy(this.toolPos)
       this.queue.position.copy(this.queuePos)
+      this.shadowDirty = true
     }
+    return relayout
+  }
 
-    const byWorker = new Map<string, TaskView[]>()
-    const waiting: TaskView[] = []
-    for (const task of state.tasks) {
-      if (task.worker && this.stations.has(task.worker)) {
-        byWorker.set(task.worker, [...(byWorker.get(task.worker) ?? []), task])
-      } else waiting.push(task)
-    }
+  private workerStateOf(w: WorkerView): WorkerState {
+    return w.state === 'idle' && w.task ? 'busy' : w.state
+  }
+
+  private applyWorkerStates(state: OfficeState) {
+    const dark = state.dark
     for (const w of state.workers) {
-      const station = this.stations.get(w.id)!
-      const tasks = byWorker.get(w.id) ?? []
-      const state2: WorkerState = w.state === 'idle' && tasks.length ? 'busy' : w.state
+      const station = this.stations.get(w.id)
+      if (!station) continue
+      const state2 = this.workerStateOf(w)
       station.setState(state2, `${w.id} · ${w.stateLabel}${w.model ? ` · ${w.model}` : ''} ${this.labels.workerTip}`)
       station.setSleeping(state2 === 'off', dark)
+    }
+  }
+
+  private applyWorkerLabels(state: OfficeState, onlyId?: string) {
+    const dark = state.dark
+    const compact = this.compact()
+    for (const w of state.workers) {
+      if (onlyId && w.id !== onlyId) continue
+      const station = this.stations.get(w.id)
+      if (!station) continue
+      const state2 = this.workerStateOf(w)
       const lines: Line[] = [
         { text: w.id, bold: true, color: dark ? '#f1f3f5' : '#212529' },
         {
@@ -625,31 +922,75 @@ export class OfficeScene {
           size: 13,
         },
       ]
+      if (w.task) lines.push({ text: w.task, color: dark ? '#adb5bd' : '#495057', size: 12 })
       if (w.model && !compact) lines.push({ text: w.model, color: dark ? '#adb5bd' : '#495057', size: 12 })
-      station.setLabel(lines, dark)
-      station.setCards(compact ? [] : tasks, dark, this.pickables, this.labels)
+      const oldLabel = station.label
+      station.setLabel(
+        lines,
+        dark,
+        w.quota ? { fraction: w.quota.used / w.quota.max, color: '#6c6ce5', text: this.labels.quotaText(w.quota) } : undefined,
+      )
+      this.trackLabel(oldLabel, station.label, { kind: 'worker', id: w.id })
     }
+  }
 
+  private applyLeadAndProps(state: OfficeState) {
+    const dark = state.dark
+    if (!this.lead || !this.knowledge || !this.tool) return
     this.lead.setState(state.chatBusy ? 'busy' : 'idle', this.labels.leadTip)
-    this.lead.setLabel(
-      [
-        { text: this.labels.leadName, bold: true, color: dark ? '#f1f3f5' : '#212529' },
-        { text: state.chatBusy ? this.labels.answering : this.labels.waiting, color: hex((dark ? STATE_COLOR : STATE_TEXT_LIGHT)[state.chatBusy ? 'busy' : 'idle']), size: 13 },
-      ],
-      dark,
-    )
+    const leadLines: Line[] = [
+      { text: this.labels.leadName, bold: true, color: dark ? '#f1f3f5' : '#212529' },
+      { text: state.chatBusy ? this.labels.answering : this.labels.waiting, color: hex((dark ? STATE_COLOR : STATE_TEXT_LIGHT)[state.chatBusy ? 'busy' : 'idle']), size: 13 },
+    ]
+    if (state.leadTask) leadLines.push({ text: state.leadTask, color: dark ? '#adb5bd' : '#495057', size: 12 })
+    const oldLeadLabel = this.lead.label
+    this.lead.setLabel(leadLines, dark)
+    this.trackLabel(oldLeadLabel, this.lead.label, { kind: 'lead', id: 'lead' })
+
+    // The two stores carry a name label only — no info box, they hold no task or quota.
+    const oldKnowledgeLabel = this.knowledge.label
+    this.knowledge.setLabel([{ text: this.labels.knowledgeName, bold: true, color: dark ? '#f1f3f5' : '#212529' }], dark)
+    this.trackLabel(oldKnowledgeLabel, this.knowledge.label, { kind: 'knowledge', id: 'knowledge' })
+    const oldToolLabel = this.tool.label
+    this.tool.setLabel([{ text: this.labels.toolName, bold: true, color: dark ? '#f1f3f5' : '#212529' }], dark)
+    this.trackLabel(oldToolLabel, this.tool.label, { kind: 'tool', id: 'tool' })
+
+  }
+
+  private applyQueueBeams(state: OfficeState) {
+    const dark = state.dark
+    const waiting: TaskView[] = []
+    for (const task of state.tasks) {
+      if (!(task.worker && this.stations.has(task.worker))) waiting.push(task)
+    }
     this.updateQueue(waiting, dark)
-    this.updateRackLabel(state.gatewayUp, dark)
-    this.updateBeams([...byWorker.keys()])
-    this.sizeLabels()
-    if (relayout) this.fit()
+    // Star bridges: the lead desk to each of the other eight pedestals
+    // (five workers + knowledge + tool + queue). No bridge between the queue
+    // and a worker — the star is lead-centred.
+    this.updateBeams([
+      ...state.workers.filter((w) => this.stations.has(w.id)).map((w) => ({ id: w.id, pos: this.stations.get(w.id)!.group.position })),
+      { id: 'knowledge', pos: this.knowledgePos },
+      { id: 'tool', pos: this.toolPos },
+      { id: 'queue', pos: this.queuePos },
+    ])
+  }
+
+  /** A label sprite is clickable like its model: drop the old sprite, track the new one. */
+  private trackLabel(oldLabel: THREE.Sprite | null, newLabel: THREE.Sprite | null, pick: Pick) {
+    if (oldLabel) drop(this.pickables, oldLabel)
+    if (!newLabel) return
+    newLabel.userData.pick = pick
+    if (!this.pickables.includes(newLabel)) this.pickables.push(newLabel)
   }
 
   private updateQueue(waiting: TaskView[], dark: boolean) {
     const queueText = waiting.length ? this.labels.queueWaiting(waiting.length) : this.labels.queueEmpty
-    const key = JSON.stringify([waiting.map((t) => t.id), dark, this.labels.queueName, queueText])
+    const shown = waiting.slice(0, QUEUE_LIST_MAX)
+    const extra = waiting.length > shown.length ? this.labels.moreTasks(waiting.length - shown.length) : ''
+    const key = JSON.stringify([waiting.map((t) => t.id), dark, this.labels.queueName, queueText, extra])
     if (key === this.queueKey) return
     this.queueKey = key
+    this.shadowDirty = true
     for (const child of [...this.queue.children]) {
       if (child.userData.queueItem) {
         this.queue.remove(child)
@@ -657,40 +998,49 @@ export class OfficeScene {
         else if (child instanceof THREE.Mesh) (child.material as THREE.Material).dispose()
       }
     }
+    if (this.queueLabel) drop(this.pickables, this.queueLabel)
     const colors = [0xffe066, 0xffd43b, 0xfcc419]
     waiting.slice(0, 10).forEach((_, i) => {
       const paper = box(this.shared, 0.7, 0.1, 0.5, new THREE.MeshStandardMaterial({ color: colors[i % 3] }), this.shadows)
-      paper.position.set(Math.sin(i * 1.7) * 0.06, 0.08 + i * 0.11, Math.cos(i * 1.3) * 0.06)
+      paper.position.set(Math.sin(i * 1.7) * 0.06, 0.3 + i * 0.11, Math.cos(i * 1.3) * 0.06)
       paper.rotation.y = i * 0.35
       paper.userData.queueItem = true
       this.queue.add(paper)
     })
-    const label = makeLabel(
-      [
-        { text: this.labels.queueName, bold: true, color: dark ? '#f1f3f5' : '#212529' },
-        { text: queueText, color: dark ? '#adb5bd' : '#495057', size: 13 },
-      ],
-      { bg: dark ? 'rgba(24,26,32,0.86)' : 'rgba(255,255,255,0.9)', border: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)', dark },
-    )
+    const lines: Line[] = [
+      { text: this.labels.queueName, bold: true, color: dark ? '#f1f3f5' : '#212529' },
+      { text: queueText, color: dark ? '#adb5bd' : '#495057', size: 13 },
+    ]
+    for (const task of shown) lines.push({ text: task.goal || task.id, color: dark ? '#adb5bd' : '#495057', size: 12 })
+    if (extra) lines.push({ text: extra, color: '#868e96', size: 12 })
+    const label = makeLabel(lines, {
+      bg: dark ? 'rgba(24,26,32,0.86)' : 'rgba(255,255,255,0.9)',
+      border: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)',
+      dark,
+    })
     this.queueLabel = label
-    label.position.set(0, 0.25 + Math.min(waiting.length, 10) * 0.11, 0)
+    label.position.set(0, 0.47 + Math.min(waiting.length, 10) * 0.11, 0)
     label.center.set(0.5, -0.25)
     label.userData.queueItem = true
     this.queue.add(label)
+    this.trackLabel(null, label, { kind: 'queue', id: 'queue' })
   }
 
-  private updateBeams(workers: string[]) {
+  /** Star bridges from the lead desk to every other pedestal. The lines stay
+   *  put; their tokens only flow while a model request is in flight (see the
+   *  render loop), so a quiet office still costs no frames. */
+  private updateBeams(targets: { id: string; pos: THREE.Vector3 }[]) {
     for (const [id, beam] of this.beams) {
-      if (!workers.includes(id) || !this.stations.has(id)) {
+      if (!targets.some((t) => t.id === id)) {
         this.scene.remove(beam.line, beam.token)
         beam.line.geometry.dispose()
         this.beams.delete(id)
       }
     }
-    for (const id of workers) {
-      const to = this.stations.get(id)!.group.position.clone().setY(2.0)
+    for (const target of targets) {
+      const to = target.pos.clone().setY(2.0)
       const from = LEAD_POS.clone().setY(2.0)
-      const existing = this.beams.get(id)
+      const existing = this.beams.get(target.id)
       if (existing && existing.curve.v2.distanceTo(to) < 0.01) continue
       if (existing) {
         this.scene.remove(existing.line, existing.token)
@@ -701,16 +1051,19 @@ export class OfficeScene {
       const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(curve.getPoints(40)), this.beamMat)
       line.computeLineDistances()
       const token = new THREE.Mesh(this.tokenGeo, this.tokenMat)
+      token.visible = false
       this.scene.add(line, token)
-      this.beams.set(id, { line, token, curve, offset: Math.random() })
+      this.beams.set(target.id, { line, token, curve, offset: Math.random() })
     }
   }
 
-  /** A model request answered by a worker: a dot flies to its desk (from the lead desk for the chat). */
+  /** A model request answered by a worker: a dot flies to its desk from the
+   *  lead desk, which handed the task over. (The gateway has no pedestal, so
+   *  there is no rack left to fly from.) */
   pulse(worker: string, fromChat: boolean, ok: boolean) {
     const station = this.stations.get(worker)
     if (!station || this.packets.length > 40) return
-    const from = (fromChat ? LEAD_POS.clone() : this.rackPos.clone()).setY(fromChat ? 2.0 : 2.6)
+    const from = LEAD_POS.clone().setY(fromChat ? 2.0 : 2.6)
     const to = station.group.position.clone().setY(1.9)
     const mid = from.clone().add(to).multiplyScalar(0.5).setY(5)
     const meshObj = new THREE.Mesh(this.tokenGeo, ok ? this.packetOk : this.packetBad)
@@ -718,10 +1071,12 @@ export class OfficeScene {
     this.scene.add(meshObj)
     this.packets.push({ mesh: meshObj, curve: new THREE.QuadraticBezierCurve3(from, mid, to), start: performance.now(), duration: 1100 })
     this.trafficUntil = performance.now() + 1500
+    this.wake()
   }
 
   /** Point the camera at the whole office, labels included, from as close as it can, and centre it. */
   private fit() {
+    if (!this.lead || !this.knowledge || !this.tool) return
     type Spot = { p: THREE.Vector3; up: number; half: number } // world point, label pixels above it, half width
     const k = this.compact() ? 0.82 : 1
     const spots: Spot[] = []
@@ -741,10 +1096,12 @@ export class OfficeScene {
     }
     for (const s of [this.lead, ...this.stations.values()]) {
       floor(s.group.position, 1.3, 1.0)
-      labels(s.group.position.clone().add(new THREE.Vector3(0, LABEL_Y, -0.4)), [s.label, ...s.cards])
+      labels(s.group.position.clone().add(new THREE.Vector3(0, LABEL_Y, -0.4)), [s.label])
     }
-    floor(this.rackPos, 0.8, 0.7)
-    labels(this.rackPos.clone().setY(2.75), [this.rackLabel])
+    floor(this.knowledgePos, 1.0, 1.0)
+    labels(this.knowledgePos.clone().add(new THREE.Vector3(0, 2.6, 0)), [this.knowledge.label])
+    floor(this.toolPos, 1.0, 1.0)
+    labels(this.toolPos.clone().add(new THREE.Vector3(0, 2.6, 0)), [this.tool.label])
     floor(this.queuePos, 1.0, 1.0)
     if (this.queueLabel) {
       const lift = labelSize(this.queueLabel)[1] * 0.25
@@ -816,6 +1173,7 @@ export class OfficeScene {
     this.camera.updateProjectionMatrix()
     this.wasCompact = this.compact()
     this.dirty = true
+    this.wake()
     if (this.state && wasCompact !== this.wasCompact) this.update(this.state)
     if (first && this.layoutKey) this.fit()
     this.sizeLabels()
@@ -825,27 +1183,86 @@ export class OfficeScene {
     return (this.container.clientWidth || 800) < COMPACT_WIDTH
   }
 
+  /** Khởi động lại vòng lặp khi nó đang dừng (cảnh yên / tab vừa hiện lại). */
+  private wake = () => {
+    if (!this.raf && !document.hidden && this.inViewport) this.raf = requestAnimationFrame(this.loop)
+  }
+
+  private onVisibility = () => {
+    if (!document.hidden) this.wake()
+  }
+
   private loop = () => {
-    this.raf = requestAnimationFrame(this.loop)
-    if (document.hidden) return
+    this.raf = 0
+    // Tab ẩn hoặc canvas ngoài viewport: dừng hẳn vòng lặp (không vẽ, không
+    // tính chuyển động) cho tới khi visibilitychange / IntersectionObserver
+    // gọi wake() — văn phòng ngoài màn hình không tốn CPU/GPU.
+    if (document.hidden || !this.inViewport) return
+    // Chờ GPU hâm nóng xong mới vẽ canvas (hỏi fence không chặn mỗi khung).
+    if (!this.gpuReady) {
+      const gl = this.renderer.getContext() as WebGL2RenderingContext
+      const status = this.gpuFence ? gl.clientWaitSync(this.gpuFence, 0, 0) : gl.ALREADY_SIGNALED
+      if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
+        this.gpuReady = true
+        if (this.gpuFence) gl.deleteSync(this.gpuFence)
+        this.gpuFence = null
+        if (!this.renderer.domElement.parentElement) {
+          this.container.appendChild(this.renderer.domElement)
+          this.resize()
+        }
+      } else {
+        this.raf = requestAnimationFrame(this.loop)
+        return
+      }
+    }
     const now = performance.now()
-    if (now - this.last < 1000 / 45) return
+    if (now - this.last < 1000 / 30) {
+      this.raf = requestAnimationFrame(this.loop)
+      return
+    }
     this.last = now
+    // Dựng cảnh tăng dần: mỗi khung tối đa hai bước dựng rồi vẽ ngay — lần
+    // vẽ của khung đó chỉ còn raster phần vừa thêm (chương trình đã hâm
+    // nóng), main thread được nhả giữa các khung cho trang tiến triển.
+    if (this.buildSteps.length) {
+      this.buildSteps.shift()!()
+      if (this.buildSteps.length) this.buildSteps.shift()!()
+      this.dirty = true
+      if (!this.buildSteps.length) this.shadowDirty = true
+    }
     const t = (now - this.start) / 1000
     const turning = this.controls.update()
-    this.lead.animate(t, this.still)
+    this.lead?.animate(t, this.still)
     for (const s of this.stations.values()) s.animate(t, this.still)
     // Nothing happening and nothing changed: skip drawing, so an idle office costs no CPU or GPU.
+    // The star bridges are static lines; their tokens only flow while a request is in flight.
     const traffic = now < this.trafficUntil
     const live =
-      !this.still &&
-      (this.lead.moving || [...this.stations.values()].some((s) => s.moving) || this.beams.size > 0 || traffic || !this.gatewayUp)
-    if (!turning && !live && !this.packets.length && !this.dirty) return
+      !this.still && ((this.lead?.moving ?? false) || [...this.stations.values()].some((s) => s.moving) || traffic)
+    if (this.tokensShown && !traffic) {
+      // The last request finished: hide the tokens with one final frame,
+      // or they would stay frozen mid-bridge.
+      for (const beam of this.beams.values()) beam.token.visible = false
+      this.tokensShown = false
+      this.dirty = true
+    }
+    if (!turning && !live && !this.packets.length && !this.dirty && !this.buildSteps.length) return
+    // Chỉ chuyển động nền (robot bận/gói bay, camera đứng yên): vẽ 20fps là
+    // đủ mượt cho chuyển động chậm này và giảm 1/3 chi phí raster; camera
+    // đang quay hoặc cảnh vừa đổi thì vẽ ngay ở trần 30fps như trên.
+    if (live && !turning && !this.dirty && !this.buildSteps.length && now - this.lastRenderAt < 50) {
+      this.raf = requestAnimationFrame(this.loop)
+      return
+    }
     this.dirty = false
+    this.lastRenderAt = now
     for (const beam of this.beams.values()) {
+      beam.token.visible = traffic
+      if (!traffic) continue
       const k = (t * 0.45 + beam.offset) % 1
       beam.token.position.copy(beam.curve.getPoint(k))
     }
+    this.tokensShown = traffic
     this.packets = this.packets.filter((p) => {
       const k = (now - p.start) / p.duration
       if (k >= 1) {
@@ -855,16 +1272,21 @@ export class OfficeScene {
       p.mesh.position.copy(p.curve.getPoint(k))
       return true
     })
-    const busy = traffic
-    this.rackLeds.forEach((led, i) => {
-      led.emissive.setHex(this.gatewayUp ? 0x40c057 : 0xfa5252)
-      led.emissiveIntensity = !this.gatewayUp
-        ? (Math.sin(t * 4) > 0 ? 1.6 : 0.2)
-        : busy && !this.still
-          ? (Math.sin(t * 23 + i * 2.1) > 0.2 ? 1.8 : 0.25)
-          : 0.9
-    })
+    // Bóng: vẽ lại khi nội dung đổi; khi robot đang chuyển động thì mỗi 3
+    // khung một lần (bóng trễ 2 khung không nhìn thấy được, chi phí giảm 3×).
+    // Đang dựng cảnh thì hoãn bóng tới khung dựng cuối (shadowDirty giữ
+    // nguyên, vẽ một lần khi cảnh hoàn chỉnh).
+    this.frameCount++
+    if (!this.buildSteps.length && (this.shadowDirty || (live && this.frameCount % 4 === 0))) {
+      this.renderer.shadowMap.needsUpdate = true
+      this.shadowDirty = false
+    }
     this.renderer.render(this.scene, this.camera)
+    // Cảnh yên hẳn (không chuyển động, không gói bay, không bước dựng dở):
+    // dừng vòng lặp; update()/resize()/tương tác sẽ gọi wake() khi cần vẽ lại.
+    if (turning || live || this.packets.length || this.buildSteps.length || this.dirty) {
+      this.raf = requestAnimationFrame(this.loop)
+    }
   }
 
   private pickAt(event: PointerEvent): THREE.Object3D | null {
@@ -884,6 +1306,7 @@ export class OfficeScene {
 
   private onDown = (event: PointerEvent) => {
     this.down = { x: event.clientX, y: event.clientY }
+    this.wake()
   }
 
   private onUp = (event: PointerEvent) => {
@@ -910,13 +1333,21 @@ export class OfficeScene {
 
   dispose() {
     cancelAnimationFrame(this.raf)
+    if (this.gpuFence) {
+      (this.renderer.getContext() as WebGL2RenderingContext).deleteSync(this.gpuFence)
+      this.gpuFence = null
+    }
     this.observer.disconnect()
+    this.io?.disconnect()
+    document.removeEventListener('visibilitychange', this.onVisibility)
+    this.controls.removeEventListener('start', this.wake)
     this.controls.dispose()
     const canvas = this.renderer.domElement
     canvas.removeEventListener('pointermove', this.onMove)
     canvas.removeEventListener('pointerdown', this.onDown)
     canvas.removeEventListener('pointerup', this.onUp)
     canvas.removeEventListener('pointerleave', this.onLeave)
+    canvas.removeEventListener('wheel', this.wake)
     this.disposeTree(this.scene)
     for (const value of Object.values(this.shared)) value.dispose()
     this.beamMat.dispose()
@@ -925,6 +1356,10 @@ export class OfficeScene {
     this.packetOk.dispose()
     this.packetBad.dispose()
     this.renderer.dispose()
+    // Trả WebGL context ngay: dispose() không hủy context, phiên dài vào/
+    // ra trang 3D nhiều lần sẽ tích lũy context sống làm chậm dần mọi
+    // lần dựng cảnh sau (đo Việc 8).
+    this.renderer.forceContextLoss()
     canvas.remove()
     this.state = null
   }

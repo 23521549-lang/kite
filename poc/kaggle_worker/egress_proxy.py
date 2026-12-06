@@ -70,10 +70,43 @@ as DENY, without any upstream connection. Every request is logged, allowed or no
 """
 
 import argparse
+import ipaddress
 import json
 import socket
 import threading
 import time
+
+
+def _connect(host, port, timeout=30):
+    """Connect to ``host`` only if every address it resolves to is a public one.
+
+    The allowlist checks the name; DNS answers are attacker-influenced (a rebinding
+    answer could point an allowlisted name at the gateway, the host, or another
+    container). Resolve first, refuse any non-global address, then connect to the
+    validated address itself so the checked answer is the one used.
+    """
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"no address for {host}")
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        address = ipaddress.ip_address(sockaddr[0])
+        # The literal name "localhost" resolving to loopback is its definition, not
+        # rebinding (and inside the proxy container it reaches only the proxy itself).
+        if host == "localhost" and address.is_loopback:
+            continue
+        if not address.is_global:
+            raise OSError(f"{host} resolves to non-public address {sockaddr[0]}")
+    last_error = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+    raise last_error if last_error is not None else OSError(f"no address for {host}")
 
 
 def log_line(path, line):
@@ -142,7 +175,7 @@ def handle(conn, allowlist, log_path):
                 conn.sendall(b"HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n")
                 return
             try:
-                upstream = socket.create_connection((host, port), timeout=30)
+                upstream = _connect(host, port)
             except OSError:
                 conn.sendall(b"HTTP/1.1 502 Bad Gateway\\r\\nContent-Length: 0\\r\\n\\r\\n")
                 return
@@ -180,7 +213,7 @@ def handle(conn, allowlist, log_path):
             out.append(f"{key}: {value}")
         out.append("Connection: close")
         try:
-            upstream = socket.create_connection((host, port), timeout=30)
+            upstream = _connect(host, port)
         except OSError:
             conn.sendall(b"HTTP/1.1 502 Bad Gateway\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n")
             return

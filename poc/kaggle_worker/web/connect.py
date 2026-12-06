@@ -8,6 +8,14 @@ scan fails closed until worker (a)'s evaluation registers a skill-scanner adapte
 
 Nothing secret ever leaves here: a remote MCP's Authorization token is sealed into
 its own file with ``write_secret`` and only a ``has_auth`` flag reaches the browser.
+
+Tương thích với ConnectStore (đợt tích hợp WAVE 2): router mở rộng
+(``connect_api.py``) đọc/ghi qua ``connect_store.ConnectStore`` và chỉ giữ
+``tools.json`` làm gương đọc-tương-thích. Router này vẫn đọc ``tools.json``
+(inventory — nay gộp cả platform tự thêm mà gương giữ trong đó) và các route
+ghi cũ vẫn ghi thẳng ``tools.json`` (store nhận lại ở request sau); riêng
+route xóa cũng xóa luôn row trong store để gương không hồi sinh mục đã xóa.
+Chuyển hẳn các route ghi cũ sang store là đề xuất riêng, chưa làm ở đây.
 """
 
 from __future__ import annotations
@@ -23,12 +31,106 @@ from .workers import read_secret, write_secret
 
 COLLECTIONS = ("mcp", "skills")
 
+
+def _require_https_url(url: object) -> str:
+    """An https URL with a host and no embedded credentials (remote MCP).
+
+    The stored URL is shown on the card and used for probing, so a
+    credential baked into it would be stored and echoed; the token
+    belongs in the sealed auth_secret file instead."""
+    if not isinstance(url, str) or not url.strip():
+        raise HTTPException(400, "remote MCP phải dùng https://")
+    cleaned = url.strip()
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise HTTPException(400, "địa chỉ remote MCP không hợp lệ")
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(cleaned)
+        _ = parts.port
+    except ValueError:
+        raise HTTPException(400, "địa chỉ remote MCP không hợp lệ") from None
+    if parts.scheme != "https":
+        raise HTTPException(400, "remote MCP phải dùng https://")
+    if parts.username or parts.password or "@" in parts.netloc:
+        raise HTTPException(
+            400, "địa chỉ remote MCP không được nhúng credential (dùng auth_secret riêng)")
+    if not parts.hostname:
+        raise HTTPException(400, "địa chỉ remote MCP không hợp lệ")
+    return cleaned
+
 PLATFORM_CATALOGUE = [
     {"id": "github", "name": "GitHub", "kind": "platform"},
     {"id": "ntfy", "name": "ntfy", "kind": "platform"},
     {"id": "drive", "name": "Google Drive", "kind": "platform"},
     {"id": "docs", "name": "Google Docs", "kind": "platform"},
 ]
+
+def _resolve_source_dir(path: str, state_dir: Path, *, label: str) -> str:
+    """Chuẩn hóa một path thư mục nguồn đã khai (chuỗi không rỗng) và trả
+    dạng tuyệt đối được lưu.
+
+    Path tương đối được quy về tuyệt đối theo state dir của Kite (nơi
+    config sống) thay vì cwd của tiến trình server; dạng đã chuẩn hóa
+    (gộp ``.``/``..``) là dạng được lưu; thư mục hệ thống bị chặn theo
+    luật dùng chung của engine (``engine.system_source_path``: gốc hệ
+    thống + thư mục con của chúng, symlink/``..`` giải quyết trước khi
+    so, ``/usr/local`` là ngoại lệ) — cùng luật tầng quét và store áp
+    cho registry sửa tay; còn lại phải là thư mục thật. ``label`` là
+    danh xưng của thứ được khai trong thông điệp lỗi (``mã nguồn MCP``
+    / ``skill``). Mọi vi phạm là 400 rõ ràng ngay lúc thêm/sửa, không để
+    tới lúc quét mới lộ.
+    """
+    candidate = engine.source_candidate(path, state_dir)
+    try:
+        is_dir = candidate.is_dir()
+    except (OSError, ValueError):
+        is_dir = False
+    if not is_dir:
+        raise HTTPException(400, f"đường dẫn {label} không phải thư mục: {path!r}")
+    # Symlink trỏ vào thư mục hệ thống (vd link -> /etc, kể cả chuỗi
+    # symlink và mẹo /proc/self/root/...) chỉ lộ ở dạng resolve — luật
+    # của engine giải quyết symlink trước khi so.
+    if engine.system_source_path(path, state_dir):
+        raise HTTPException(
+            400, f"đường dẫn {label} là thư mục hệ thống: {str(candidate)!r} "
+                 f"— khai thư mục chứa {label}")
+    return str(candidate)
+
+
+def _clean_mcp_source_path(config: dict, state_dir: Path) -> None:
+    """Chuẩn hóa + kiểm ``config["path"]`` của MCP local/source tại chỗ.
+
+    Không khai path (vắng mặt/None/rỗng) thì giữ nguyên trạng thái không
+    khai — quét sẽ fail ``source-missing`` sau. Đã khai thì áp luật của
+    :func:`_resolve_source_dir`. Dùng chung cho route thêm (router này)
+    và route sửa (``connect_api.py``).
+    """
+    path = config.get("path")
+    if path is None:
+        return
+    if not isinstance(path, str):
+        raise HTTPException(400, f"đường dẫn mã nguồn MCP không phải thư mục: {path!r}")
+    path = path.strip()
+    if not path:
+        config.pop("path", None)
+        return
+    config["path"] = _resolve_source_dir(path, state_dir, label="mã nguồn MCP")
+
+
+def _clean_skill_source_path(path: str, state_dir: Path) -> str:
+    """Chuẩn hóa + kiểm path thư mục của skill, trả dạng tuyệt đối được lưu.
+
+    Khác MCP ở chỗ skill bắt buộc khai path: rỗng là 400 ngay. Còn lại
+    cùng luật với path mã nguồn MCP (:func:`_resolve_source_dir`): tương
+    đối quy về tuyệt đối theo state dir, thư mục hệ thống bị chặn, phải
+    là thư mục thật. Dùng cho route thêm (router này) và route sửa
+    (``connect_api.py``).
+    """
+    cleaned = path.strip()
+    if not cleaned:
+        raise HTTPException(400, f"đường dẫn skill không phải thư mục: {path!r}")
+    return _resolve_source_dir(cleaned, state_dir, label="skill")
 
 
 class McpCreateIn(BaseModel):
@@ -54,8 +156,10 @@ def build_router(ctx, auth) -> APIRouter:
     def load():
         return engine.load_registry(ctx.state_dir)
 
-    def save(registry: dict) -> None:
-        engine.save_registry(ctx.state_dir, registry)
+    # Mọi ghi registry đi qua chu trình đọc-sửa-ghi có khóa của engine
+    # (``update_registry``): load -> sửa -> save dưới một khóa chung với
+    # ``scan_tool`` và gương của ConnectStore, nên một lần quét dài hay
+    # một request khác không ghi đè mất thay đổi của nhau (F-E1).
 
     def get_tool(collection: str, tool_id: str) -> tuple[dict, dict]:
         registry = load()
@@ -65,7 +169,7 @@ def build_router(ctx, auth) -> APIRouter:
         return registry, tool
 
     def public_list(collection: str) -> list[dict]:
-        return [engine.public_tool(t) for t in load().get(collection, [])]
+        return [engine.public_tool(t, ctx.state_dir) for t in load().get(collection, [])]
 
     # ---------------------------------------------------------------- inventory
     @router.get("/inventory")
@@ -76,10 +180,20 @@ def build_router(ctx, auth) -> APIRouter:
         for entry in PLATFORM_CATALOGUE:
             item = dict(entry)
             stored = next((p for p in registry.get("platforms", [])
-                           if p.get("id") == entry["id"]), None)
+                           if isinstance(p, dict) and p.get("id") == entry["id"]), None)
             if stored:
                 item.update({k: v for k, v in stored.items() if k != "id"})
             item["status"] = item.get("status") or _platform_status(ctx, entry["id"])
+            platforms.append(item)
+        # Platform tự thêm (router mở rộng ghi qua ConnectStore, gương giữ
+        # trong tools.json): gộp vào inventory để FE khỏi phải gộp hai nguồn.
+        # Không bao giờ lộ key: mục registry không có has_api_key/api_key.
+        catalogue_ids = {e["id"] for e in PLATFORM_CATALOGUE}
+        for stored in registry.get("platforms", []):
+            if not isinstance(stored, dict) or stored.get("id") in catalogue_ids:
+                continue
+            item = dict(stored)
+            item["status"] = item.get("status") or "not_configured"
             platforms.append(item)
         return {"mcp": public_list("mcp"), "skills": public_list("skills"),
                 "platforms": platforms}
@@ -95,12 +209,31 @@ def build_router(ctx, auth) -> APIRouter:
         name, kind, config = body.name.strip(), body.kind, dict(body.config)
         if not name:
             raise HTTPException(400, "cần tên cho MCP")
+        if kind in ("package", "remote"):
+            # Chuẩn hóa path lạc: ``path`` chỉ có nghĩa với MCP
+            # local/source (thư mục mã nguồn trên server để quét);
+            # package/remote không quét path nên path gửi kèm (form có
+            # thể gửi path cũ khi đổi kind) bị bỏ qua thay vì lưu rác
+            # đường dẫn hệ thống và lọt vào fingerprint gây quét lại oan.
+            config.pop("path", None)
         if kind in ("local", "source"):
             command = config.get("command")
-            if not command or not all(isinstance(p, str) and p for p in command):
+            if (not isinstance(command, list) or not command
+                    or not all(isinstance(p, str) and p for p in command)):
                 raise HTTPException(400, "MCP local cần config.command là danh sách lệnh")
+            # F2: path mã nguồn trên server là tùy chọn (không khai thì quét
+            # fail source-missing), nhưng đã khai thì phải là thư mục thật,
+            # không phải thư mục hệ thống, và được lưu dạng tuyệt đối —
+            # cùng luật với form skill ở dưới. Chuỗi rỗng = không khai.
+            _clean_mcp_source_path(config, ctx.state_dir)
         elif kind == "package":
             ecosystem = config.get("ecosystem", "npm")
+            if isinstance(ecosystem, str):
+                ecosystem = ecosystem.strip().lower()
+            # Store the normalized ecosystem explicitly (npm|pypi) so a
+            # PyPI (uvx) item reads back as PyPI instead of depending on
+            # the "npm" default at every later read.
+            config["ecosystem"] = ecosystem
             # The UI form never asks for a registry (limit 2: official only) —
             # a missing one defaults to the official registry of the ecosystem
             # instead of failing. An explicitly different registry still fails
@@ -113,34 +246,36 @@ def build_router(ctx, auth) -> APIRouter:
                                          config.get("package", ""), config.get("version", ""),
                                          registry)
         elif kind == "remote":
-            url = config.get("url", "")
-            if not isinstance(url, str) or not url.startswith("https://"):
-                raise HTTPException(400, "remote MCP phải dùng https://")
+            config["url"] = _require_https_url(config.get("url", ""))
         else:
             raise HTTPException(400, f"kind MCP không hỗ trợ: {kind!r}")
+        # Secret-named config keys are never stored in plain config (the
+        # token lives in its sealed file); strip them at the door.
+        config = engine.strip_secret_keys(config)
         tool_id = engine.new_tool_id()
         tool = {"id": tool_id, "kind": kind, "name": name, "enabled": False,
                 "config": config, "lock": None, "last_scan": None}
+        if body.auth_secret and not body.auth_secret.strip():
+            raise HTTPException(
+                400, "auth_secret trống — bỏ trống hẳn hoặc nhập token thật")
         if body.auth_secret:
             if kind != "remote":
                 raise HTTPException(400, "auth_secret chỉ dùng cho remote MCP")
             write_secret(engine.secret_path(ctx.state_dir, tool_id), body.auth_secret,
                          sealer=ctx.sealer)
             tool["has_auth"] = True
-        registry = load()
-        registry["mcp"].append(tool)
-        save(registry)
+        engine.update_registry(ctx.state_dir,
+                               lambda registry: registry["mcp"].append(tool))
         audit(session, "connect.mcp.create", tool_id, {"kind": kind, "name": name})
-        return engine.public_tool(tool)
+        return engine.public_tool(tool, ctx.state_dir)
 
     @router.post("/skills")
     async def add_skill(body: SkillCreateIn, request: Request):
         session = auth(request)
-        name, path = body.name.strip(), body.path.strip()
+        name = body.name.strip()
         if not name:
             raise HTTPException(400, "cần tên cho skill")
-        if not path or not Path(path).is_dir():
-            raise HTTPException(400, f"skill path không phải thư mục: {path!r}")
+        path = _clean_skill_source_path(body.path, ctx.state_dir)
         tool = {"id": engine.new_tool_id(), "kind": "skill", "name": name, "enabled": False,
                 "config": {"path": path,
                            # Default: the evaluated pair gate (skillshield+argus).
@@ -149,11 +284,10 @@ def build_router(ctx, auth) -> APIRouter:
                            "scanner": body.scanner or engine.DEFAULT_SKILL_SCANNER},
                 "lock": None,
                 "last_scan": None}
-        registry = load()
-        registry["skills"].append(tool)
-        save(registry)
+        engine.update_registry(ctx.state_dir,
+                               lambda registry: registry["skills"].append(tool))
         audit(session, "connect.skill.create", tool["id"], {"name": name})
-        return engine.public_tool(tool)
+        return engine.public_tool(tool, ctx.state_dir)
 
     # ---------------------------------------------------------------- scan / test / enable / delete
     # One implementation serves both families; the frontend uses the same flow for
@@ -186,7 +320,11 @@ def build_router(ctx, auth) -> APIRouter:
             _registry, tool = get_tool(collection, tool_id)
             try:
                 tools = await asyncio.to_thread(_probe_tools, ctx, tool)
-            except engine.McpClientError as exc:
+            except engine.ConnectError as exc:
+                # McpClientError là con của ConnectError; probe package còn
+                # hỏng ở tầng metadata/tải gói (ConnectError, vd mạng/
+                # registry không tới được) — trả ok:false có lý do thay vì
+                # để lỗi thoát thành 500 trần.
                 audit(session, f"connect.{singular}.test", tool_id, {"ok": False})
                 return {"ok": False, "error": str(exc)}
             audit(session, f"connect.{singular}.test", tool_id, {"ok": True})
@@ -195,30 +333,90 @@ def build_router(ctx, auth) -> APIRouter:
         @router.post(f"/{collection}/{{tool_id}}/enable")
         async def enable(tool_id: str, request: Request):
             session = auth(request)
-            registry, tool = get_tool(collection, tool_id)
-            ok, reason = await asyncio.to_thread(engine.can_enable, tool)
+            _registry, tool = get_tool(collection, tool_id)
+            # Cổng Bật chạy trên ảnh chụp (kiểm lock package có thể chạm
+            # mạng nên chạy ở thread riêng, không giữ khóa registry).
+            # Trước khi ghi, chu trình có khóa nạp lại mục tươi và kiểm
+            # lại các dấu rẻ: mục bị sửa/quét lại/xóa trong lúc kiểm thì
+            # từ chối thay vì bật trên mã chưa được kiểm.
+            checked_fingerprint = engine.config_fingerprint(tool)
+            checked_lock = tool.get("lock")
+            ok, reason = await asyncio.to_thread(
+                engine.can_enable, tool, state_dir=ctx.state_dir)
             if not ok:
                 raise HTTPException(400, f"không bật được: {reason}")
-            tool["enabled"] = True
-            save(registry)
+
+            def apply_enable(registry: dict) -> dict:
+                current = engine.find_tool(registry, collection, tool_id)
+                if current is None:
+                    raise HTTPException(404, f"không có tool {tool_id}")
+                last = current.get("last_scan")
+                if (engine.config_fingerprint(current) != checked_fingerprint
+                        or current.get("lock") != checked_lock
+                        or not isinstance(last, dict) or last.get("verdict") != "pass"
+                        or engine.code_hash_stale(current, ctx.state_dir)):
+                    raise HTTPException(
+                        400, "không bật được: mã đã đổi sau lần quét gần nhất "
+                             "(lệnh chạy/địa chỉ/phiên bản/mã nguồn) — quét lại rồi mới bật")
+                current["enabled"] = True
+                return engine.public_tool(current, ctx.state_dir)
+
+            enabled_tool = engine.update_registry(ctx.state_dir, apply_enable)
             audit(session, f"connect.{singular}.enable", tool_id, {})
-            return engine.public_tool(tool)
+            return enabled_tool
 
         @router.post(f"/{collection}/{{tool_id}}/disable")
         async def disable(tool_id: str, request: Request):
             session = auth(request)
-            registry, tool = get_tool(collection, tool_id)
-            tool["enabled"] = False
-            save(registry)
+            get_tool(collection, tool_id)
+
+            def apply_disable(registry: dict) -> dict:
+                current = engine.find_tool(registry, collection, tool_id)
+                if current is None:
+                    raise HTTPException(404, f"không có tool {tool_id}")
+                current["enabled"] = False
+                return engine.public_tool(current, ctx.state_dir)
+
+            disabled_tool = engine.update_registry(ctx.state_dir, apply_disable)
             audit(session, f"connect.{singular}.disable", tool_id, {})
-            return engine.public_tool(tool)
+            return disabled_tool
 
         @router.delete(f"/{collection}/{{tool_id}}")
         async def delete(tool_id: str, request: Request):
             session = auth(request)
-            registry, tool = get_tool(collection, tool_id)
-            registry[collection] = [t for t in registry[collection] if t["id"] != tool_id]
-            save(registry)
+            get_tool(collection, tool_id)
+            # Xóa row store TRƯỚC, rồi xóa mục registry, cả hai trong cùng
+            # khóa registry mà ``sync_to_registry`` cầm khi ghi gương:
+            # gương không thể chen vào giữa hai bước để hồi sinh mục vừa
+            # xóa từ row store còn sót (thứ tự cũ xóa registry trước mở
+            # đúng cửa sổ đó).
+            with engine.registry_lock(ctx.state_dir):
+                # Đồng bộ store (best-effort, không phá route xóa cũ):
+                # router mở rộng ghi gương từ store, nên row store còn
+                # sót sẽ hồi sinh mục vừa xóa ở lần ghi gương sau. Lỗi ở
+                # đây không chặn response xóa.
+                try:
+                    from .connect_store import ConnectStore
+
+                    _store = ConnectStore(ctx.state_dir)
+                    try:
+                        if collection == "mcp":
+                            _store.delete_mcp(tool_id)
+                        else:
+                            _store.delete_skill(tool_id)
+                    finally:
+                        _store.close()
+                except Exception:
+                    pass
+
+                def apply_delete(registry: dict) -> None:
+                    if engine.find_tool(registry, collection, tool_id) is None:
+                        raise HTTPException(404, f"không có tool {tool_id}")
+                    registry[collection] = [
+                        t for t in registry[collection]
+                        if not (isinstance(t, dict) and t.get("id") == tool_id)]
+
+                engine.update_registry(ctx.state_dir, apply_delete)
             secret = engine.secret_path(ctx.state_dir, tool_id)
             try:
                 secret.unlink()
@@ -249,17 +447,32 @@ def _platform_status(ctx, platform_id: str) -> str:
 def _probe_tools(ctx, tool: dict) -> list[dict]:
     """The connection check: local/source over stdio, remote over HTTP, package
     inside the scan container (download verified first, offline, scripts off)."""
-    config = tool.get("config", {}) or {}
+    raw_config = tool.get("config", {})
+    config = raw_config if isinstance(raw_config, dict) else {}
     kind = tool.get("kind")
     if kind in ("local", "source"):
-        return engine.list_tools_stdio(list(config["command"]))
+        command = config.get("command")
+        if (not isinstance(command, list) or not command
+                or not all(isinstance(p, str) and p for p in command)):
+            raise engine.McpClientError(
+                "MCP local không khai config.command là danh sách lệnh hợp lệ")
+        return engine.list_tools_stdio(list(command))
     if kind == "remote":
+        url = config.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise engine.McpClientError("remote MCP phải dùng https://")
         headers = {}
         secret_file = engine.secret_path(ctx.state_dir, tool["id"])
         if secret_file.exists():
-            headers["Authorization"] = ("Bearer " + read_secret(secret_file,
-                                                               sealer=ctx.sealer))
-        return engine.list_tools_remote(config["url"], headers)
+            try:
+                token = read_secret(secret_file, sealer=ctx.sealer)
+            except Exception as exc:
+                # A corrupt sealed token is a probe failure the owner can
+                # fix by re-entering it — ok:false, never a 500.
+                raise engine.McpClientError(
+                    "không đọc được token remote đã niêm phong — nhập lại auth_secret") from exc
+            headers["Authorization"] = "Bearer " + token
+        return engine.list_tools_remote(url, headers)
     if kind == "package":
         return _probe_package_tools(ctx, tool, config)
     if kind == "skill":
@@ -272,6 +485,10 @@ def _probe_package_tools(ctx, tool: dict, config: dict) -> list[dict]:
 
     ecosystem = config.get("ecosystem", "npm")
     name, version = config.get("package", ""), config.get("version", "")
+    engine.validate_package_spec(
+        ecosystem, name, version,
+        config.get("registry") or (engine.OFFICIAL_NPM_REGISTRY if ecosystem == "npm"
+                                   else engine.OFFICIAL_PYPI_REGISTRY))
     if ecosystem == "npm":
         meta = engine.npm_package_metadata(name, version)
         data = engine.download_package_file(meta["tarball_url"],
@@ -285,8 +502,7 @@ def _probe_package_tools(ctx, tool: dict, config: dict) -> list[dict]:
                     else "package.tar.gz")
     import tempfile
 
-    server_command = config.get("server_command") or engine.default_server_command(
-        ecosystem, name, version)
+    server_command = engine.package_runtime_command(config)
     with tempfile.TemporaryDirectory(prefix="kite-pkg-") as pkg_dir:
         (Path(pkg_dir) / filename).write_bytes(data)
         return engine.list_tools_in_container(

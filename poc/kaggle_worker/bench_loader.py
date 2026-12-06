@@ -89,7 +89,18 @@ def discover_tasks(root: Path | str) -> list[TaskLoadResult]:
     seen_ids: dict[str, Path] = {}
     if not root.is_dir():
         return results
-    for task_dir in sorted(p for p in root.iterdir() if p.is_dir() and (p / "task.yaml").is_file()):
+    try:
+        entries = list(root.iterdir())
+    except OSError as exc:
+        # An unreadable bench root is one structured load failure, never
+        # a bare OSError: callers listing tasks (the bench page, the run
+        # gates) must report it as a broken bench, not crash with a 500.
+        return [TaskLoadResult(
+            task_dir=root, task=None,
+            errors=(ValidationError(
+                "bench-tasks", "unreadable",
+                f"không liệt kê được thư mục bài bench {root}: {exc}"),))]
+    for task_dir in sorted(p for p in entries if p.is_dir() and (p / "task.yaml").is_file()):
         result = load_task_dir(task_dir)
         if result.task is not None:
             first = seen_ids.setdefault(result.task.id, task_dir)
@@ -101,6 +112,29 @@ def discover_tasks(root: Path | str) -> list[TaskLoadResult]:
                         f"id {result.task.id!r} đã có ở {first} (id phải duy nhất trong một tập bài)"),))
         results.append(result)
     return results
+
+
+def broken_task_dirs(root: Path | str) -> list[Path]:
+    """Task folders that lost their ``task.yaml``: immediate subdirectories
+    holding a task's ``files/`` or ``tests/`` but no ``task.yaml`` file.
+
+    ``discover_tasks`` cannot see them (a folder without ``task.yaml`` is
+    not a task), so without this check a run would silently measure
+    fewer tasks than the bench root holds. A stray directory with
+    neither ``files/`` nor ``tests/`` is not a broken task and is not
+    reported. The run gates refuse on these, naming the folders.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []  # discover_tasks reports the unreadable root itself
+    return sorted(
+        p for p in entries
+        if p.is_dir() and not (p / "task.yaml").is_file()
+        and ((p / "files").is_dir() or (p / "tests").is_dir()))
 
 
 def read_dir_files(dir_path: Path | str) -> dict[str, str]:

@@ -115,6 +115,33 @@ def test_broken_install_says_what_to_run(tmp_path):
     assert "✗ gateway" in text and "→ sudo systemctl status kite-gateway" in text and "KGAT" not in text
 
 
+def test_missing_systemd_units_are_skipped_not_failed(tmp_path):
+    """V6-7: máy chạy Kite bằng tiến trình trực tiếp (không cài unit
+    systemd) thì is-active trả "inactive" cho unit không tồn tại — doctor
+    phải skip kèm lý do, không báo FAIL mâu thuẫn với kiểm tra gateway
+    vừa đạt (deploy fresh trên VM: gateway khỏe, doctor đỏ oan). Unit đã
+    cài mà inactive vẫn FAIL (test_broken_install_says_what_to_run)."""
+    raw, path = config_for(tmp_path)
+    status = {"workers": [{"worker_id": "kaggle-han", "alive": True, "loaded_model": "qwen3.6", "busy": False}],
+              "queued_jobs": 0}
+    fake, _calls = probes(gateway=status)
+    base_run = fake.run
+
+    def run(command, timeout):
+        if command[0] == "systemctl" and "show" in command:
+            return 0, "not-found\n"
+        if command[0] == "systemctl":
+            return 3, "inactive\n"
+        return base_run(command, timeout)
+
+    fake.run = run
+    named = by_name(run_checks(validate_config(raw), path, fake))
+    assert named["dịch vụ kite-gateway"].status == "skip"
+    assert "không có unit systemd" in named["dịch vụ kite-gateway"].detail
+    assert named["dịch vụ kite-workflow-worker"].status == "skip"
+    assert named["gateway"].status == "ok"
+
+
 def test_worker_states_from_autostart(tmp_path):
     raw, path = config_for(tmp_path, launch=True)
     status = {"workers": [{"worker_id": "kaggle-han", "alive": False,

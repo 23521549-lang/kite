@@ -96,8 +96,8 @@ def test_missing_task_yaml_is_structured_error_not_exception(tmp_path):
 
 
 def test_invalid_task_names_the_field(tmp_path):
-    data = valid_data()
-    del data["par_seconds"]  # axes khai Tốc độ mà thiếu par_seconds
+    data = valid_data(axes=["Tốc độ", "Coding"])  # trục chính Tốc độ (v2)
+    del data["par_seconds"]  # trục chính Tốc độ mà thiếu par_seconds
     task_dir = write_task(tmp_path, "t1-speed", data)
     result = bl.load_task_dir(task_dir)
     assert not result.ok

@@ -55,11 +55,17 @@ class FakeDocker:
         self.repro_fail = repro_fail
 
     def kind(self, cmd: list[str]) -> str:
+        if cmd[1:2] == ["network"]:
+            return "network"
         return value_after(cmd, "--name").split("-")[1]          # kite-<kind>-<task>
 
     def __call__(self, cmd, *, timeout=None):
         cmd = list(cmd)
         self.calls.append(cmd)
+        if cmd[1:3] == ["network", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, "true 172.19.0.1\n", "")
+        if cmd[1:3] == ["network", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "net-id\n", "")
         if cmd[:2] == ["docker", "kill"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         workspace = Path(value_after(cmd, "-v").rsplit(":/work", 1)[0])
@@ -102,6 +108,10 @@ class FakeDocker:
 
     def call(self, kind: str) -> list[str]:
         return next(c for c in self.calls if c[:2] != ["docker", "kill"] and self.kind(c) == kind)
+
+    def kinds(self) -> list[str]:
+        """Container step kinds in order (the network ensure call is not a step)."""
+        return [self.kind(c) for c in self.calls if self.kind(c) != "network"]
 
 
 def run_task(tmp_path: Path, fake: FakeDocker, task_id: str, settings=SETTINGS, **kwargs):
@@ -152,14 +162,15 @@ def test_setup_runs_first_with_network_and_its_files_stay_out_of_the_patch(tmp_p
     fake = FakeDocker()
     _repo, run = run_task(tmp_path, fake, "t5", settings=replace(SETTINGS, setup_network="bridge"),
                           setup_command="pip install -r requirements.txt")
-    kinds = [fake.kind(c) for c in fake.calls]
+    kinds = [fake.kind(c) for c in fake.calls if fake.kind(c) != "network"]
     assert kinds == ["setup", "agent", "test", "review"]
     setup, agent, test = fake.call("setup"), fake.call("agent"), fake.call("test")
     assert value_after(setup, "--network") == "bridge"
     assert value_after(agent, "--network") == "kite-sandbox-net" and value_after(test, "--network") == "none"
     deps = str((tmp_path / "state" / "t5" / "deps").resolve()) + ":/deps"
-    for call in (setup, agent, test):
-        assert deps in call and "PIP_USER=1" in call and "PYTHONUSERBASE=/deps/python" in call
+    assert deps in setup and "PIP_USER=1" in setup and "PYTHONUSERBASE=/deps/python" in setup
+    for call in (agent, test):          # only setup writes /deps; agent and tests get it read-only
+        assert deps + ":ro" in call and "PIP_USER=1" in call and "PYTHONUSERBASE=/deps/python" in call
     assert setup[-3:] == ["sh", "-c", "pip install -r requirements.txt"]
     assert run.setup_exit_code == 0 and run.patch_base != run.base_head and run.verified
     assert run.changed_files == ["calc.py"]                           # setup artefact excluded
@@ -169,7 +180,7 @@ def test_setup_runs_first_with_network_and_its_files_stay_out_of_the_patch(tmp_p
 def test_failed_setup_stops_before_the_agent_uses_any_gpu(tmp_path):
     fake = FakeDocker(setup_returncode=1)
     _repo, run = run_task(tmp_path, fake, "t6", setup_command="pip install nope")
-    assert [fake.kind(c) for c in fake.calls] == ["setup"]
+    assert fake.kinds() == ["setup"]
     assert run.agent_status == "skipped" and not run.verified
     assert json.loads((tmp_path / "state" / "t6" / "result.json").read_text())["setup_exit_code"] == 1
 
@@ -181,7 +192,8 @@ def test_failing_tests_are_reported_and_not_verified(tmp_path):
     assert "1 failed" in run.test_output_tail
     # Every fix round was used: agent, fix1, fix2, each followed by a test run.
     kinds = [fake.kind(c) for c in fake.calls if c[:2] != ["docker", "kill"]]
-    assert kinds == ["agent", "test", "fix1", "test", "fix2", "test"] and run.fix_rounds_used == 2
+    assert [k for k in kinds if k != "network"] == ["agent", "test", "fix1", "test", "fix2", "test"] \
+        and run.fix_rounds_used == 2
 
 
 def test_failing_tests_go_back_to_the_agent_until_they_pass(tmp_path):
@@ -204,7 +216,7 @@ def test_no_fix_rounds_when_disabled_or_when_the_agent_failed(tmp_path):
     sbx.run_task(replace(SETTINGS, fix_rounds=0), repo=make_repo(tmp_path / "a"), goal="Sửa average",
                  model="qwen3.6", models=["qwen3.6"], state_dir=tmp_path / "state", task_id="t10",
                  runner=fake, log=lambda _m: None)
-    assert [fake.kind(c) for c in fake.calls] == ["agent", "test"]
+    assert fake.kinds() == ["agent", "test"]
     timeout = FakeDocker(agent_timeout=True, test_returncode=1)
     run = sbx.run_task(SETTINGS, repo=make_repo(tmp_path / "b"), goal="Sửa average", model="qwen3.6",
                        models=["qwen3.6"], state_dir=tmp_path / "state", task_id="t11", runner=timeout,
@@ -215,7 +227,7 @@ def test_no_fix_rounds_when_disabled_or_when_the_agent_failed(tmp_path):
 def test_self_review_runs_only_after_tests_pass_and_unchanged_needs_no_retest(tmp_path):
     fake = FakeDocker()
     _repo, run = run_task(tmp_path, fake, "t13")
-    assert [fake.kind(c) for c in fake.calls] == ["agent", "test", "review"] and run.review == "unchanged"
+    assert fake.kinds() == ["agent", "test", "review"] and run.review == "unchanged"
     prompt = fake.call("review")[-1]
     assert "RÀ SOÁT" in prompt and "Sửa average" in prompt and "python -m pytest -q" in prompt
     assert value_after(fake.call("review"), "--network") == "kite-sandbox-net"
@@ -228,9 +240,10 @@ def test_self_review_runs_only_after_tests_pass_and_unchanged_needs_no_retest(tm
 def test_self_review_changes_are_kept_when_tests_still_pass(tmp_path):
     fake = FakeDocker(review="improve")
     _repo, run = run_task(tmp_path, fake, "t15")
-    # The review added test_edge.py: it runs first (quick), then the full suite.
-    assert [fake.kind(c) for c in fake.calls] == ["agent", "test", "review", "quick", "test"]
-    assert run.review == "kept" and run.verified and (run.quick_test_runs, run.full_test_runs) == (1, 2)
+    # The review added test_edge.py: it runs first (quick), then the full suite, then
+    # the pristine verification re-run without the added test file.
+    assert fake.kinds() == ["agent", "test", "review", "quick", "test", "test"]
+    assert run.review == "kept" and run.verified and (run.quick_test_runs, run.full_test_runs) == (1, 3)
     assert sorted(run.changed_files) == ["calc.py", "test_edge.py"]
     assert "else 0.0" in Path(run.patch_path).read_text()
 
@@ -257,7 +270,7 @@ def test_self_review_off_for_non_coding_tasks_and_when_disabled(tmp_path):
     run = sbx.run_task(replace(SETTINGS, self_review=False), repo=make_repo(tmp_path / "b"), goal="Sửa average",
                        model="qwen3.6", models=["qwen3.6"], state_dir=tmp_path / "state", task_id="t18",
                        runner=off, log=lambda _m: None)
-    assert "review" not in [fake.kind(c) for c in fake.calls] + [off.kind(c) for c in off.calls]
+    assert "review" not in fake.kinds() + [off.kind(c) for c in off.calls]
     assert run.review == "skipped"
 
 
@@ -569,7 +582,7 @@ def test_a_failing_quick_run_goes_straight_to_the_next_fix_round(tmp_path):
     fake = FakeDocker(test_returncodes=[1], quick_returncodes=[1, 0])
     run = sbx.run_task(SETTINGS, repo=repo, goal="Sửa average", model="qwen3.6", models=["qwen3.6"],
                        state_dir=tmp_path / "state", task_id="q1", runner=fake, log=lambda _m: None)
-    assert [fake.kind(c) for c in fake.calls] == ["agent", "test", "fix1", "quick", "fix2", "quick", "test", "review"]
+    assert fake.kinds() == ["agent", "test", "fix1", "quick", "fix2", "quick", "test", "review"]
     assert run.verified and (run.quick_test_runs, run.full_test_runs, run.fix_rounds_used) == (2, 2, 2)
     fix2 = [c for c in fake.calls if fake.kind(c) == "fix2"][0][-1]
     assert "`python -m pytest -q test_calc.py::test_empty` (không mạng)" in fix2       # what failed, and how
@@ -615,7 +628,7 @@ def test_a_stuck_agent_is_stopped_and_the_next_round_is_told_why(tmp_path):
     fake = Looping(test_returncodes=[0])
     (tmp_path / "b").mkdir()
     _, run = run_task(tmp_path / "b", fake, "stuck2")
-    assert run.agent_status == "stuck" and run.verified and "review" in [fake.kind(c) for c in fake.calls]
+    assert run.agent_status == "stuck" and run.verified and "review" in fake.kinds()
 
 
 def test_streaming_runner_stops_a_looping_process_right_away(tmp_path):
@@ -683,7 +696,7 @@ def test_a_failing_check_goes_back_to_the_agent_like_a_failing_test(tmp_path):
     logs: list[str] = []
     run = sbx.run_task(SETTINGS, repo=repo, goal="Sửa average", model="qwen3.6", models=["qwen3.6"],
                        state_dir=tmp_path / "state", task_id="c1", runner=fake, log=logs.append)
-    assert [fake.kind(c) for c in fake.calls] == ["agent", "test", "check", "fix1", "test", "check", "review"]
+    assert fake.kinds() == ["agent", "test", "check", "fix1", "test", "check", "review"]
     assert run.verified and run.check_exit_code == 0 and run.check_runs == 2 and run.fix_rounds_used == 1
     assert fake.call("check")[-1] == "ruff check --select F82 calc.py"            # only the changed file
     assert value_after(fake.call("check"), "--network") == "none"
@@ -702,7 +715,7 @@ def test_a_failing_check_goes_back_to_the_agent_like_a_failing_test(tmp_path):
                        models=["qwen3.6"], state_dir=tmp_path / "state", task_id="c2", runner=fake,
                        log=lambda _m: None)
     assert not run.verified and run.check_exit_code == 1 and run.fix_rounds_used == 2
-    assert "review" not in [fake.kind(c) for c in fake.calls]
+    assert "review" not in fake.kinds()
     assert "F821" in run.check_output_tail and run.to_dict()["verified"] is False
 
 
@@ -711,7 +724,7 @@ def test_a_review_that_breaks_the_check_is_rolled_back(tmp_path):
     logs: list[str] = []
     run = sbx.run_task(SETTINGS, repo=checked_repo(tmp_path), goal="Sửa average", model="qwen3.6", models=["qwen3.6"],
                        state_dir=tmp_path / "state", task_id="c4", runner=fake, log=logs.append)
-    assert [fake.kind(c) for c in fake.calls][-4:] == ["review", "quick", "test", "check"]   # it added a test
+    assert fake.kinds()[-4:] == ["review", "quick", "test", "check"]   # it added a test
     assert run.review == "reverted" and run.verified and run.check_exit_code == 0
     assert "else 0.0" not in (tmp_path / "state" / "c4" / "result.patch").read_text()
     assert any("kiểm tra 1): trả lại bản trước" in line for line in logs)
@@ -722,7 +735,7 @@ def test_a_check_tool_that_is_not_installed_is_not_the_agents_job(tmp_path):
     logs: list[str] = []
     run = sbx.run_task(SETTINGS, repo=checked_repo(tmp_path), goal="Sửa average", model="qwen3.6", models=["qwen3.6"],
                        state_dir=tmp_path / "state", task_id="c3", runner=fake, log=logs.append)
-    assert [fake.kind(c) for c in fake.calls] == ["agent", "test", "check"]
+    assert fake.kinds() == ["agent", "test", "check"]
     assert not run.verified and run.check_exit_code == 127 and run.fix_rounds_used == 0
     assert any("setup đã cài công cụ đó chưa" in line for line in logs)
 
@@ -738,7 +751,7 @@ def test_a_syntax_error_outside_the_tests_is_caught_without_a_check(tmp_path):
 
     fake = Broken()
     _, run = run_task(tmp_path, fake, "s1")
-    assert [fake.kind(c) for c in fake.calls][:3] == ["agent", "test", "fix1"]
+    assert fake.kinds()[:3] == ["agent", "test", "fix1"]
     assert "`python -m py_compile cli.py`" in fake.call("fix1")[-1] and "SyntaxError" in fake.call("fix1")[-1]
     assert run.check_exit_code == 1 and not run.verified          # the fake fix rounds never repair cli.py
     assert (tmp_path / "state" / "s1" / "test.log").read_text().count("===== syntax after") == 3
@@ -1008,7 +1021,7 @@ def test_the_fast_path_fixes_a_task_with_one_model_call_and_skips_the_agent(tmp_
     prompts = ask.prompts
     # The reproduction test fails on the old code, then the fix passes it and the whole suite:
     # no agent session, no review session.
-    assert [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test"]
+    assert fake.kinds() == ["repro", "quick", "test", "test"]   # last: pristine verification re-run
     assert fake.call("repro")[-1] == "python -m pytest -q test_kite_repro.py"
     assert fake.call("quick")[-1] == "python -m pytest -q test_kite_repro.py"
     assert run.verified and run.fast_path == "passed" and run.repro == "reproduced" and run.agent_status == "ok"
@@ -1080,7 +1093,7 @@ def test_the_one_call_review_can_correct_a_fast_fix_but_never_break_it(tmp_path)
               "    return sum(xs) / len(xs) if xs else 0.0\n>>>>>>> REPLACE\n")
     fake = FakeDocker()
     _, run = run_task(tmp_path, fake, "r1", asker=answers(REPRO, FIX, better))
-    assert [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test", "quick", "test"]
+    assert fake.kinds() == ["repro", "quick", "test", "quick", "test", "test"]   # last: pristine verification
     assert run.review == "kept" and run.verified
     assert "else 0.0" in (tmp_path / "state" / "r1" / "result.patch").read_text()
     # The correction breaks the tests: the fast fix as it was is kept.
@@ -1093,7 +1106,7 @@ def test_the_one_call_review_can_correct_a_fast_fix_but_never_break_it(tmp_path)
     fake = FakeDocker()
     _, run = run_task(tmp_path / "c", fake, "r3",
                       asker=answers(REPRO, FIX, "calc.py\n<<<<<<< SEARCH\nnope\n=======\nx\n>>>>>>> REPLACE"))
-    assert run.review == "failed" and run.verified and [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test"]
+    assert run.review == "failed" and run.verified and fake.kinds() == ["repro", "quick", "test", "test"]
     from dataclasses import replace
     (tmp_path / "d").mkdir()
     fake = FakeDocker()
@@ -1101,7 +1114,7 @@ def test_the_one_call_review_can_correct_a_fast_fix_but_never_break_it(tmp_path)
     run = sbx.run_task(replace(SETTINGS, fast_review=False), repo=repo, goal="Sửa average", model="qwen3.6",
                        models=["qwen3.6"], state_dir=tmp_path / "d" / "state", task_id="r4", runner=fake,
                        log=lambda _m: None, asker=answers(REPRO, FIX))
-    assert run.review_mode == "agent" and [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test", "review"]
+    assert run.review_mode == "agent" and fake.kinds() == ["repro", "quick", "test", "review", "test"]
 
 
 def test_a_fast_fix_that_passed_gets_the_one_call_review_even_without_a_reproduction(tmp_path):
@@ -1110,13 +1123,13 @@ def test_a_fast_fix_that_passed_gets_the_one_call_review_even_without_a_reproduc
     fake = FakeDocker(repro_returncodes=[0])
     _, run = run_task(tmp_path, fake, "p1", asker=answers(REPRO, FIX, "ỔN"))
     assert (run.fast_path, run.repro, run.review_mode) == ("passed", "not_reproduced", "one_call") and run.verified
-    assert [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test"]
+    assert fake.kinds() == ["repro", "quick", "test", "test"]   # last: pristine verification
     # No test written at all (the model answered something else): the same.
     (tmp_path / "b").mkdir()
     fake = FakeDocker()
     _, run = run_task(tmp_path / "b", fake, "p2", asker=answers("Không viết được.", FIX, "ỔN"))
     assert (run.fast_path, run.repro, run.review_mode) == ("passed", "none", "one_call")
-    assert [fake.kind(c) for c in fake.calls] == ["test"]
+    assert fake.kinds() == ["test"]
 
 
 def test_a_reproduction_test_broken_by_its_setup_is_no_evidence_and_never_shown_to_the_agent(tmp_path):
@@ -1127,7 +1140,7 @@ def test_a_reproduction_test_broken_by_its_setup_is_no_evidence_and_never_shown_
     _, run = run_task(tmp_path, fake, "b1", asker=answers(REPRO, FIX, "ỔN"))
     assert (run.fast_path, run.repro, run.review_mode) == ("passed", "broken", "one_call") and run.verified
     # Not written back with the fix: only the fix is checked, then the one-call review reads it.
-    assert [fake.kind(c) for c in fake.calls] == ["repro", "test"]
+    assert fake.kinds() == ["repro", "test"]
     assert "test_kite_repro.py" not in run.changed_files
     # The fix fails the tests: the agent gets the fix and the failure, not the broken test.
     (tmp_path / "b").mkdir()
@@ -1170,7 +1183,7 @@ def test_a_fix_that_disagrees_with_the_reproduction_test_goes_to_the_agent(tmp_p
                        model="qwen3.6", models=["qwen3.6"], state_dir=tmp_path / "state", task_id="d1", runner=fake,
                        log=logs.append, asker=answers(REPRO, FIX))
     assert run.fast_path == "repro_failed" and run.repro == "reproduced" and run.verified
-    assert [fake.kind(c) for c in fake.calls][:4] == ["repro", "quick", "agent", "test"]
+    assert fake.kinds()[:4] == ["repro", "quick", "agent", "test"]
     agent = fake.call("agent")[-1]
     assert "test tái hiện lỗi trên bản sửa" in agent and "test_empty_list_gives_zero" in agent
     assert "yêu cầu gốc mới là chuẩn" in agent and "if xs else 0" in agent          # both the test and the fix
@@ -1224,7 +1237,7 @@ def test_a_fix_the_repository_accepts_but_the_reproduction_partly_disputes_stays
                        log=logs.append, asker=ask)
     # The repository's tests ran without the reproduction test (and passed), then no retry: the agent,
     # then the one-call review of its small patch.
-    assert [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test", "agent", "quick", "test"]
+    assert fake.kinds() == ["repro", "quick", "test", "agent", "quick", "test", "test"]   # last: pristine verification
     assert run.fast_path == "repro_disputed" and run.fast_attempts == 1 and len(ask.prompts) == 3
     assert "Đây là bước RÀ SOÁT cuối" in ask.prompts[-1]
     agent = fake.call("agent")[-1]
@@ -1287,7 +1300,7 @@ def test_a_fix_that_passes_the_reproduction_but_breaks_an_old_test_stays_for_the
     run = sbx.run_task(SETTINGS, repo=repo, goal="Sửa average trong calc.py cho list rỗng", model="qwen3.6",
                        models=["qwen3.6"], state_dir=tmp_path / "state", task_id="o1", runner=fake,
                        log=logs.append, asker=ask)
-    assert [fake.kind(c) for c in fake.calls] == ["repro", "quick", "test", "agent", "quick", "test"]
+    assert fake.kinds() == ["repro", "quick", "test", "agent", "quick", "test", "test"]   # last: pristine verification
     assert run.fast_path == "old_tests_failed" and run.fast_attempts == 1 and run.verified
     agent = fake.call("agent")[-1]
     assert "GIỮ nó trong /work" in agent and "test CÓ SẴN của repo lỗi: test_calc.py::test_empty" in agent
@@ -1322,7 +1335,7 @@ def test_a_fast_fix_that_fails_the_tests_is_dropped_and_the_agent_is_told(tmp_pa
     prompts = []
     _, run = run_task(tmp_path, fake, "f2", replace(SETTINGS, fast_retries=1),
                       asker=lambda prompt: prompts.append(prompt) or FIX)
-    assert [fake.kind(c) for c in fake.calls][:4] == ["test", "test", "agent", "test"]
+    assert fake.kinds()[:4] == ["test", "test", "agent", "test"]
     assert run.fast_path == "tests_failed" and run.fast_attempts == 2 and run.verified and run.fix_rounds_used == 0
     assert "LẦN THỬ TRƯỚC CỦA KITE CHƯA ĐẠT" in prompts[-2] and "ZeroDivisionError" in prompts[-2]
     assert "LẦN THỬ TRƯỚC" not in prompts[-3]
@@ -1344,7 +1357,7 @@ def test_a_second_candidate_told_why_the_first_failed_can_still_spare_the_agent(
     _, run = run_task(tmp_path, fake, "f3", replace(SETTINGS, fast_retries=1),
                       asker=lambda prompt: prompts.append(prompt) or FIX)
     assert run.fast_path == "passed" and run.fast_attempts == 2 and run.verified
-    assert [fake.kind(c) for c in fake.calls] == ["test", "test"]     # passed: the one-call review, no agent
+    assert fake.kinds() == ["test", "test"]     # passed: the one-call review, no agent
     assert "LẦN THỬ TRƯỚC CỦA KITE CHƯA ĐẠT" in prompts[-2] and "RÀ SOÁT cuối" in prompts[-1]
 
 
@@ -1359,7 +1372,7 @@ def test_a_retry_after_a_failed_reproduction_never_shows_the_test(tmp_path):
     retry = ask.prompts[2]
     assert "kiểm tra độc lập Kite viết từ yêu cầu vẫn lỗi" in retry and "if xs else 0" in retry   # the tried diff
     assert "test_empty_list_gives_zero" not in retry and "assert 1 == 0" not in retry          # never the test
-    assert [fake.kind(c) for c in fake.calls][:4] == ["repro", "quick", "quick", "agent"]
+    assert fake.kinds()[:4] == ["repro", "quick", "quick", "agent"]
 
 
 def test_best_of_n_checks_a_second_workers_candidate_when_the_first_fails(tmp_path):
@@ -1424,7 +1437,7 @@ def test_the_fast_path_steps_aside_when_it_cannot_help(tmp_path):
         (tmp_path / task_id).mkdir()
         fake = FakeDocker()
         _, run = run_task(tmp_path / task_id, fake, task_id, asker=lambda prompt, a=answer: a)
-        assert run.fast_path == status and fake.kind(fake.calls[0]) == "agent" and run.verified
+        assert run.fast_path == status and fake.kinds()[0] == "agent" and run.verified
         assert ("không áp được" in fake.call("agent")[-1]) == (status == "not_applied")
 
     def down(prompt):
@@ -1446,7 +1459,7 @@ def test_the_fast_path_steps_aside_when_it_cannot_help(tmp_path):
     (tmp_path / "f5").mkdir()
     fake = FakeDocker()
     _, run = run_task(tmp_path / "f5", fake, "f5", asker=down)
-    assert run.fast_path == "error" and run.verified and fake.kind(fake.calls[0]) == "agent"
+    assert run.fast_path == "error" and run.verified and fake.kinds()[0] == "agent"
     from dataclasses import replace
     (tmp_path / "f6").mkdir()
     fake = FakeDocker()

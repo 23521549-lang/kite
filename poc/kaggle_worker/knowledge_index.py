@@ -78,6 +78,8 @@ def _connect(state_dir: Path) -> sqlite3.Connection:
     path = Path(state_dir) / INDEX_NAME
     if not path.exists():                          # the documents are 0600: so is their text in the index
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+    elif path.stat().st_mode & 0o077:
+        os.chmod(path, 0o600)  # a loose index file (copied in by hand) is tightened on use
     conn = sqlite3.connect(path, timeout=30)
     _fts(conn, f"""
         CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(doc_id UNINDEXED, part UNINDEXED, body,
@@ -103,7 +105,11 @@ def _sync(conn: sqlite3.Connection, state_dir: Path) -> None:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
                 if not isinstance(meta, dict):
                     raise ValueError("meta.json is not an object")
-                text = markdown.read_text(encoding="utf-8", errors="replace")
+                # Strict UTF-8: a converted.md that does not decode (binary
+                # dropped in by hand) raises UnicodeDecodeError (a
+                # ValueError) and is skipped below — dropped from the index
+                # instead of indexed as replacement-char garbage.
+                text = markdown.read_text(encoding="utf-8")
         except (OSError, ValueError):
             continue                                # half-written or broken: not a document (list_documents)
         found.add(folder.name)

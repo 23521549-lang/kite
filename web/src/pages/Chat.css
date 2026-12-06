@@ -1,0 +1,1199 @@
+/* Chat page only (imported by Chat.tsx). Dark Kite style: background
+   #070709, panel #17171d, accent #6c6ce5, Be Vietnam Pro + JetBrains Mono
+   with system fallbacks (the fonts are not bundled in this repo yet).
+   Scrollbars are hidden everywhere on this page by design. */
+.chat-page {
+  --chat-bg: #070709;
+  --chat-panel: #17171d;
+  --chat-panel-2: #1d1d25;
+  --chat-border: #26262f;
+  --chat-accent: #6c6ce5;
+  --chat-text-dim: #9a9aa8;
+  display: flex;
+  /* Chat bỏ AppShell nên không có header 52px: lấp đầy viewport (gap 3.4). */
+  height: 100dvh;
+  background: var(--chat-bg);
+  color: var(--mantine-color-text);
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  overflow: hidden;
+}
+.chat-page .mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* No visible scrollbars on this page. */
+.chat-page * {
+  scrollbar-width: none;
+}
+.chat-page *::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* --- left panel ------------------------------------------------------ */
+/* Panel Chat dùng đúng markup sidebar cấp App (.kite-sidebar, app.css) +
+   cùng khóa xổ/thu (kite-nav-collapsed), nên bề rộng theo hai token panel
+   chung — xổ 232px / thu 64px — như mọi trang; phần thu gọn (ẩn nhãn,
+   xếp dọc hàng thương hiệu, khối user căn giữa) do app.css lo. Chat.css
+   nạp sau app.css nên bề rộng phải khai lại tại đây bằng selector dài
+   hơn: rule rail cũ (.chat-rail { width: …collapsed }) cùng specificity
+   với .kite-sidebar sẽ thắng theo thứ tự nạp và kẹp panel xổ ở 64px.
+   Class chat-rail vẫn giữ trên <aside> cho test e2e đo bề rộng panel.
+   Chiều cao 100dvh khớp .chat-page (app.css dùng 100vh cho shell cuộn
+   trang; trang Chat không cuộn trang). */
+.chat-page .kite-sidebar {
+  width: var(--kite-panel-w-expanded);
+  flex: 0 0 var(--kite-panel-w-expanded);
+  height: 100dvh;
+}
+.chat-page.kite-shell-collapsed .kite-sidebar {
+  width: var(--kite-panel-w-collapsed);
+  flex: 0 0 var(--kite-panel-w-collapsed);
+}
+
+/* --- history column -------------------------------------------------- */
+.chat-history {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--chat-panel);
+  border-right: 1px solid var(--chat-border);
+  min-width: 0;
+}
+.chat-history-head {
+  padding: 10px;
+  flex: none;
+}
+/* Nút "+ Phiên mới" theo demo (.btn-new-sess): nền #1d1d25, viền, bo 8px,
+   full-width (gap 3.5). Không dùng Mantine Button (nền indigo đặc). */
+.chat-new-session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: #1d1d25;
+  border: 1px solid #2a2a34;
+  color: #f2f2f5;
+  border-radius: 8px;
+  padding: 9px 12px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  min-height: 40px;
+  text-align: left;
+  cursor: pointer;
+}
+.chat-new-session:hover:not(:disabled) {
+  border-color: var(--chat-accent);
+  background: #26264a;
+}
+/* Chat chưa sẵn sàng: nút Phiên mới khóa, lý do hiện ngay dưới nút
+   (SessionList) — nút mờ đi và không còn hiệu ứng hover mời bấm. */
+.chat-new-session:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.chat-history-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 8px 12px;
+}
+/* Tiêu đề nhóm có ⌄ ở phải (gap 3.5, theo .grp-head trong demo). */
+.chat-history-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--chat-text-dim);
+  padding: 10px 8px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-history-group span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-history-group svg {
+  margin-left: auto;
+  flex: none;
+}
+.chat-history-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.chat-history-row:hover {
+  background: var(--chat-panel-2);
+}
+.chat-history-row.active {
+  /* Demo: phiên đang chọn nền #26264a (gap 3.5). */
+  background: #26264a;
+}
+/* Nút mở phiên trong hàng lịch sử: giữ nguyên vẻ khối chữ cũ (tiêu đề +
+   thời gian), chỉ là nút bấm thật để Tab/Enter/Space mở được phiên. */
+.chat-history-open {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* --- drag resizers --------------------------------------------------- */
+.chat-resizer {
+  flex: none;
+  width: 5px;
+  margin: 0 -2px;
+  cursor: col-resize;
+  z-index: 5;
+  touch-action: none;
+  background: transparent;
+}
+.chat-resizer:hover,
+.chat-resizer.dragging {
+  background: var(--chat-accent);
+  opacity: 0.6;
+}
+
+/* --- centre column --------------------------------------------------- */
+.chat-centre {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.chat-head {
+  flex: none;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--chat-border);
+}
+.chat-head h1 {
+  font-size: 16.5px;
+  font-weight: 800;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Badge env viết thường như demo (chip "shop-api", D3): Mantine Badge mặc
+   định uppercase — tắt tại đây, không sửa theme chung. */
+.chat-head .mantine-Badge-root {
+  text-transform: none;
+}
+/* Chip "Ngữ cảnh session · N token" theo demo (.btn-ctx, gap 3.6):
+   nền #1d1d25, viền #34345e, chữ #c9c9ff, có chữ + số token. */
+.chat-ctx-chip {
+  margin-left: auto;
+  background: #1d1d25;
+  border: 1px solid #34345e;
+  color: #c9c9ff;
+  border-radius: 8px;
+  padding: 8px 13px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  min-height: 38px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.chat-ctx-chip:hover {
+  background: #26264a;
+  color: #fff;
+}
+.chat-head-line2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--chat-text-dim);
+  min-height: 18px;
+}
+.chat-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: #3fb97c;
+}
+.chat-dot.busy {
+  background: #e0a63e;
+}
+.chat-dot.off {
+  background: #6d6d7c;
+}
+.chat-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+}
+/* Vùng tin nhắn full-width theo demo (.chat-msgs: padding 20px 22px, gap 14px)
+   — bỏ khung 768px căn giữa (gap 3.7). */
+.chat-scroll-inner {
+  padding: 20px 22px;
+  width: 100%;
+}
+/* --- not-ready empty state -------------------------------------------- */
+/* Chat chưa sẵn sàng (chưa có worker / máy chủ chat chưa nối / chưa tải
+   được trạng thái): cột giữa giữ khung demo — logo Kite + thông báo gọn
+   ở giữa, composer khóa ở đáy (NotReadyChat). Vùng trống lấp đầy chiều
+   cao còn lại để composer luôn dính đáy; nội dung dài hơn khung thì cuộn
+   trong vùng này, không đẩy composer ra khỏi màn hình. */
+.chat-notready {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* Căn giữa an toàn: margin auto hai đầu thay cho justify-content:center
+     (center + overflow cắt mất phần trên không cuộn tới được — mobile
+     390px mất logo, nút bị đẩy khỏi khung, Pha 2). Vừa khung thì vẫn
+     giữa; dài hơn khung thì cuộn được từ đầu. */
+  justify-content: flex-start;
+}
+.chat-notready > :first-child {
+  margin-top: auto;
+}
+.chat-notready > :last-child {
+  margin-bottom: auto;
+}
+/* Logo dùng chung (.kite-brand-mark) mặc định 37px cho panel; ở khung
+   trống chưa sẵn sàng hiện 72px như khung demo. */
+.chat-notready .kite-brand-mark {
+  width: 72px;
+  height: 72px;
+  flex: none;
+}
+.chat-notready-text {
+  max-width: 540px;
+  line-height: 1.6;
+}
+/* Đang tải /api/chat/info: skeleton lấp vùng tin nhắn để composer khóa
+   vẫn dính đáy như khung chưa sẵn sàng (ChatInfoSkeleton, V1-9b). */
+.chat-loading-centre {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 22px;
+}
+
+/* --- skeletons + waiting states (Điểm 6: không vòng quay) ------------ */
+/* Shimmer thuần CSS trên các thanh mờ hình dạng nội dung thật; tắt hẳn
+   chuyển động khi người dùng chọn giảm chuyển động. */
+.chat-skel {
+  display: block;
+  border-radius: 6px;
+  background: linear-gradient(100deg, #20202a 40%, #2c2c3a 50%, #20202a 60%);
+  background-size: 200% 100%;
+  animation: chat-shimmer 1.5s ease-in-out infinite;
+}
+@keyframes chat-shimmer {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
+}
+/* Cột lịch sử: tiêu đề nhóm + hàng phiên (tiêu đề + thời gian). */
+.chat-history-skeleton {
+  padding: 2px 8px 12px;
+}
+.chat-skel-group {
+  width: 38%;
+  height: 11px;
+  margin: 12px 8px 6px;
+}
+.chat-skel-row {
+  padding: 7px 8px;
+}
+.chat-skel-row-title {
+  height: 12px;
+  margin-bottom: 6px;
+}
+.chat-skel-row-meta {
+  width: 34%;
+  height: 9px;
+}
+/* Vùng tin nhắn: bong bóng agent/user đúng hình dạng bong bóng thật. */
+.chat-msg-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.chat-skel-bubble {
+  align-self: flex-start;
+  background: #1d1d25;
+  border: 1px solid #26262f;
+  border-radius: 12px 12px 12px 4px;
+  padding: 12px 14px;
+  width: 62%;
+  max-width: 78%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chat-skel-bubble.user {
+  align-self: flex-end;
+  background: rgba(108, 108, 229, 0.16);
+  border-color: rgba(108, 108, 229, 0.3);
+  border-radius: 12px 12px 4px 12px;
+  width: 45%;
+}
+.chat-skel-bubble .chat-skel {
+  height: 11px;
+  background: linear-gradient(100deg, #26262f 40%, #34343f 50%, #26262f 60%);
+  background-size: 200% 100%;
+}
+
+/* Modal ngữ cảnh: 3 tầng skeleton. */
+.chat-skel-ctx-head {
+  height: 13px;
+  margin-bottom: 10px;
+}
+.chat-skel-ctx-bar {
+  height: 8px;
+  border-radius: 999px;
+  margin-bottom: 10px;
+}
+.chat-skel-ctx-line {
+  height: 10px;
+  margin-bottom: 6px;
+}
+/* Agent đang làm / đang viết: bong bóng với 3 chấm nảy nhẹ. */
+.chat-typing {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.chat-typing-dots {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+}
+.chat-typing-dots span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9a9aa8;
+  animation: chat-dot-pulse 1.2s ease-in-out infinite;
+}
+.chat-typing-dots span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.chat-typing-dots span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+@keyframes chat-dot-pulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+/* Tool đang chạy: chấm đặc nhịp nhẹ thay vòng quay. */
+.chat-tool-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin: 3px;
+  border-radius: 50%;
+  background: var(--chat-accent);
+  animation: chat-dot-pulse 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-skel,
+  .chat-skel-bubble .chat-skel,
+  .chat-typing-dots span,
+  .chat-tool-dot {
+    animation: none;
+  }
+}
+
+/* Bong bóng user #6c6ce5. Ghi đè app.css (.bubble-user nền indigo-9 #364fc7)
+   TẠI ĐÂY (Chat.css), không sửa app.css (gap 3.7). Selector dài hơn để thắng
+   cả luật light-scheme trong app.css. */
+.chat-page .chat-scroll-inner .bubble-user {
+  background: #6c6ce5;
+  color: #fff;
+  border-radius: 12px 12px 4px 12px;
+  padding: 11px 14px;
+  font-size: 14.5px;
+  line-height: 1.6;
+  max-width: 78%;
+}
+/* Bong bóng agent #1d1d25 (gap 3.7, P0-6): chỉ bọc phần text; tool card,
+   reasoning fold giữ nguyên ngoài bong bóng. */
+.chat-bubble-agent {
+  align-self: flex-start;
+  background: #1d1d25;
+  border: 1px solid #26262f;
+  border-radius: 12px 12px 12px 4px;
+  padding: 11px 14px;
+  font-size: 14.5px;
+  line-height: 1.6;
+  max-width: 78%;
+  color: #f2f2f5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chat-bubble-agent .md {
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+
+/* --- composer -------------------------------------------------------- */
+/* Ô soạn theo demo (.chat-composer2 + .composer-box, gap 3.8): MỘT khung bo
+   tròn lớn chứa nút "+", textarea và nút gửi; footer 3 chip nằm DƯỚI ô soạn. */
+.chat-composer {
+  flex: none;
+  border-top: 1px solid var(--chat-border);
+  padding: 14px 16px 12px;
+  background: var(--chat-bg);
+}
+.chat-composer-inner {
+  width: 100%;
+}
+/* Lý do khóa composer khi chat chưa sẵn sàng: một dòng gọn ngay trên ô
+   soạn (khóa + chữ). Placeholder giữ nguyên chữ demo, không lặp lý do. */
+.chat-composer-reason {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--chat-text-dim);
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+.chat-composer-reason svg {
+  flex: none;
+}
+.chat-composer-box {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  background: #101016;
+  border: 1px solid #2e2e3a;
+  border-radius: 12px;
+  padding: 8px;
+}
+.chat-composer-box:focus-within {
+  border-color: var(--chat-accent);
+  box-shadow: 0 0 0 3px rgba(108, 108, 229, 0.22);
+}
+.chat-composer-box .mantine-Textarea-root {
+  flex: 1;
+  min-width: 0;
+}
+.chat-composer-box .mantine-Textarea-input {
+  background: transparent;
+  border: 0;
+  color: #f2f2f5;
+  font-size: 14.5px;
+  padding: 8px 4px;
+  min-height: 38px;
+}
+.chat-composer-box .mantine-Textarea-input:focus {
+  border-color: transparent;
+  box-shadow: none;
+  outline: none;
+}
+.chat-composer-box .mantine-Textarea-input::placeholder {
+  color: #6d6d7c;
+}
+.chat-composer-box .mantine-Textarea-input:disabled {
+  background: transparent;
+}
+.chat-comp-plus {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: #9a9aa8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+}
+.chat-comp-plus:hover:not(:disabled) {
+  background: #1d1d25;
+  color: #fff;
+}
+.chat-comp-plus:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+/* Composer khóa (chưa sẵn sàng): khung soạn mờ viền, không vòng focus —
+   textarea disabled không nhận focus nên :focus-within không kích hoạt. */
+.chat-composer-box:has(textarea:disabled) {
+  border-color: #23232c;
+}
+/* Nút gửi ↑ trong khung: nền accent, 36×36, bo 8px (demo .comp-send). */
+.chat-composer-box .mantine-ActionIcon-root.chat-comp-send {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 0;
+  background: var(--chat-accent);
+  color: #fff;
+}
+.chat-composer-box .mantine-ActionIcon-root.chat-comp-send:hover {
+  background: #5555d6;
+}
+.chat-composer-box .mantine-ActionIcon-root.chat-comp-send:disabled {
+  opacity: 0.45;
+  background: var(--chat-accent);
+}
+/* Footer dưới ô soạn (demo .quick-row + .qchip, gap 3.8): chip trong suốt,
+   không viền, chữ #dcdce6; hover nền #1d1d25. */
+.chat-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.chat-chips-spacer {
+  flex: 1;
+}
+.chat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #dcdce6;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  min-height: 34px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.chat-chip:hover {
+  background: #1d1d25;
+}
+.chat-chip svg {
+  color: #9a9aa8;
+  flex: none;
+}
+.chat-chip .chat-chip-muted {
+  color: #9a9aa8;
+}
+.chat-chip:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.chat-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-env-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--mantine-color-text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+}
+.chat-env-row:hover {
+  background: var(--chat-panel-2);
+}
+.chat-env-row.disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.chat-env-row .chat-env-path {
+  display: block;
+  font-size: 11px;
+  color: var(--chat-text-dim);
+  font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-env-row .chat-env-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- right rail ------------------------------------------------------ */
+.chat-right-strip {
+  flex: none;
+  width: 46px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  background: var(--chat-panel);
+  border-left: 1px solid var(--chat-border);
+}
+.chat-strip-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--chat-text-dim);
+  cursor: pointer;
+}
+.chat-strip-btn:hover {
+  background: var(--chat-panel-2);
+  color: var(--mantine-color-text);
+}
+.chat-strip-count {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--chat-accent);
+  color: #fff;
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
+}
+.chat-right {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--chat-panel);
+  border-left: 1px solid var(--chat-border);
+  min-width: 0;
+}
+/* Hàng tiêu đề "Kế hoạch & Báo cáo" + × (demo .cs-head, D5); tab pill nằm
+   dưới, theo demo .cs-tabs (nền #101016, viền #2a2a34, margin 12px 12px 0). */
+.chat-right-head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+}
+.chat-right-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--chat-border);
+}
+.chat-right-title {
+  font-weight: 800;
+  font-size: 13.5px;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-pill-tabs {
+  display: flex;
+  min-width: 0;
+  background: #101016;
+  border: 1px solid #2a2a34;
+  border-radius: 999px;
+  padding: 4px;
+  margin: 12px 12px 0;
+}
+.chat-pill-tab {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chat-text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 4px;
+  min-height: 38px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-pill-tab svg {
+  flex: none;
+}
+/* Số đếm trong tab (demo .cs-cnt, D6): vòng pill, chữ #c9c9ff. */
+.chat-pill-count {
+  color: #c9c9ff;
+  background: rgba(108, 108, 229, 0.16);
+  border: 1px solid #34345e;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+.chat-pill-tab.active .chat-pill-count {
+  color: #fff;
+  border-color: #4a4a6e;
+}
+/* Vạch chia giữa 2 tab (demo .cs-tab-sep). */
+.chat-pill-sep {
+  flex: 0 0 1px;
+  width: 1px;
+  background: #2e2e3a;
+  margin: 7px 2px;
+}
+/* Tab active theo demo (.cs-tab.on, D18): nền #2c2c3e, KHÔNG phải accent. */
+.chat-pill-tab.active {
+  background: #2c2c3e;
+  color: #fff;
+}
+.chat-right-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+}
+/* Hàng kế hoạch theo demo (.cs-item, gap 3.11): hàng đơn trong suốt, tiêu đề
+   đậm + dòng meta (file .md mono tím + lịch), không còn thẻ card. */
+.chat-plan-row {
+  border: 0;
+  border-radius: 8px;
+  padding: 9px 10px;
+  margin-bottom: 2px;
+  background: transparent;
+  min-height: 44px;
+}
+.chat-plan-row:hover {
+  background: var(--chat-panel-2);
+}
+/* C15(a): tiêu đề hàng kế hoạch là nút bấm thật — giữ đúng vẻ cũ (đậm,
+   cắt "…" khi dài) nhưng bấm được bằng chuột/bàn phím. */
+.chat-plan-title {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  color: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.chat-plan-title:hover {
+  text-decoration: underline;
+}
+.chat-plan-meta {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--chat-text-dim);
+  line-height: 1.35;
+}
+.chat-plan-file {
+  font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: #a5a5f5;
+}
+.chat-plan-sched {
+  color: #c9c9ff;
+  font-weight: 600;
+}
+/* Nút "+ Thêm kế hoạch" viền đứt nét (demo .cs-add, gap 3.11). */
+.chat-plan-add {
+  width: 100%;
+  margin-top: 6px;
+  background: transparent;
+  border: 1px dashed #34345e;
+  color: #c9c9ff;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  min-height: 38px;
+  cursor: pointer;
+}
+.chat-plan-add:hover {
+  background: rgba(108, 108, 229, 0.16);
+  color: #fff;
+}
+.chat-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--chat-accent);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.chat-link-btn.danger {
+  color: #e05252;
+}
+.chat-weekdays {
+  display: flex;
+  gap: 4px;
+}
+.chat-weekday {
+  width: 30px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--chat-border);
+  background: transparent;
+  color: var(--chat-text-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+.chat-weekday[aria-pressed='true'] {
+  background: var(--chat-accent);
+  border-color: var(--chat-accent);
+  color: #fff;
+}
+
+/* --- context modal (gap 3.12) ------------------------------------------- */
+/* Modal giữa màn hình theo demo (.overlay + .modal): nền mờ rgba(3,3,5,.76),
+   hộp 620px, bo 14px, padding 24px 26px 22px; footer nút "Đóng".
+   Thay cho panel trượt phải 360px trước đây. */
+.chat-ctx-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 3, 5, 0.76);
+  z-index: 80;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 18px;
+  overflow: auto;
+}
+.chat-ctx-modal {
+  background: var(--chat-panel);
+  border: 1px solid #2a2a34;
+  border-radius: 14px;
+  width: 100%;
+  max-width: 620px;
+  margin: auto;
+  padding: 24px 26px 22px;
+  position: relative;
+}
+.chat-ctx-modal h2 {
+  margin: 0 32px 4px 0;
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+.chat-ctx-sub {
+  color: var(--chat-text-dim);
+  font-size: 13.5px;
+  margin: 0 0 6px;
+}
+.chat-ctx-x {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 1px solid #2a2a34;
+  background: transparent;
+  color: var(--chat-text-dim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.chat-ctx-x:hover {
+  color: #fff;
+  background: var(--chat-panel-2);
+}
+/* Mỗi tầng 1 card (demo .ctx-layer): nền #101016, thanh tiến độ màu riêng. */
+.chat-ctx-layer {
+  border: 1px solid #26262f;
+  border-radius: 10px;
+  background: #101016;
+  padding: 13px 15px;
+  margin-top: 12px;
+}
+.chat-ctx-layer-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-weight: 700;
+  font-size: 14.5px;
+}
+.chat-ctx-layer-detail {
+  color: var(--chat-text-dim);
+  font-size: 13px;
+  margin-top: 5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.chat-ctx-bar {
+  height: 8px;
+  border-radius: 99px;
+  background: #23232c;
+  overflow: hidden;
+  margin-top: 9px;
+}
+.chat-ctx-bar > div {
+  height: 100%;
+  border-radius: 99px;
+}
+/* Thanh tổng 3 màu (demo .tok-total): tím Repo + xanh Session + vàng Task. */
+.chat-ctx-total {
+  display: flex;
+  height: 10px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: #23232c;
+  margin-top: 14px;
+}
+.chat-ctx-total-line {
+  margin-top: 8px;
+  color: var(--chat-text-dim);
+  font-size: 13.5px;
+}
+.chat-ctx-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 22px;
+  padding-top: 16px;
+  border-top: 1px solid #26262f;
+  flex-wrap: wrap;
+}
+.chat-ctx-close-btn {
+  background: transparent;
+  color: #f2f2f5;
+  border: 1px solid #2a2a34;
+  border-radius: 8px;
+  padding: 9px 18px;
+  font: inherit;
+  font-weight: 600;
+  font-size: 14.5px;
+  min-height: 42px;
+  cursor: pointer;
+}
+.chat-ctx-close-btn:hover {
+  background: var(--chat-panel-2);
+}
+
+/* --- keyboard focus ring (lane o7-chat-focus) --------------------------- */
+/* Đồng nhất vòng focus bàn phím của panel Chat với panel trái + Tổng quan:
+   outline 2px solid #6c6ce5, offset 2px. Đo trước sửa: nút tự vẽ của Chat
+   (rail, Phiên mới, chip, tab, strip, nút kế hoạch...) chỉ có outline mặc
+   định auto 1px; nút Mantine (ActionIcon/Button) đã có vòng tím sẵn — rule
+   này khóa cùng giá trị cho mọi phần tử bấm được trong .chat-page. Chỉ
+   outline/outline-offset: không đổi bố cục, nền hay chữ; vòng phình 4px mỗi
+   phía vẫn nằm trong đệm của các cột (rail 6-10px, lịch sử 8+8px, khung
+   phải 12px, composer 16px) nên không bị cắt. */
+.chat-page button:focus-visible,
+.chat-page a:focus-visible,
+.chat-page [role='button']:focus-visible,
+.chat-page .chat-history-open:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+/* Ô nhập text (đổi tên phiên, form kế hoạch, form môi trường): Mantine chỉ
+   đổi viền 1px sang màu accent khi focus, outline none — thêm vòng 2px
+   đồng nhất, giữ nguyên viền Mantine. */
+.chat-page .mantine-Input-input:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+/* Ô soạn chat: textarea trong khung composer giữ outline none như cũ, vòng
+   focus đặt trên cả khung .chat-composer-box (khung đã có viền accent +
+   bóng 3px khi :focus-within; khi focus bằng bàn phím thêm outline 2px
+   đồng nhất quanh khung). */
+.chat-composer-box .mantine-Textarea-input:focus-visible {
+  outline: none;
+}
+.chat-composer-box:has(textarea:focus-visible) {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+/* Hàng chọn môi trường + form thêm môi trường render qua portal của
+   Popover (ngoài .chat-page) nên cần selector theo class riêng. Hàng báo
+   cáo dùng chung .chat-env-row trong khung phải cũng được phủ. */
+.chat-env-row:focus-visible,
+.chat-env-form button:focus-visible,
+.chat-env-form .mantine-Input-input:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+/* (Panel thu gọn: hàng thương hiệu xếp dọc căn giữa do app.css lo —
+   .kite-shell-collapsed .kite-brand; Chat.css chỉ khai bề rộng token.) */
+
+/* --- mobile (gap 3.13) -------------------------------------------------- */
+.chat-overlay-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  z-index: 15;
+}
+/* Demo mobile xếp chồng: lịch sử phiên lên trên (cao tối đa 220px, cuộn
+   trong cột), khung chat xuống dưới, 2 nút dải phải xuống đáy màn hình
+   thành hàng ngang. Không còn overlay tuyệt đối cho lịch sử. */
+/* Biên xếp chồng phải là phần bù đúng của useMediaQuery('(min-width:
+   62em)') trong Chat.tsx: max-width: 62em chồng lấn đúng tại 992px
+   (JS coi là rộng, CSS coi là hẹp) nên dùng dạng khoảng width < 62em
+   (V1-9b). */
+@media (width < 62em) {
+  .chat-page {
+    flex-direction: column;
+  }
+  /* Panel thành hàng trên cùng như sidebar cấp App trên mobile (app.css
+     chỉ xếp hàng ở ≤720px; trang Chat xếp chồng từ 62em nên khoảng
+     721–992px panel cột 100dvh sẽ nuốt cả màn hình nếu không có rule
+     này). Áp cả khi đang thu (kite-shell-collapsed). */
+  .chat-page .kite-sidebar,
+  .chat-page.kite-shell-collapsed .kite-sidebar {
+    width: 100%;
+    flex: none;
+    height: auto;
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 12px;
+  }
+  .chat-page .kite-brand {
+    padding: 2px 6px;
+    flex: 1 1 100%;
+  }
+  .chat-page .kite-brand-dot {
+    display: none;
+  }
+  .chat-page .kite-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    flex: 1 1 100%;
+  }
+  .chat-page .kite-nav-item {
+    padding: 8px 9px;
+    font-size: 13.5px;
+  }
+  .chat-page .kite-side-user {
+    margin-top: 0;
+    width: auto;
+    border-top: 0;
+    padding: 6px;
+  }
+  .chat-history {
+    width: 100% !important;
+    flex: none;
+    max-height: 220px;
+    border-right: 0;
+    border-bottom: 1px solid var(--chat-border);
+  }
+  .chat-centre {
+    flex: 1;
+    min-height: 0;
+  }
+  /* Mobile: vùng chưa sẵn sàng hẹp chiều cao (panel trên + lịch sử +
+     composer + dải đáy) — padding nhỏ lại để logo/nút vào khung, phần
+     thừa cuộn trong vùng này. !important vì Mantine Stack p="xl" đặt
+     padding inline. */
+  .chat-notready {
+    padding: 16px !important;
+    --stack-gap: 10px;
+  }
+  .chat-notready .kite-brand-mark {
+    width: 48px;
+    height: 48px;
+  }
+  /* Dải phải thành hàng ngang ở đáy (2 nút Kế hoạch / Báo cáo). */
+  .chat-right-strip {
+    flex-direction: row;
+    width: 100%;
+    border-left: 0;
+    border-top: 1px solid var(--chat-border);
+    padding: 6px 10px;
+    gap: 8px;
+  }
+  /* Khung phải mở vẫn là overlay trên mobile (demo không vẽ trạng thái mở). */
+  .chat-right.mobile-open {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    z-index: 20;
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45);
+  }
+  /* Chip ngữ cảnh xuống hàng riêng dưới tiêu đề. */
+  .chat-head-main {
+    flex-wrap: wrap;
+    /* Mobile 390px: chip ngữ cảnh (~290px) chèn ngang hàng tiêu đề nên
+       nhóm tiêu đề chỉ còn ~110px — h1 biến mất, badge "MẶC ĐỊNH" bị cắt
+       thành "MẶC Đ…", dòng 2 wrap thành 6 dòng (probe chat-log 30/11).
+       Xếp dọc: hàng tiêu đề full-width, hàng chip full-width. */
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .chat-head-main > .mantine-Group-root {
+    width: 100%;
+    max-width: 100%;
+  }
+  .chat-ctx-chip {
+    margin-left: 0;
+    flex: 1;
+    min-width: 0;
+  }
+}

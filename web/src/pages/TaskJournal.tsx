@@ -140,7 +140,7 @@ function Summary() {
             format={(v) => (metric === 'usd' ? usd(v) : num(Math.round(v * 100) / 100))}
           />
         ) : (
-          <Loading error={daily.error} />
+          <Loading error={daily.error} variant="block" height={120} onRetry={daily.reload} />
         )}
       </Card>
       <Group>
@@ -157,7 +157,7 @@ function Summary() {
         />
       </Group>
       {!s ? (
-        <Loading error={summary.error} />
+        <Loading error={summary.error} variant="cards" rows={2} onRetry={summary.reload} />
       ) : (
         <SimpleGrid cols={{ base: 1, lg: 2 }}>
           <Card withBorder>
@@ -277,7 +277,7 @@ function Events({ filters }: { filters: JournalFilters }) {
   const FILES = Object.entries(FILE_KEYS).map(([value, key]) => ({ value, label: t(key) }))
   const [file, setFile] = useState('gateway')
   const [extra, setExtra] = useState<Record<string, any>[]>([])
-  const { data, error } = useLoad(async () => {
+  const { data, error, reload } = useLoad(async () => {
     setExtra([])
     return get<{ records: Record<string, any>[] }>(`/api/journal/events${qs({ file, limit: 100 })}`)
   }, [file])
@@ -293,7 +293,7 @@ function Events({ filters }: { filters: JournalFilters }) {
     <Stack>
       <SegmentedControl data={FILES} value={file} onChange={setFile} />
       {!data ? (
-        <Loading error={error} />
+        <Loading error={error} variant="table" rows={6} onRetry={reload} />
       ) : records.length ? (
         <Card withBorder p={0}>
           <Table striped highlightOnHover>
@@ -359,8 +359,8 @@ function EventRow({ record: r }: { record: Record<string, any> }) {
 
 function Audit() {
   const t = useT()
-  const { data, error } = useLoad(() => get<{ rows: Record<string, any>[] }>('/api/audit?limit=200'), [])
-  if (!data) return <Loading error={error} />
+  const { data, error, reload } = useLoad(() => get<{ rows: Record<string, any>[] }>('/api/audit?limit=200'), [])
+  if (!data) return <Loading error={error} variant="table" rows={6} onRetry={reload} />
   if (!data.rows.length) return <Empty>{t('journal.audit.no-rows')}</Empty>
   return (
     <Card withBorder p={0}>

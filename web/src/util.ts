@@ -1,13 +1,28 @@
 import { notifications } from '@mantine/notifications'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getLanguage, translate } from './i18n'
+import { translateBeError } from './beError.i18n'
+import { isNetworkFailure } from './networkError'
+import { isBadResponseError } from './responseShapeLogic'
+import { createSingleFlight } from './pollLogic'
+
+export { gatewayStatusSignature } from './pollLogic'
+
+/** Chữ lỗi hiện cho người dùng: lỗi mạng của fetch ("Failed to fetch"…)
+ * thành câu theo ngôn ngữ đang chọn; dữ liệu sai định dạng (dấu của
+ * responseShapeLogic) thành câu riêng; còn lại dịch chữ BE như cũ. */
+export function displayErrorText(message: string): string {
+  if (isBadResponseError(message)) return translate('common.bad-response')
+  return isNetworkFailure(message) ? translate('common.network-error') : translateBeError(message)
+}
 
 export function notifyError(error: unknown, title?: string) {
   const message = error instanceof Error ? error.message : String(error)
   notifications.show({
     color: 'red',
-    title: title ?? (getLanguage() === 'en' ? 'Something went wrong' : 'Không làm được'),
-    message,
+    title: title !== undefined ? translateBeError(title) : getLanguage() === 'en' ? 'Something went wrong' : 'Không làm được',
+    // Lỗi BE trả tiếng Việt: dịch theo mẫu ở EN (beError.i18n.ts), VI giữ nguyên.
+    message: displayErrorText(message),
     autoClose: 8000,
   })
 }
@@ -28,24 +43,44 @@ export async function attempt<T>(fn: () => Promise<T>, ok?: string): Promise<T |
   }
 }
 
-/** Load data, optionally refresh every `every` ms (paused while the tab is hidden). */
+/** Load data, optionally refresh every `every` ms (paused while the tab is hidden).
+ * Reloads run single-flight (pollLogic.createSingleFlight): a poll tick or a
+ * WS-triggered reload landing while a fetch is still in flight queues one
+ * trailing rerun instead of firing a parallel duplicate request, and a slow
+ * older response can never overwrite fresher data. */
 export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], every?: number) {
   const [data, setData] = useState<T | undefined>(undefined)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const fnRef = useRef(fn)
   fnRef.current = fn
-  const reload = useCallback(async () => {
+  const fetchOnce = useCallback(async () => {
     try {
       const value = await fnRef.current()
-      setData(value)
+      // Việc 8: payload mới mà nội dung y hệt payload cũ thì giữ nguyên
+      // object cũ — setData object mới bắt cả cây component vẽ lại dù
+      // không có gì đổi (poll 30s của nhiều trang trả dữ liệu đứng yên
+      // phần lớn thời gian). So sánh JSON vì mọi payload đều là JSON của
+      // API; lỗi so sánh (dữ liệu lạ) thì cứ nhận giá trị mới.
+      setData((prev) => {
+        if (prev === value) return prev
+        try {
+          return JSON.stringify(prev) === JSON.stringify(value) ? prev : value
+        } catch {
+          return value
+        }
+      })
       setError(null)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      // Lỗi tải hiện thẳng trên trang: dịch chữ BE ở EN như notifyError.
+      setError(displayErrorText(e instanceof Error ? e.message : String(e)))
     } finally {
       setLoading(false)
     }
   }, [])
+  const flightRef = useRef<ReturnType<typeof createSingleFlight> | null>(null)
+  if (flightRef.current === null) flightRef.current = createSingleFlight(fetchOnce)
+  const reload = useCallback(() => flightRef.current!.run(), [])
   useEffect(() => {
     setLoading(true)
     reload()
@@ -55,8 +90,13 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], every?: number
     }, every)
     return () => clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps)
-  return { data, error, loading, reload, setData }
+  }, [...deps, every])
+  // Object trả về ổn định theo (data, error, loading): component cha truyền
+  // cả object này xuống section con thì memo ở con mới có tác dụng.
+  return useMemo(
+    () => ({ data, error, loading, reload, setData }),
+    [data, error, loading, reload],
+  )
 }
 
 /** Seconds, milliseconds or an ISO string → Date. */
@@ -70,7 +110,7 @@ export function toDate(value: unknown): Date | null {
 export function fmtTime(value: unknown): string {
   const d = toDate(value)
   if (!d) return '—'
-  return d.toLocaleString('vi-VN', { hour12: false, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return d.toLocaleString(getLanguage() === 'en' ? 'en-US' : 'vi-VN', { hour12: false, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 export function ago(value: unknown): string {
@@ -86,6 +126,11 @@ export function ago(value: unknown): string {
 export function duration(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—'
   const s = Math.round(seconds)
+  if (getLanguage() === 'en') {
+    if (s < 60) return `${s}s`
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60 ? `${s % 60}s` : ''}`.trim()
+    return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`
+  }
   if (s < 60) return `${s} giây`
   if (s < 3600) return `${Math.floor(s / 60)} phút ${s % 60 ? `${s % 60} giây` : ''}`.trim()
   return `${Math.floor(s / 3600)} giờ ${Math.round((s % 3600) / 60)} phút`
@@ -98,7 +143,7 @@ export function usd(value: number | null | undefined): string {
 
 export function num(value: number | null | undefined): string {
   if (value === null || value === undefined) return '—'
-  return value.toLocaleString('vi-VN')
+  return value.toLocaleString(getLanguage() === 'en' ? 'en-US' : 'vi-VN')
 }
 
 export type TaskStateKey = 'queued' | 'leased' | 'completed' | 'failed' | 'cancelled' | 'running' | 'terminated' | 'timed-out'

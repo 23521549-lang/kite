@@ -58,8 +58,55 @@ def _empty_state() -> dict:
     return {"rules": [], "history": [], "last_alerted": {}}
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _clean_rule(rule: Any) -> dict | None:
+    """One stored rule in the shape every reader assumes, or None to drop it.
+
+    A hand-edited or torn ``alerts.json`` used to poison every monitor
+    reader: a rule without ``id`` crashed evaluation with KeyError (500),
+    a string/list threshold crashed the status builder, and a NaN/Infinity
+    threshold serialized as an invalid JSON token. Rules that cannot be
+    evaluated or reported honestly are dropped at load; the next save
+    persists the cleaned state (A8, Pha 4)."""
+    if not isinstance(rule, dict):
+        return None
+    rule_id, worker_id, metric = rule.get("id"), rule.get("worker_id"), rule.get("metric")
+    threshold = _finite_number(rule.get("threshold"))
+    if (not isinstance(rule_id, str) or not rule_id
+            or not isinstance(worker_id, str) or not worker_id.strip()
+            or metric not in METRICS or threshold is None or threshold < 0):
+        return None
+    enabled = rule.get("enabled", True)
+    clean = {"id": rule_id, "worker_id": worker_id.strip(), "metric": str(metric),
+             "threshold": threshold, "enabled": enabled if isinstance(enabled, bool) else True}
+    if isinstance(rule.get("created_at"), str):
+        clean["created_at"] = rule["created_at"]
+    return clean
+
+
+def _clean_history_entry(entry: Any) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    return {"at": entry.get("at") if isinstance(entry.get("at"), str) else "",
+            "worker_id": entry.get("worker_id") if isinstance(entry.get("worker_id"), str) else None,
+            "metric": entry.get("metric") if isinstance(entry.get("metric"), str) else "",
+            "value": _finite_number(entry.get("value")),
+            "threshold": _finite_number(entry.get("threshold")),
+            "message": entry.get("message") if isinstance(entry.get("message"), str) else "",
+            "notified": entry.get("notified") is True}
+
+
 def load_state(state_dir: str | Path) -> dict:
-    """The stored ``{rules, history, last_alerted}`` (empty state when missing or broken)."""
+    """The stored ``{rules, history, last_alerted}`` (empty state when missing or broken).
+
+    Every entry is cleaned to the shape the readers assume (see
+    :func:`_clean_rule`): corrupt entries are dropped, never propagated
+    into a 500 or an invalid JSON token."""
     try:
         data = json.loads(alerts_path(state_dir).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -69,9 +116,21 @@ def load_state(state_dir: str | Path) -> dict:
     rules = data.get("rules")
     history = data.get("history")
     last_alerted = data.get("last_alerted")
-    return {"rules": rules if isinstance(rules, list) else [],
-            "history": history if isinstance(history, list) else [],
-            "last_alerted": last_alerted if isinstance(last_alerted, dict) else {}}
+    clean_last: dict[str, dict] = {}
+    if isinstance(last_alerted, dict):
+        for key, entry in last_alerted.items():
+            if isinstance(entry, dict):
+                clean_last[str(key)] = {
+                    "value": _finite_number(entry.get("value")),
+                    "at": entry.get("at") if isinstance(entry.get("at"), str) else None,
+                    "last_value": _finite_number(entry.get("last_value")),
+                    "last_seen_at": entry.get("last_seen_at")
+                    if isinstance(entry.get("last_seen_at"), str) else None}
+    return {"rules": [r for r in (_clean_rule(r) for r in rules) if r is not None]
+            if isinstance(rules, list) else [],
+            "history": [h for h in (_clean_history_entry(h) for h in history) if h is not None]
+            if isinstance(history, list) else [],
+            "last_alerted": clean_last}
 
 
 def save_state(state_dir: str | Path, state: dict) -> None:
@@ -110,6 +169,9 @@ def _validate_rule_body(body: Any) -> tuple[str, str, float]:
     """The ``{worker_id, metric, threshold}`` of a create request, or a Vietnamese 400."""
     if not isinstance(body, dict):
         raise HTTPException(400, "nội dung yêu cầu phải là một đối tượng JSON")
+    unknown = set(body) - {"worker_id", "metric", "threshold"}
+    if unknown:
+        raise HTTPException(400, f"không nhận trường: {', '.join(sorted(str(k) for k in unknown))}")
     worker_id = body.get("worker_id")
     if not isinstance(worker_id, str) or not worker_id.strip():
         raise HTTPException(400, "thiếu worker_id: chọn một worker để đặt cảnh báo")
@@ -250,7 +312,11 @@ def register_monitor_alert_routes(app: Any, ctx: Any, auth: Callable | None = No
         row = ctx.store.session(sec.digest(token)) if token else None
         if row is None:
             raise HTTPException(401, "cần đăng nhập")
-        if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), row.csrf or ""):
+        # Compare as bytes, like app.py's auth(): a header carrying non-ASCII
+        # bytes decodes to a str compare_digest rejects with TypeError — a
+        # malformed token is a 403, never a 500.
+        if not hmac.compare_digest(request.headers.get("x-csrf-token", "").encode("utf-8", "surrogatepass"),
+                                   (row.csrf or "").encode("utf-8", "surrogatepass")):
             raise HTTPException(403, "thiếu mã CSRF")
         ip, agent = client_ip(request), request.headers.get("user-agent", "")
         if (row.ip and row.ip != ip) or (row.agent and row.agent != agent):
@@ -280,6 +346,17 @@ def register_monitor_alert_routes(app: Any, ctx: Any, auth: Callable | None = No
         except Exception:
             raise HTTPException(400, "nội dung yêu cầu không phải JSON")
         worker_id, metric, threshold = _validate_rule_body(body)
+        # The worker must exist: a rule for a worker that was never in the
+        # config can never fire (no metric values are computed for it) and
+        # only misleads. Rules whose worker is deleted later stay listed
+        # and simply never fire — creating one is the typo this rejects.
+        # A ConfigError propagates to the app's 400 handler (clean text).
+        config = ctx.config()
+        known = {p.effective_worker_id for p in config.providers
+                 if getattr(p, "adapter", None) in ("pull", "relay")}
+        if worker_id not in known:
+            raise HTTPException(400, f"không có worker {worker_id}: "
+                                     "chọn một worker đang có trong cấu hình")
         # In a thread: the 5-minute check holds the alerts lock while it sends ntfy.
         return await asyncio.to_thread(create_rule, ctx.state_dir, worker_id, metric, threshold,
                                        clock=ctx.clock)
@@ -294,10 +371,20 @@ def register_monitor_alert_routes(app: Any, ctx: Any, auth: Callable | None = No
     @app.post("/api/monitor/alerts/check")
     async def check_alerts(request: Request):
         _write_auth(request)
+        # The check takes no fields (the page posts {}): a malformed or
+        # field-carrying body is a 400, not silently ignored input.
+        raw = await request.body()
+        if raw.strip():
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                raise HTTPException(400, "nội dung yêu cầu không phải JSON")
+            if not isinstance(body, dict) or body:
+                raise HTTPException(400, "kiểm tra cảnh báo không nhận trường nào")
         # The shared values helper lives in web/monitor.py (imported lazily: that
         # module imports evaluate_and_notify from this one at its top level).
         from .monitor import metric_values
 
-        values = metric_values(ctx)
+        values = await asyncio.to_thread(metric_values, ctx)
         fired, active = await asyncio.to_thread(evaluate_and_notify, ctx, values)
         return {"fired": fired, "active_count": active, "values": values}

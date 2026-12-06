@@ -143,9 +143,12 @@ def test_quota_near_skipped_without_caps_or_ledger(tmp_path):
 
 
 def test_near_cap_pct_must_be_in_range(tmp_path):
-    for bad in (0, -1, 101, "80"):
+    for bad in (-1, 101, "80"):
         with pytest.raises(ValueError):
             scan(tmp_path, [], near_cap_pct=bad)
+    # 0 is in range (U10 vòng 3 phán xử: 0 = "warn as soon as any spend
+    # happens", same 0..100 rule as the router/store/config validators).
+    assert scan(tmp_path, [], near_cap_pct=0) == []
 
 
 # ---------------------------------------------------------------- task_failed

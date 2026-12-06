@@ -29,6 +29,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import secrets as token_secrets
 import time
 from typing import Any, Callable
@@ -65,8 +66,27 @@ class RelayError(RuntimeError):
         self.spend_limit = spend_limit          # the provider's message when its spend limit is reached
 
 
-def http_error(status: int, text: str, headers) -> RelayError:
-    """The provider's refusal: may it be retried, after how long, and is it out of money."""
+def _header_secrets(headers: dict) -> list[str]:
+    """The credential values a call presented (Bearer token, x-api-key)."""
+    secrets: list[str] = []
+    authorization = str(headers.get("Authorization") or "")
+    if authorization.startswith("Bearer ") and authorization[7:].strip():
+        secrets.append(authorization[7:].strip())
+    api_key = str(headers.get("x-api-key") or "").strip()
+    if api_key:
+        secrets.append(api_key)
+    return secrets
+
+
+def http_error(status: int, text: str, headers, redact=()) -> RelayError:
+    """The provider's refusal: may it be retried, after how long, and is it out of money.
+
+    ``redact`` carries the credential values the call presented: the
+    provider's body is untrusted text and must not echo the key back into
+    the error (it lands in the journal and the task's error answer)."""
+    for secret in redact or ():
+        if secret:
+            text = text.replace(str(secret), "***")
     try:
         error = json.loads(text).get("error")
     except (json.JSONDecodeError, AttributeError):
@@ -80,7 +100,7 @@ def http_error(status: int, text: str, headers) -> RelayError:
         wait = float(headers.get("retry-after"))
     except (TypeError, ValueError):
         wait = None
-    # The provider's own message, cut short; it never contains the key Kite sent.
+    # The provider's own message, cut short, with the presented key redacted.
     return RelayError(f"HTTP {status}: {text[:300]}", retryable=status in RETRYABLE and not spent,
                       retry_after=wait, spend_limit=message[:200] if spent else None)
 
@@ -140,8 +160,9 @@ class RelaySpec:
         """Prompt tokens are priced by where they came from: read from the cache, written to it, or neither.
         shortcut: one price per worker; Haiku 5.5 prompts over 100k tokens cost 5x, so a worker whose
         prompts often pass that is configured with the higher tier's prices."""
-        usage = usage or {}
-        prompt, completion = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+        usage = usage if isinstance(usage, dict) else {}
+        prompt = _token_count(usage.get("prompt_tokens")) or 0
+        completion = _token_count(usage.get("completion_tokens")) or 0
         cached, written = cache_tokens(usage)
         fresh = max(prompt - cached - written, 0)
         return (fresh * self.price_in + cached * self.cached_price + written * self.cache_write_price
@@ -159,6 +180,9 @@ class RelaySpec:
         if not isinstance(wanted, int) or isinstance(wanted, bool) or wanted <= 0:
             wanted = self.max_tokens
         completion = min(wanted, self.max_tokens)
+        # ``n`` answers are billed n times (OpenAI-compatible providers); a malformed n counts as one.
+        copies = body.get("n")
+        copies = min(copies, 10000) if isinstance(copies, int) and not isinstance(copies, bool) and copies > 1 else 1
         try:
             prompt_chars = len(json.dumps(body.get("messages") or [], ensure_ascii=False)) \
                 + len(json.dumps(body.get("tools") or [], ensure_ascii=False))
@@ -166,7 +190,19 @@ class RelaySpec:
             prompt_chars = 0
         prompt = prompt_chars // 4 + 1
         # The whole prompt may be written to the cache, which costs more than reading it plainly.
-        return (prompt * max(self.price_in, self.cache_write_price) + completion * self.price_out) / 1_000_000
+        return (prompt * max(self.price_in, self.cache_write_price)
+                + copies * completion * self.price_out) / 1_000_000
+
+
+def _token_count(value: Any) -> int | None:
+    """A usage token count as a non-negative int, or None when the provider's value is not one
+    (missing, a string, a bool, negative, NaN/infinite): such a usage cannot be trusted."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    count = int(value)
+    return count if count >= 0 else None
 
 
 def cache_tokens(usage: dict[str, Any]) -> tuple[int, int]:
@@ -174,7 +210,7 @@ def cache_tokens(usage: dict[str, Any]) -> tuple[int, int]:
     ``prompt_tokens_details.cached_tokens``; the write count is Anthropic's, kept by anthropic_to_openai."""
     details = usage.get("prompt_tokens_details")
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    return int(cached or 0), int(usage.get("cache_creation_input_tokens") or 0)
+    return _token_count(cached) or 0, _token_count(usage.get("cache_creation_input_tokens")) or 0
 
 
 def _day(ts: float) -> str:
@@ -185,9 +221,10 @@ def _month(ts: float) -> str:
     return time.strftime("%Y-%m", time.gmtime(ts))
 
 
-# A reservation older than this is forgotten: a request cannot run longer than the largest
-# provider timeout (3600s), so a hold older than 2 hours belongs to a serve loop that died.
-RESERVATION_MAX_AGE = 7200.0
+# A reservation older than this is forgotten: a request runs at most two attempts at the
+# largest provider timeout (3600s each) plus the retry wait (<=60s), so a hold older than
+# that with margin belongs to a serve loop that died.
+RESERVATION_MAX_AGE = 7800.0
 
 
 class SpendLedger:
@@ -216,17 +253,30 @@ class SpendLedger:
             records = store.records()
         for record in records:
             worker, usd, ts = record.get("worker"), record.get("usd"), record.get("ts")
-            if isinstance(worker, str) and isinstance(usd, (int, float)) and isinstance(ts, (int, float)):
+            if (isinstance(worker, str) and isinstance(usd, (int, float))
+                    and not isinstance(usd, bool) and isinstance(ts, (int, float))):
                 self._count(worker, float(usd), float(ts))
         self._reservations: dict[str, tuple[str, float, float]] = {}   # id -> (worker, usd, ts)
         self._reservation_seq = 0
 
     def _count(self, worker: str, usd: float, ts: float) -> None:
-        self.day[(worker, _day(ts))] = self.day.get((worker, _day(ts)), 0.0) + usd
-        self.months[(worker, _month(ts))] = self.months.get((worker, _month(ts)), 0.0) + usd
+        usd = float(usd)
+        if not math.isfinite(usd):
+            usd = 0.0                       # NaN/inf is not money: counting it would poison every cap check
+        usd = max(usd, 0.0)                 # spend never runs backwards: a negative amount is not a credit
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+            return                          # no usable timestamp: the record cannot be bucketed
+        try:
+            day, month = _day(ts), _month(ts)
+        except (OverflowError, ValueError, OSError):
+            return                          # a ts gmtime cannot represent (corrupt journal line)
+        self.day[(worker, day)] = self.day.get((worker, day), 0.0) + usd
+        self.months[(worker, month)] = self.months.get((worker, month), 0.0) + usd
 
     def add(self, worker: str, usd: float, ts: float | None = None) -> None:
         ts = self.clock() if ts is None else ts
+        usd = float(usd)
+        usd = max(usd, 0.0) if math.isfinite(usd) else 0.0
         self._count(worker, usd, ts)
         if self.store is not None:
             self.store.add(worker, usd, ts)
@@ -238,6 +288,9 @@ class SpendLedger:
     def over_cap(self, spec: RelaySpec, now: float | None = None) -> str | None:
         """Why this worker may not take more jobs now, or None."""
         day, month = self.spent(spec.worker_id, now)
+        for cap in (spec.daily_cap, spec.monthly_cap):
+            if cap is not None and not math.isfinite(cap):
+                return "trần chi phí không hợp lệ (không phải số hữu hạn)"   # a NaN cap fails closed
         if spec.daily_cap is not None and day >= spec.daily_cap:
             return f"đã chi {day:.2f}/{spec.daily_cap:.2f} USD hôm nay (làm mới 00:00 UTC)"
         if spec.monthly_cap is not None and month >= spec.monthly_cap:
@@ -265,6 +318,13 @@ class SpendLedger:
         itself would pass a cap (settled + held + estimate). Synchronous on purpose: the check
         and the hold are one step, so two serve loops of the same worker cannot both pass."""
         now = self.clock() if now is None else now
+        estimate = float(estimate)
+        if not math.isfinite(estimate):
+            return None                     # an unpriceable request fails closed, before the provider call
+        for cap in (spec.daily_cap, spec.monthly_cap):
+            if cap is not None and not math.isfinite(cap):
+                return None                 # NaN comparisons are all False: a NaN cap would never bind
+        estimate = max(estimate, 0.0)
         stale = [rid for rid, (_w, _u, ts) in self._reservations.items() if now - ts > RESERVATION_MAX_AGE]
         for rid in stale:
             del self._reservations[rid]
@@ -500,10 +560,22 @@ def anthropic_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": "".join(text) or None}
     if calls:
         message["tool_calls"] = calls
-    usage = data.get("usage") or {}
-    read, written = int(usage.get("cache_read_input_tokens") or 0), int(usage.get("cache_creation_input_tokens") or 0)
-    prompt = int(usage.get("input_tokens") or 0) + read + written
-    completion = int(usage.get("output_tokens") or 0)
+    usage = data.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    # Provider usage is untrusted text: counts go through _token_count like the
+    # OpenAI path. A missing/malformed input or output count makes the whole
+    # usage untrustworthy (prompt 0), so _serve settles at the full estimate;
+    # malformed cache counts fall back to 0, which prices the prompt at the
+    # full rate — the safe direction.
+    read = _token_count(usage.get("cache_read_input_tokens")) or 0
+    written = _token_count(usage.get("cache_creation_input_tokens")) or 0
+    input_tokens = _token_count(usage.get("input_tokens"))
+    output_tokens = _token_count(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
+        prompt = completion = 0
+    else:
+        prompt = input_tokens + read + written
+        completion = output_tokens
     return {"id": f"chatcmpl-{data.get('id', token_secrets.token_hex(8))}", "object": "chat.completion",
             "created": int(time.time()), "model": model,
             "choices": [{"index": 0, "message": message,
@@ -559,7 +631,8 @@ async def _anthropic_stream(session, url: str, payload: dict, headers: dict, tim
         async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(
                 total=timeout, sock_read=min(timeout, 300))) as response:
             if response.status >= 400:
-                raise http_error(response.status, await response.text(), response.headers)
+                raise http_error(response.status, await response.text(), response.headers,
+                                 redact=_header_secrets(headers))
             async for raw in response.content:
                 line = raw.strip()
                 if not line.startswith(b"data:"):
@@ -632,7 +705,7 @@ async def _post(session, url: str, payload: dict, headers: dict, timeout: float)
                                 timeout=aiohttp.ClientTimeout(total=timeout)) as response:
             text = await response.text()
             if response.status >= 400:
-                raise http_error(response.status, text, response.headers)
+                raise http_error(response.status, text, response.headers, redact=_header_secrets(headers))
             try:
                 return json.loads(text)
             except json.JSONDecodeError as exc:
@@ -655,7 +728,8 @@ async def _stream(session, url: str, payload: dict, headers: dict, timeout: floa
         async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(
                 total=timeout, sock_read=min(timeout, 300))) as response:
             if response.status >= 400:
-                raise http_error(response.status, await response.text(), response.headers)
+                raise http_error(response.status, await response.text(), response.headers,
+                                 redact=_header_secrets(headers))
             async for raw in response.content:
                 line = raw.strip()
                 if not line.startswith(b"data:"):
@@ -752,17 +826,28 @@ def responses_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
     if calls:
         message["tool_calls"] = calls
     cut = data.get("status") == "incomplete" and (data.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
-    usage = data.get("usage") or {}
-    prompt, completion = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
+    usage = data.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    # Same untrusted-usage rule as anthropic_to_openai: malformed input/output
+    # counts zero the usage so _serve settles at the estimate; malformed detail
+    # blocks only lose the detail.
+    input_tokens = _token_count(usage.get("input_tokens"))
+    output_tokens = _token_count(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
+        prompt = completion = 0
+    else:
+        prompt, completion = input_tokens, output_tokens
+    in_details = usage.get("input_tokens_details")
+    out_details = usage.get("output_tokens_details")
+    cached = _token_count(in_details.get("cached_tokens")) if isinstance(in_details, dict) else None
+    reasoning = _token_count(out_details.get("reasoning_tokens")) if isinstance(out_details, dict) else None
     return {"id": f"chatcmpl-{data.get('id') or token_secrets.token_hex(8)}", "object": "chat.completion",
             "created": int(time.time()), "model": model,
             "choices": [{"index": 0, "message": message,
                          "finish_reason": "tool_calls" if calls else "length" if cut else "stop"}],
             "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
-                      "prompt_tokens_details": {"cached_tokens": int(
-                          (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0)},
-                      "completion_tokens_details": {"reasoning_tokens": int(
-                          (usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)}}}
+                      "prompt_tokens_details": {"cached_tokens": cached or 0},
+                      "completion_tokens_details": {"reasoning_tokens": reasoning or 0}}}
 
 
 def remember_output(memory: ThinkingMemory, output: list[dict]) -> None:
@@ -832,7 +917,8 @@ async def _responses_stream(session, url: str, payload: dict, headers: dict, tim
         async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(
                 total=timeout, sock_read=min(timeout, 300))) as response:
             if response.status >= 400:
-                raise http_error(response.status, await response.text(), response.headers)
+                raise http_error(response.status, await response.text(), response.headers,
+                                 redact=_header_secrets(headers))
             async for raw in response.content:
                 line = raw.strip()
                 if not line.startswith(b"data:"):
@@ -974,28 +1060,57 @@ class RelayWorker:
                                       **({"memory": self.memory} if self.memory is not None else {}))
                 break
             except RelayCancelled:
-                self.ledger.release(reservation)
+                # The provider was mid-answer when the client went away: it charged for what it
+                # generated, so the hold settles at the estimate, like an answer without usage.
+                self._settle_generated(reservation, estimate)
                 return                        # the gateway already dropped the job
+            except asyncio.CancelledError:
+                # The serve task itself is going away: settle what was generated, then let it die.
+                if sent[0]:
+                    self._settle_generated(reservation, estimate)
+                else:
+                    self.ledger.release(reservation)
+                raise
             except RelayError as exc:
                 error = exc
                 wait = self.retry_delay if exc.retry_after is None else exc.retry_after
                 if exc.retryable and not attempt and not sent[0] and wait <= MAX_RETRY_AFTER:
                     await asyncio.sleep(wait)
                     continue
-                self.ledger.release(reservation)
+                if sent[0]:
+                    self._settle_generated(reservation, estimate)   # broke mid-answer: still charged
+                else:
+                    self.ledger.release(reservation)
                 self.gateway.complete(self.spec.worker_id, job.job_id,
                                       {"status": "error", "error": f"{self.spec.worker_id}: {exc}"})
                 if exc.spend_limit:
                     self.provider_capped = (exc.spend_limit, _day(self.clock()))
                     await self.beat()         # stop taking jobs now and tell the owner
                 return
+            except Exception as exc:  # noqa: BLE001 - a provider payload bug must not hang the job or leak the hold
+                # Anything the call raised that is not a RelayError (a converter choking on a
+                # malformed provider answer, say): the job still finishes, the hold still
+                # settles or releases, and the slot loop survives. The exception's text is
+                # untrusted provider material, so only its type reaches the client.
+                if sent[0]:
+                    self._settle_generated(reservation, estimate)
+                else:
+                    self.ledger.release(reservation)
+                self.gateway.complete(self.spec.worker_id, job.job_id, {
+                    "status": "error",
+                    "error": f"{self.spec.worker_id}: provider call failed ({type(exc).__name__})"})
+                return
         else:     # pragma: no cover - the loop always breaks or returns
             raise AssertionError(error)
-        usage = response.get("usage") or {}
-        tokens = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+        usage = response.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        prompt_tokens = _token_count(usage.get("prompt_tokens"))
+        completion_tokens = _token_count(usage.get("completion_tokens"))
         # No usage from the provider settles at the full estimate, never at zero: the provider
-        # still charged for the answer, it just did not say how much.
-        at_estimate = bool(self.spec.paid and not tokens)
+        # still charged for the answer, it just did not say how much. A usage it cannot have
+        # meant (missing counts, strings, negatives, no prompt at all) counts as no usage.
+        trustworthy = prompt_tokens is not None and prompt_tokens > 0 and completion_tokens is not None
+        at_estimate = bool(self.spec.paid and not trustworthy)
         usd = estimate if at_estimate else self.spec.cost(usage)
         if reservation is not None:
             if usd:
@@ -1007,8 +1122,8 @@ class RelayWorker:
         cached, written = cache_tokens(usage)
         record = {"worker": self.spec.worker_id, "model": job.model,
                   "upstream": self.spec.upstream_model(job.model), "tag": job.tag,
-                  "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                  "completion_tokens": int(usage.get("completion_tokens") or 0),
+                  "prompt_tokens": prompt_tokens or 0,
+                  "completion_tokens": completion_tokens or 0,
                   "cached_tokens": cached, "cache_write_tokens": written,
                   "usd": round(usd, 6), "estimated": at_estimate}
         if (self.spec.kind == "anthropic" or self.spec.protocol == "responses") and forced_tool(job.body):
@@ -1019,6 +1134,12 @@ class RelayWorker:
         self.gateway.complete(self.spec.worker_id, job.job_id, {"status": "ok", "response": response})
         if self.ledger.over_cap(self.spec, self.clock()):
             await self.beat()             # stop taking jobs now, not at the next heartbeat
+
+    def _settle_generated(self, reservation: str | None, estimate: float) -> None:
+        """Settle a hold at the full estimate: the provider generated (part of) an answer and
+        charged for it, but no usage will ever arrive for it."""
+        if reservation is not None:
+            self.ledger.settle(reservation, estimate, self.clock())
 
     async def run(self, *, session_factory=None, beat_every: float = 20.0) -> None:
         import aiohttp

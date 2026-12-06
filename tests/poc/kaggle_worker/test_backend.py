@@ -56,6 +56,10 @@ class FakeDocker:
         self.calls.append(cmd)
         if cmd[1] in ("rm", "kill"):
             return CP(cmd, 0, "", "")
+        if cmd[1:3] == ["network", "inspect"]:
+            return CP(cmd, 0, "true 172.19.0.1\n", "")
+        if cmd[1:3] == ["network", "create"]:
+            return CP(cmd, 0, "net-id\n", "")
         kind = cmd[cmd.index("--name") + 1].split("-")[1]
         work = Path(cmd[cmd.index("-v") + 1].rsplit(":/work", 1)[0])
         if kind == "setup":
@@ -544,7 +548,9 @@ def test_backend_fast_path_solves_with_one_call_or_hands_over_to_the_agent(tmp_p
     (tmp_path / "ok").mkdir()
     fake = FakeDocker()
     backend, result = run_backend_task(tmp_path / "ok", fake, "task-fast")
-    assert fake.kinds() == ["setup", "repro", "quick", "test"]      # test first, one call to fix, one to review
+    # test first, one call to fix, one to review; the last test is the pristine
+    # verification re-run (the patch adds the reproduction test file).
+    assert fake.kinds() == ["setup", "repro", "quick", "test", "test"]
     assert "if xs else 0" in result.patch and "Kite fast path: the fix came from one model call" in result.summary
     assert "failed before the fix and passes now" in result.summary and "test_empty_list_gives_zero" in result.patch
     assert asked[0][1:3] == ("task-fast", "kaggle-han") and "calc.py" in asked[1][3]
@@ -661,7 +667,7 @@ def test_the_cascade_asks_the_next_model_only_after_a_failed_fast_fix_and_within
     # qwen3.6's fix fails the tests; devstral (not pinned to the task's worker) writes one that passes.
     fake = FakeDocker(test_returncodes=[1, 0])
     backend, result, trace = run("up", fake)
-    assert fake.kinds() == ["setup", "repro", "quick", "test", "repro", "quick", "test"]
+    assert fake.kinds() == ["setup", "repro", "quick", "test", "repro", "quick", "test", "test"]
     assert ("devstral", "up", None) in asked and "agent" not in fake.kinds()
     assert "of devstral (cascade after 1 failed step(s))" in result.summary
     saved = json.loads((backend.task_dir("up") / "result.json").read_text())

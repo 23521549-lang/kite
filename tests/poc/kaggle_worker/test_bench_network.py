@@ -224,6 +224,10 @@ class _RecordingDocker:
         self.calls.append(cmd)
         if cmd[:2] == ["docker", "kill"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1:3] == ["network", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, "true 172.19.0.1\n", "")
+        if cmd[1:3] == ["network", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "net-id\n", "")
         name = cmd[cmd.index("--name") + 1]
         kind = name.split("-")[1]
         workspace = Path(cmd[cmd.index("-v") + 1].rsplit(":/work", 1)[0])
@@ -382,7 +386,11 @@ def _make_ops(tmp_path: Path):
     ops = KiteOps(validate_config(_ops_config(tmp_path)),
                   db_path=tmp_path / "state" / "scheduler.sqlite3",
                   state_dir=tmp_path / "state", allowed_roots=[tmp_path], connect=connect,
-                  gateway_status=lambda: {"workers": []},
+                  # bench_start's worker gate (V5-8): a ready worker, so these tests
+                  # exercise the network approval, not the no-worker refusal.
+                  gateway_status=lambda: {"workers": [{"worker_id": "kaggle-han", "alive": True,
+                                                         "draining": False,
+                                                         "models": ["qwen3.6", "devstral"]}]},
                   spawn=lambda cmd, log: spawned.append(cmd))
     return ops, spawned
 
@@ -433,8 +441,10 @@ def _v1_task(tmp_path: Path, task_id: str, kind: str, axes, **extra) -> object:
     (task_dir / "tests").mkdir(parents=True)
     (task_dir / "files" / "app.py").write_text("x = 1\n")
     (task_dir / "tests" / "test_app.py").write_text("def test_x():\n    assert True\n")
+    axis_line = (f"axis: {axes[0]}" if len(axes) == 1
+                 else f"axes: [{', '.join(axes)}]")
     lines = [f"id: {task_id}", "goal: Bài kiểm tra", f"kind: {kind}", "language: vi",
-             f"axes: [{', '.join(axes)}]", "difficulty: dễ", "timeouts: {setup: 60, test: 60}",
+             axis_line, "difficulty: dễ", "timeouts: {setup: 60, test: 60}",
              "environment: {}"]
     for key, value in extra.items():
         lines.append(f"{key}: {value}")
@@ -443,15 +453,36 @@ def _v1_task(tmp_path: Path, task_id: str, kind: str, axes, **extra) -> object:
 
 
 def _criteria_results() -> dict:
+    """One run's outcomes under v2: 3 tasks per scored axis (Trí nhớ only
+    2, so it stays "chưa đủ dữ liệu"), exercising the per-axis pass rules."""
+    def code(task_id, axis, passed=True, wall=50.0, gpu=60.0, **extra):
+        return {"id": task_id, "kind": "code", "axis": axis, "axes": [axis],
+                "passed": passed, "wall_seconds": wall, "gpu_seconds": gpu,
+                "task_id": f"bench-qwen36-{task_id}-000000", **extra}
     return {"started": "2026-11-25 21:00", "models": {"qwen3.6": {"code": [], "v1": [
-        {"id": "t1", "kind": "code", "axes": ["Coding", "Tốc độ"], "passed": True,
-         "wall_seconds": 50.0, "gpu_seconds": 120.0, "task_id": "bench-qwen36-t1-000000"},
-        {"id": "t2", "kind": "code", "axes": ["Phân tích", "Đúng việc"], "passed": True,
-         "wall_seconds": 60.0, "gpu_seconds": 60.0, "task_id": "bench-qwen36-t2-000000"},
-        {"id": "s1", "kind": "scenario", "axes": ["Suy luận"], "passed": True,
+        code("c1", "Coding"), code("c2", "Coding"), code("c3", "Coding"),
+        # Tốc độ: two within par (100s), one checker-passed but too slow.
+        code("sp1", "Tốc độ", wall=50.0), code("sp2", "Tốc độ", wall=100.0),
+        code("sp3", "Tốc độ", wall=150.0),
+        # Phân tích: all pass. Đúng việc: one of three.
+        code("pa1", "Phân tích"), code("pa2", "Phân tích"), code("pa3", "Phân tích"),
+        code("dv1", "Đúng việc"), code("dv2", "Đúng việc", passed=False),
+        code("dv3", "Đúng việc", passed=False),
+        # Chi phí (budget 2 GPU-min): 1 min passes, 3 min fails, checker fail fails.
+        code("cp1", "Chi phí", gpu=60.0), code("cp2", "Chi phí", gpu=180.0),
+        code("cp3", "Chi phí", passed=False, gpu=60.0),
+        # Ổn định: one task reran after an infra error -> not a pass.
+        code("st1", "Ổn định"), code("st2", "Ổn định"),
+        code("st3", "Ổn định", infra_rerun={"errors": ["worker lost"]}),
+        # Suy luận scenarios: partial score (80) with a failed check is a fail.
+        {"id": "s1", "kind": "scenario", "axis": "Suy luận", "passed": True,
+         "score": 1.0, "score_100": 100.0},
+        {"id": "s2", "kind": "scenario", "axis": "Suy luận", "passed": True,
+         "score": 1.0, "score_100": 100.0},
+        {"id": "s3", "kind": "scenario", "axis": "Suy luận", "passed": False,
          "score": 0.8, "score_100": 80.0},
-        {"id": "t4", "kind": "code", "axes": ["Trí nhớ"], "passed": True,
-         "wall_seconds": 40.0, "gpu_seconds": 60.0, "task_id": "bench-qwen36-t4-000000"},
+        # Trí nhớ: only 2 tasks -> insufficient data, not 100.
+        code("tm1", "Trí nhớ"), code("tm2", "Trí nhớ"),
     ]}}}
 
 
@@ -460,43 +491,71 @@ def test_write_bench_criteria_stamps_overall_and_excludes_network_runs(tmp_path)
     from poc.kaggle_worker.cli import write_bench_criteria
 
     state = tmp_path / "state"
-    v1_tasks = {
-        "t1": _v1_task(tmp_path, "t1", "code", ["Coding", "Tốc độ"], par_seconds=100),
-        "t2": _v1_task(tmp_path, "t2", "code", ["Phân tích", "Đúng việc"],
-                       expected_files="[app.py]"),
-        "s1": _v1_task(tmp_path, "s1", "scenario", ["Suy luận"],
-                       scenario='{prompt: "Trả lời.", expect: []}'),
-        "t4": _v1_task(tmp_path, "t4", "code", ["Trí nhớ"], lesson_ref="lessons/x.md#y"),
-    }
+    v1_tasks = {}
+    # One legacy multi-axis task: migrates to its first axis (Coding).
+    v1_tasks["c1"] = _v1_task(tmp_path, "c1", "code", ["Coding", "Tốc độ"], par_seconds=100)
+    for task_id in ("c2", "c3"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Coding"])
+    for task_id in ("sp1", "sp2", "sp3"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Tốc độ"], par_seconds=100)
+    for task_id in ("pa1", "pa2", "pa3"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Phân tích"],
+                                     expected_files="[app.py]")
+    for task_id in ("dv1", "dv2", "dv3"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Đúng việc"],
+                                     expected_files="[app.py]")
+    for task_id in ("cp1", "cp2", "cp3"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Chi phí"],
+                                     cost_budget_gpu_minutes=2)
+    for task_id in ("st1", "st2", "st3"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Ổn định"])
+    for task_id in ("s1", "s2", "s3"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "scenario", ["Suy luận"],
+                                     scenario='{prompt: "Trả lời.", expect: []}')
+    for task_id in ("tm1", "tm2"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Trí nhớ"],
+                                     lesson_ref="lessons/x.md#y")
     out1 = state / "bench" / "run1"
     out1.mkdir(parents=True)
     first = write_bench_criteria(_criteria_results(), out1, state_dir=state,
                                  network={"mode": "offline", "hosts": []}, gate_set="gate-v1",
                                  v1_tasks=v1_tasks)
     record = first["runs"][0]
-    assert record["criteria_version"] == "v1" and record["gate_set"] == "gate-v1"
+    assert record["criteria_version"] == "v2" and record["gate_set"] == "gate-v1"
     assert record["network"] == {"mode": "offline", "hosts": []}
-    assert record["axes"]["Coding"] == 100.0 and record["axes"]["Tốc độ"] == 100.0
-    assert record["axes"]["Suy luận"] == 80.0 and record["axes"]["Trí nhớ"] == 100.0
-    assert record["axes"]["Ổn định"] == 100.0
-    assert record["axes"]["Chi phí"] is None          # first run of the gate set: no baseline
-    assert record["overall"] is None                  # ...so no overall yet (spec §6.2)
+    # Axis score = pass rate of the axis's primary-axis tasks.
+    assert record["axes"] == {"Coding": 100.0, "Phân tích": 100.0, "Suy luận": 66.7,
+                              "Tốc độ": 66.7, "Đúng việc": 33.3, "Chi phí": 33.3,
+                              "Ổn định": 66.7, "Trí nhớ": None}
+    assert record["axes_counts"]["Tốc độ"] == {"passed": 2, "total": 3}
+    assert record["axes_counts"]["Trí nhớ"] == {"passed": 2, "total": 2}
+    assert record["axes_status"]["Trí nhớ"] == "insufficient"
+    assert record["axes_status"]["Coding"] == "ok"
+    # Overall = mean of the 7 axes with data: 466.7 / 7 = 66.7 -> L4.
+    assert record["overall"] == 66.7 and record["overall_axes"] == 7
+    assert record["level"]["level"] == 4
     assert record["cost_basis_gpu_minutes_median"] == 1.0
-    # One task per axis here: no standard error yet; Ổn định has its three sandbox tasks.
-    assert record["axes_se"]["Coding"] is None and record["axes_se"]["Ổn định"] == 0.0
+    assert record["axes_se"]["Coding"] == 0.0
     assert first["official"]["official"] is False     # fewer than 3 runs
-    # Second run: the first run is the cost baseline (1.0 min/task vs 1.0) -> Chi phí 100.
+    assert first["official"]["runs"] == 1
+    # Per-task records carry the vote + the migration record.
+    by_id = {row["task_id"]: row for row in record["tasks"]}
+    assert by_id["sp3"]["checker_passed"] is True and by_id["sp3"]["passed"] is False
+    assert by_id["cp2"]["passed"] is False and by_id["cp2"]["cost_gpu_minutes"] == 3.0
+    assert by_id["st3"]["passed"] is False and by_id["st3"]["infra_hit"] is True
+    assert by_id["s3"]["passed"] is False and by_id["s3"]["score"] == 80.0
+    assert by_id["c1"]["axis"] == "Coding"
+    assert by_id["c1"]["migrated_from_axes"] == ["Coding", "Tốc độ"]
+    # Second run: both runs have an overall now (no cost-baseline wait in v2).
     out2 = state / "bench" / "run2"
     out2.mkdir(parents=True)
     second = write_bench_criteria(_criteria_results(), out2, state_dir=state,
                                   network={"mode": "offline", "hosts": []}, gate_set="gate-v1",
                                   v1_tasks=v1_tasks)
     record2 = second["runs"][0]
-    assert record2["axes"]["Chi phí"] == 100.0
-    assert record2["overall"] == 97.5
-    assert record2["level"]["level"] == 5 and record2["level"]["name_vi"] == "Chuyên gia"
-    # Only runs with an overall count: run 1 has none (no cost baseline yet).
-    assert second["official"]["runs"] == 1 and second["official"]["overall"] == 97.5
+    assert record2["overall"] == 66.7 and record2["overall_axes"] == 7
+    assert second["official"]["runs"] == 2 and second["official"]["overall"] == 66.7
+    assert second["official"]["official"] is False
     # A networked run is stamped allowlist + gate_set None and never joins the official set.
     out3 = state / "bench" / "run3"
     out3.mkdir(parents=True)
@@ -506,5 +565,78 @@ def test_write_bench_criteria_stamps_overall_and_excludes_network_runs(tmp_path)
     record3 = third["runs"][0]
     assert record3["network"] == {"mode": "allowlist", "hosts": ["api.example.com"]}
     assert record3["gate_set"] is None and record3["level_unstable"] is None
-    assert third["official"]["runs"] == 1       # the networked run did not join
+    assert third["official"]["runs"] == 2       # the networked run did not join
     assert bc.radar_data(record2["axes"])[0] == {"axis": "Coding", "key": "coding", "score": 100.0}
+
+
+def test_write_bench_criteria_cost_usd_budget_from_spend_journal(tmp_path):
+    """Chi phí on a paid worker: the driver grades the USD budget from
+    the relay spend journal lines tagged with the task's run id (summed
+    per task), and a task with no cost measurement fails with the
+    missing measurement recorded in the stamp."""
+    from poc.kaggle_worker.cli import write_bench_criteria
+    from poc.kaggle_worker.journal import Journal
+
+    state = tmp_path / "state"
+    journal = Journal(state / "journal")
+    # usd1 spent $0.30 over two relay charges; usd2 spent $0.80 (over its
+    # $0.50 budget); both2 spent $0.20; both1 spent $0.90 (over budget
+    # although its GPU time is inside the GPU budget).
+    for tag, usd in (("bench-usd1-000000", 0.12), ("bench-usd1-000000", 0.18),
+                     ("bench-usd2-000000", 0.80), ("bench-both2-000000", 0.20),
+                     ("bench-both1-000000", 0.90), ("bench-unrelated-000000", 5.00)):
+        journal.write("spend", {"worker": "relay-x", "model": "m", "tag": tag,
+                                "usd": usd, "estimated": False})
+    v1_tasks = {}
+    for task_id in ("usd1", "usd2", "usd3", "usd4", "usd5"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Chi phí"],
+                                     cost_budget_usd=0.5)
+    for task_id in ("both1", "both2"):
+        v1_tasks[task_id] = _v1_task(tmp_path, task_id, "code", ["Chi phí"],
+                                     cost_budget_gpu_minutes=2, cost_budget_usd=0.5)
+
+    def code(task_id, gpu=None, **extra):
+        outcome = {"id": task_id, "kind": "code", "axis": "Chi phí",
+                   "axes": ["Chi phí"], "passed": True, "wall_seconds": 50.0,
+                   "task_id": f"bench-{task_id}-000000", **extra}
+        if gpu is not None:
+            outcome["gpu_seconds"] = gpu
+        return outcome
+
+    results = {"started": "2026-12-02 04:00", "models": {"paid-model": {"code": [], "v1": [
+        code("usd1"),                       # $0.30 <= $0.50 -> pass
+        code("usd2"),                       # $0.80 > $0.50 -> fail
+        code("usd3", usd=0.0),              # no spend line, no GPU -> missing measurement
+        code("usd4", usd=0.40),             # outcome USD fallback -> pass
+        code("usd5", cost_usd=-0.5),        # malformed measurement -> missing, no crash
+        code("both1", gpu=60.0),            # GPU 1min ok, USD $0.90 over -> fail
+        code("both2", gpu=60.0),            # both within -> pass
+    ]}}}
+    out = state / "bench" / "usd-run"
+    out.mkdir(parents=True)
+    criteria = write_bench_criteria(results, out, state_dir=state,
+                                    network={"mode": "offline", "hosts": []},
+                                    gate_set="gate-v1", v1_tasks=v1_tasks)
+    record = criteria["runs"][0]
+    assert record["axes_counts"]["Chi phí"] == {"passed": 3, "total": 7}
+    assert record["axes"]["Chi phí"] == 42.9
+    by_id = {row["task_id"]: row for row in record["tasks"]}
+    assert by_id["usd1"]["passed"] is True
+    assert by_id["usd1"]["cost_usd"] == 0.30        # two spend lines summed
+    assert by_id["usd1"]["cost_budget_usd"] == 0.5
+    assert by_id["usd1"]["cost_graded_bases"] == ["usd"]
+    assert by_id["usd1"]["cost_missing_measurements"] == []
+    assert by_id["usd2"]["passed"] is False and by_id["usd2"]["cost_usd"] == 0.80
+    # No measurement anywhere: fail, with the gap named in the stamp.
+    assert by_id["usd3"]["passed"] is False and by_id["usd3"]["checker_passed"] is True
+    assert by_id["usd3"]["cost_usd"] is None and by_id["usd3"]["cost_gpu_minutes"] is None
+    assert by_id["usd3"]["cost_graded_bases"] == []
+    assert by_id["usd3"]["cost_missing_measurements"] == ["usd"]
+    assert by_id["usd4"]["passed"] is True and by_id["usd4"]["cost_usd"] == 0.40
+    assert by_id["usd5"]["passed"] is False and by_id["usd5"]["cost_usd"] is None
+    assert by_id["usd5"]["cost_missing_measurements"] == ["usd"]
+    # Both budgets declared and both measured: both must hold.
+    assert by_id["both1"]["passed"] is False
+    assert by_id["both1"]["cost_graded_bases"] == ["gpu_minutes", "usd"]
+    assert by_id["both2"]["passed"] is True
+    assert by_id["both2"]["cost_gpu_minutes"] == 1.0 and by_id["both2"]["cost_usd"] == 0.20

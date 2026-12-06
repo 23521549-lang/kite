@@ -302,11 +302,17 @@ def test_upload_filters_via_api(site):
     client = site["client"]
     client.post("/api/knowledge", files={"file": ("chung.md", b"# c\n", "text/markdown")},
                 data={"scope": "global", "tags": "docs"}, headers=headers)
+    # scope 'environment' phải trỏ vào môi trường có thật (id ma → 404).
+    ghost = client.post("/api/knowledge", files={"file": ("ma.md", b"# m\n", "text/markdown")},
+                        data={"scope": "environment", "environment_id": "env-ma", "tags": "docs"},
+                        headers=headers)
+    assert ghost.status_code == 404, ghost.text
+    env_id = str(site["store"].add_repo("envrepo", "/tmp/envrepo", ""))
     env = client.post("/api/knowledge", files={"file": ("rieng.md", b"# r\n", "text/markdown")},
-                      data={"scope": "environment", "environment_id": "env-1", "tags": "docs"},
+                      data={"scope": "environment", "environment_id": env_id, "tags": "docs"},
                       headers=headers).json()
     assert client.get("/api/knowledge", params={"scope": "environment"}, headers=headers).json()["documents"][0]["doc_id"] == env["doc_id"]
-    assert client.get("/api/knowledge", params={"environment_id": "env-1"}, headers=headers).json()["documents"][0]["doc_id"] == env["doc_id"]
+    assert client.get("/api/knowledge", params={"environment_id": env_id}, headers=headers).json()["documents"][0]["doc_id"] == env["doc_id"]
     assert len(client.get("/api/knowledge", params={"tag": "docs"}, headers=headers).json()["documents"]) == 2
     assert client.get("/api/knowledge", params={"tag": "khong-co"}, headers=headers).json()["documents"] == []
 

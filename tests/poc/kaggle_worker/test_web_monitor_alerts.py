@@ -334,6 +334,59 @@ def test_passed_auth_is_honoured_over_the_fallback(alert_site):
     assert TestClient(app2, base_url="https://testserver").get("/api/monitor/alerts").status_code == 200
 
 
+def test_fallback_non_ascii_csrf_header_is_403_not_500(alert_site):
+    """Đường dự phòng của _write_auth (auth=None): header CSRF non-ASCII → 403.
+
+    Cùng lớp B6/A9: server thật giải header theo latin-1, compare_digest(str)
+    ném TypeError với chuỗi non-ASCII. Gọi ASGI thô như test A9 vì
+    TestClient/httpx không gửi được header byte lạ."""
+    import asyncio
+
+    from fastapi import FastAPI
+
+    headers = signed_in(alert_site)
+    csrf = headers["X-CSRF-Token"].encode()
+    cookie_pairs = "; ".join(f"{name}={value}"
+                             for name, value in alert_site["client"].cookies.items())
+    token = dict(alert_site["client"].cookies.items())[alert_site["ctx"].cookie]
+    row = alert_site["ctx"].store.session(sec.digest(token))
+    assert row is not None
+
+    app = FastAPI()
+    register_monitor_alert_routes(app, alert_site["ctx"])   # no auth: the fallback guards writes
+    body = json.dumps({"worker_id": RELAY, "metric": "cost_day_pct", "threshold": 80}).encode()
+
+    async def call(csrf_value: bytes):
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {"type": "http", "http_version": "1.1", "method": "POST",
+                 "scheme": "https", "path": "/api/monitor/alerts",
+                 "raw_path": b"/api/monitor/alerts", "query_string": b"",
+                 "root_path": "",
+                 "headers": [(b"host", b"testserver"), (b"cookie", cookie_pairs.encode()),
+                             (b"content-type", b"application/json"),
+                             (b"user-agent", (row.agent or "").encode()),
+                             (b"x-csrf-token", csrf_value)],
+                 "client": (row.ip or "testclient", 50000), "server": ("testserver", 443)}
+        await app(scope, receive, send)
+        status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+        payload = b"".join(m.get("body", b"") for m in messages
+                           if m["type"] == "http.response.body")
+        return status, payload
+
+    status, payload = asyncio.run(call(b"\xff\xfe"))
+    assert status == 403 and b"CSRF" in payload
+    # Token đúng qua cùng đường dự phòng vẫn qua: rule được tạo (201).
+    status, _payload = asyncio.run(call(csrf))
+    assert status == 201
+
+
 def test_metric_values_come_from_ledger_config_and_journal(alert_site):
     alert_site["ledger"].add(RELAY, 5.0, NOW)   # 50% of the 10 USD daily cap, 5% monthly
     values = metric_values(alert_site["ctx"])

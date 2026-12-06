@@ -1,0 +1,622 @@
+/* Trình duyệt Kite (KaggleScreen): khung kiểu trình duyệt, giữ màu Kite.
+   Khung giữ nguyên màu tối ở cả hai chế độ sáng/tối — như mặt màn hình .screen
+   trong app.css: nội dung là ảnh JPEG từ trình duyệt xa, không phải chữ UI.
+   Mọi số đo/màu dưới đây lấy từ file demo (moi-truong-kite.html):
+   .browser-frame, .bw-tabbar/.bw-tab/.bw-tabx/.bw-newtab/.bw-stop/.bw-winclose,
+   .bw-nav/.bw-urlwrap/.bw-lock/.bw-url, .kb-login*, .kb-blank. */
+
+.kite-browser {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: #17171d;
+  color: #e6e6e6;
+  border: 1px solid #2a2a34;
+  border-radius: 14px;
+  padding: 12px 14px;
+}
+
+/* Trang Trình duyệt: lấp đầy khung chính. Shell đã bỏ top bar 52px (P0-2,
+   lane shell-syn). Cờ đã đăng ký từ trước bởi lane LOG §3, DIFF §4,
+   UX §2.1 + §3 nói "thành calc(100dvh - 32px)" — cờ đó giả định padding
+   Main còn 16px+16px, nhưng shell đã merge dùng đúng padding demo
+   (.kite-main 22px 24px 40px, đo thật ở probe syn). Đo thật trên build đã
+   ghép (cổng 8849, Chrome thật): với trừ 32px, khung desktop 1160×868 @
+   (256,22), docH 930 — demo là 1160×862 @ (256,22), docH 924. Trừ 38px
+   cho đúng số demo: khung 1160×862, docH 924 (demo tự cuộn 24px, xem
+   diff lane §2.19 — khớp demo, không phải lỗi). Giữ 84px cũ sẽ làm khung
+   ngắn hơn 52px (dải tối thừa ở đáy). */
+.kite-browser--page {
+  height: calc(100dvh - 38px);
+}
+
+/* Mobile: shell mobile hiện nav ngang nhiều hàng trên đầu (theo demo §11),
+   đo thật cao 273.6px ở 390px; khung bắt đầu ở y=291.6 (nav + padding-top
+   Main 18px). Demo mobile: khung chạy tới mép dưới viewport (y 209→843,
+   diff lane §2.18). Trừ 292px (= 273.6 + 18, làm tròn) để khung kết thúc
+   ở ~843.6 ≈ mép dưới viewport. */
+@media (max-width: 768px) {
+  .kite-browser--page {
+    /* Đo thật Pha 2 (390×844): khung bắt đầu y=297 nên trừ 297 để đáy
+       khung chạm đúng mép dưới viewport như demo mobile (trừ 292 cũ
+       làm khung tràn 5px dưới mép). */
+    height: calc(100dvh - 297px);
+    min-height: 360px;
+  }
+}
+
+/* Trong modal ở trang Worker: khung ngắn hơn, vẫn giữ tab + địa chỉ. */
+.kite-browser--modal {
+  height: min(72dvh, 780px);
+  min-height: 420px;
+}
+
+/* Thanh tab: đứng yên, chỉ nội dung web bên trong cuộn. Demo .bw-tabbar:
+   padding 2px 2px 10px, viền dưới #23232c, gap 6px. */
+.kite-browser__tabbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 10px;
+  border-bottom: 1px solid #23232c;
+  background: transparent;
+}
+
+/* Demo .bw-tab: nền #101016, viền #2e2e3a, bo 9px, padding 6px 8px 6px 11px,
+   13px, chữ #dcdce6, rộng tối đa 280px; tab đang mở nền #1d1d25, viền #3a3a4a. */
+.kite-browser__tab {
+  display: flex;
+  min-width: 0;
+  max-width: 280px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 11px;
+  border: 1px solid #2e2e3a;
+  border-radius: 9px;
+  background: #101016;
+  color: #dcdce6;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.kite-browser__tab:hover {
+  background: #26262f;
+}
+
+.kite-browser__tab--active {
+  background: #1d1d25;
+  color: #dcdce6;
+  border-color: #3a3a4a;
+}
+
+/* Favicon globe của tab (demo .bw-fav): 15px, màu xanh nhạt #7fb2f0. */
+.kite-browser__tab-fav {
+  display: flex;
+  flex: none;
+  color: #7fb2f0;
+}
+
+.kite-browser__tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+/* Demo .bw-tabx: 22×22, bo 6px, chữ muted, hover nền #26262f chữ trắng. */
+.kite-browser__tab-close {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9a9aa8;
+  cursor: pointer;
+}
+
+.kite-browser__tab-close:hover {
+  background: #26262f;
+  color: #fff;
+}
+
+/* Nút "+" mở tab mới (demo .bw-newtab): 28×34px, ngay sau tab cuối. */
+.kite-browser__newtab {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #dcdce6;
+  cursor: pointer;
+}
+
+.kite-browser__newtab:hover {
+  background: #26262f;
+}
+
+/* Nút "Dừng trình duyệt" (demo .bw-stop): nền trong suốt, chữ #e8a0a0,
+   viền #5a2b2b, bo 8px, padding 5px 11px, 12.5px/600, cao tối thiểu 30px;
+   hover nền #3a1d1d chữ #ffb4b4; tắt thì mờ 0.38. */
+.kite-browser__stop {
+  margin-left: auto;
+  flex: none;
+  background: transparent;
+  color: #e8a0a0;
+  border: 1px solid #5a2b2b;
+  border-radius: 8px;
+  padding: 5px 11px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  min-height: 30px;
+  cursor: pointer;
+}
+
+.kite-browser__stop:hover:not(:disabled) {
+  background: #3a1d1d;
+  color: #ffb4b4;
+}
+
+.kite-browser__stop:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* Nút × ẩn trình duyệt (demo .bw-winclose): 32×32, bo 8px, chữ muted,
+   hover nền #26262f chữ trắng. Chỉ ẩn (xem hideBrowser), không dừng hẳn. */
+.kite-browser__hide {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #9a9aa8;
+  cursor: pointer;
+}
+
+.kite-browser__hide:hover {
+  background: #26262f;
+  color: #fff;
+}
+
+/* Thanh địa chỉ (demo .bw-nav): không nền/viền riêng, padding-top 9px. */
+.kite-browser__toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 9px 2px 0;
+  background: transparent;
+  border: none;
+}
+
+/* Icon ‹ › ↻ của Mantine ActionIcon: màu mặc định của Mantine (#696969 khi
+   tắt) tối hơn hẳn demo — demo .kb-nav dùng chữ #dcdce6, tắt thì mờ 0.38
+   như nút Dừng. Ghi đè trong file trang, không đụng theme chung. */
+.kite-browser__toolbar .mantine-ActionIcon-root {
+  color: #dcdce6;
+}
+
+.kite-browser__toolbar .mantine-ActionIcon-root:hover:not(:disabled) {
+  background: #26262f;
+}
+
+.kite-browser__toolbar .mantine-ActionIcon-root:disabled {
+  color: #dcdce6;
+  opacity: 0.38;
+}
+
+/* Ô URL (demo .bw-urlwrap): nền #0a0a0f, viền #26262f, bo tròn, lề trái 6px;
+   focus thì viền accent. Chữ URL mono 12.5px như demo .bw-url. */
+.kite-browser__address {
+  flex: 1;
+  min-width: 0;
+  margin-left: 6px;
+}
+
+.kite-browser__address input {
+  background: #0a0a0f;
+  border-color: #26262f;
+  color: #e6e6ee;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12.5px;
+}
+
+.kite-browser__address:focus-within input {
+  border-color: #6c6ce5;
+}
+
+/* Icon khóa trong ô URL (demo .bw-lock): 13px, màu mờ #6d6d7c. */
+.kite-browser__lock {
+  display: flex;
+  color: #6d6d7c;
+}
+
+/* Dải ghi chú thoáng qua (trang ngoài bị chặn, lỗi, mất kết nối): chỉ hiện
+   khi có chuyện cần báo, không phải đoạn giải thích thường trực. Phủ
+   absolute trên mép trên viewport (Pha 2 Việc 4) — hàng riêng trong cột
+   flex làm viewport nhảy 31px mỗi lần note bật/tắt (CLS 1,03 khi socket
+   chập chờn lúc khởi động). */
+.kite-browser__note {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  padding: 6px 12px;
+  background: #2a230f;
+  color: #f0b85a;
+  font-size: 12.5px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Khung web (demo .kb-view/.mini-view): cách thanh địa chỉ 10px, viền
+   #2e2e3a, bo 9px; overflow hidden, không thanh cuộn hiện; trang web cuộn
+   bên trong Chromium xa (sự kiện wheel gửi lên BE), canvas chỉ hiển thị.
+   Nền #0e0e13 như trang tab trống của demo (.kb-blank). */
+.kite-browser__viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin-top: 10px;
+  border: 1px solid #2e2e3a;
+  border-radius: 9px;
+  overflow: hidden;
+  background: #0e0e13;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+/* Gốc scale ở giữa-trên (không phải trái-trên): hộp layout rộng bằng khung
+   gốc (1280px) được flex căn giữa trong viewport, nên scale quanh góc trái
+   đẩy ảnh đã thu nhỏ lệch trái đúng nửa phần thừa — ở 768px canvas bắt đầu
+   ở x=-224 thay vì mép trái khung, 24% màn hình từ xa bị cắt. Gốc giữa-trên
+   giữ tâm ảnh trùng tâm khung (dọc vẫn bám mép trên nhờ flex-start). */
+.kite-browser__canvas-wrap {
+  flex: none;
+  transform-origin: top center;
+  line-height: 0;
+}
+
+.kite-browser__canvas-wrap .screen {
+  width: 100%;
+  height: auto;
+  border-radius: 0;
+}
+
+/* Overlay phủ kín khung web: tab trống kiểu Claude + trạng thái chưa kết nối. */
+.kite-browser__overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  background: #0e0e13;
+  color: #e6e6ee;
+  text-align: center;
+  z-index: 1;
+}
+
+.kite-browser__overlay-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.kite-browser__overlay-subtitle {
+  font-size: 13px;
+  color: #9a9aa8;
+}
+
+.kite-browser__blank-globe {
+  color: #6d6d7c;
+}
+
+/* Đang mở trình duyệt thật (Chromium khởi động + trang Kaggle tải): skeleton
+   hình trang web trong khung tối — thanh đầu trang, khối nội dung, hai dòng
+   chữ — kèm một dòng ghi ngắn. Không vòng tròn quay (chuẩn skeleton Điểm 6
+   của Chat); shimmer tắt khi prefers-reduced-motion. */
+.kite-browser__overlay--opening {
+  justify-content: flex-start;
+  padding: 28px 24px;
+}
+
+.kite-browser__skel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  max-width: 560px;
+}
+
+.kite-browser__skel-bar,
+.kite-browser__skel-block {
+  position: relative;
+  overflow: hidden;
+  background: #1d1d25;
+  border: 1px solid #2e2e3a;
+  border-radius: 10px;
+}
+
+.kite-browser__skel-bar {
+  height: 16px;
+}
+
+.kite-browser__skel-bar--head {
+  width: 38%;
+  height: 26px;
+}
+
+.kite-browser__skel-block {
+  height: 180px;
+}
+
+.kite-browser__skel-bar::after,
+.kite-browser__skel-block::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, #26262f 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: kite-browser-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes kite-browser-shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kite-browser__skel-bar::after,
+  .kite-browser__skel-block::after {
+    animation: none;
+  }
+}
+
+/* Trạng thái chưa nối (demo .kb-login): nền #f7f7f9, chữ #1c1c22; đầu trang
+   trắng với brand Kaggle xanh #20a0e0 + dòng ghi chú; thẻ đăng nhập trắng
+   bo 12px, rộng tối đa 380px. Không có ô email/mật khẩu (xem KaggleScreen). */
+.kite-browser__overlay--offline {
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 0;
+  padding: 0;
+  background: #f7f7f9;
+  color: #1c1c22;
+  text-align: left;
+}
+
+.kite-browser__login-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 22px;
+  border-bottom: 1px solid #e3e3e8;
+  background: #fff;
+}
+
+.kite-browser__login-brand {
+  font-weight: 800;
+  font-size: 19px;
+  /* line-height mặc định của Be Vietnam Pro là 29.45px → đầu trang cao
+     58.4px, hơn demo 7.6px (D-HEADER-H). 19px × 1.2 = 22.8px → đầu trang
+     14 + 14 + 22.8 = 50.8px đúng demo; dòng tag 12.5px ngắn hơn nên không
+     bị ảnh hưởng ở desktop. */
+  line-height: 1.2;
+  color: #20a0e0;
+  letter-spacing: -0.01em;
+}
+
+.kite-browser__login-tag {
+  font-size: 12.5px;
+  color: #6d6d7c;
+}
+
+.kite-browser__login-body {
+  flex: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 28px 16px;
+  overflow: auto;
+}
+
+.kite-browser__login-card {
+  background: #fff;
+  border: 1px solid #e3e3e8;
+  border-radius: 12px;
+  padding: 26px 28px;
+  width: 100%;
+  max-width: 380px;
+  box-shadow: 0 6px 24px rgba(20, 20, 40, 0.08);
+}
+
+.kite-browser__login-card h4 {
+  margin: 0 0 4px;
+  font-size: 19px;
+  font-weight: 700;
+  color: #1c1c22;
+}
+
+.kite-browser__login-card p {
+  margin: 0 0 16px;
+  font-size: 13.5px;
+  color: #5c5c68;
+}
+
+.kite-browser__login-status {
+  background: #fdecec;
+  border: 1px solid #f0b4b4;
+  color: #a02c2c;
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 13px;
+  margin-bottom: 14px;
+}
+
+.kite-browser__login-state {
+  font-size: 13px;
+  color: #5c5c68;
+  margin-bottom: 14px;
+}
+
+/* Nút mở trình duyệt trong thẻ (demo .kb-login-btn): nền #20a0e0, chữ trắng,
+   bo 8px, full-width, 15px/700, cao tối thiểu 44px; hover #1b8cc4. */
+.kite-browser__login-btn {
+  width: 100%;
+  background: #20a0e0;
+  color: #fff;
+  border: 0;
+  border-radius: 8px;
+  padding: 11px;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.kite-browser__login-btn:hover:not(:disabled) {
+  background: #1b8cc4;
+}
+
+.kite-browser__login-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.kite-browser__login-forget {
+  display: block;
+  margin: 12px auto 0;
+  padding: 4px 0;
+  background: transparent;
+  border: 0;
+  color: #e05252;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.kite-browser__login-forget:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* Mobile (demo @media max-width:560px): tab co còn 190px. */
+@media (max-width: 560px) {
+  .kite-browser__tab {
+    max-width: 190px;
+  }
+
+  /* D-MOBILE-TAB: tab mobile chỉ rộng 118.5px, nhãn cắt "Đăn…" (demo ~127px,
+     "Đăng…"). Nút Dừng + × giữ nguyên cỡ demo nên chỉ còn cách nới tab bằng
+     cách thu padding tab (11px → 8px trái) và gap thanh tab (6px → 4px):
+     tiết kiệm ~11px → tab ~129px, nhãn đủ chỗ cho "Đăng…". */
+  .kite-browser__tabbar {
+    gap: 4px;
+  }
+
+  .kite-browser__tab {
+    padding: 6px 6px 6px 8px;
+  }
+}
+
+/* Hộp xác nhận Dừng/Quên đăng nhập kiểu demo (.kb-confirm-box): hộp 420px,
+   nền panel, viền card, bo 12px; nút Hủy viền, nút xác nhận đỏ #c23b3b.
+   Modal render qua portal nên class đi theo classNames của Modal. */
+.mantine-Modal-content.kite-confirm-content {
+  background: #17171d;
+  border: 1px solid #2a2a34;
+  border-radius: 12px;
+}
+
+.mantine-Modal-header.kite-confirm-header {
+  background: #17171d;
+  padding: 22px 24px 0;
+}
+
+.mantine-Modal-title.kite-confirm-title {
+  font-size: 16.5px;
+  font-weight: 700;
+  color: #f2f2f5;
+}
+
+.mantine-Modal-close.kite-confirm-close {
+  color: #9a9aa8;
+}
+
+.mantine-Modal-body.kite-confirm-body {
+  padding: 8px 24px 22px;
+}
+
+.kite-confirm-text {
+  margin: 0;
+  color: #9a9aa8;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.kite-confirm-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+  flex-wrap: wrap;
+}
+
+.mantine-Button-root.kite-confirm-cancel {
+  background: transparent;
+  color: #f2f2f5;
+  border: 1px solid #2a2a34;
+  border-radius: 8px;
+  height: 42px;
+  min-height: 42px;
+  padding: 0 18px;
+  font-weight: 600;
+  font-size: 14.5px;
+}
+
+.mantine-Button-root.kite-confirm-cancel:hover {
+  background: #1d1d25;
+}
+
+.mantine-Button-root.kite-confirm-del {
+  background: #c23b3b;
+  color: #fff;
+  border: 1px solid #c23b3b;
+  border-radius: 8px;
+  height: 42px;
+  min-height: 42px;
+  padding: 0 16px;
+  font-weight: 700;
+  font-size: 14.5px;
+}
+
+.mantine-Button-root.kite-confirm-del:hover {
+  background: #a92f2f;
+}

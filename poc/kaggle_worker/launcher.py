@@ -241,12 +241,18 @@ class KaggleLauncher:
         loaded = 0
         for worker_id in self.providers:
             path = self._token_file(worker_id)
+            if path.is_symlink():
+                continue  # a launch-token digest file is Kite-written; a link is not ours
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if isinstance(saved, dict) and saved.get("expires_at", 0) > self.clock():
-                self.gateway.set_launch_token(worker_id, str(saved["digest"]), float(saved["expires_at"]))
+            if not isinstance(saved, dict):
+                continue
+            digest, expires = saved.get("digest"), saved.get("expires_at")
+            if (isinstance(digest, str) and digest and isinstance(expires, (int, float))
+                    and not isinstance(expires, bool) and expires > self.clock()):
+                self.gateway.set_launch_token(worker_id, digest, float(expires))
                 loaded += 1
         return loaded
 
@@ -255,13 +261,21 @@ class KaggleLauncher:
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
         expires_at = self.clock() + hours * 3600 + 1800
         path = self._token_file(worker_id)
+        if path.parent.is_symlink():
+            raise OSError(f"{path.parent} is a symlink; refusing to write launch tokens through it")
         path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(path.parent, 0o700)
-        temp = path.with_name(path.name + ".tmp")
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"digest": digest, "expires_at": expires_at}, stream)
-        os.replace(temp, path)
+        # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted
+        # "<name>.tmp" symlink is never written through.
+        fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"digest": digest, "expires_at": expires_at}, stream)
+            os.replace(temp, path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
         self.gateway.set_launch_token(worker_id, digest, expires_at)
         return token
 
@@ -498,8 +512,8 @@ class KaggleLauncher:
         when the owner switched "Kite tự bấm" on for this worker."""
         if self.browser is None:
             state.state = "error"
-            state.detail = ("launch.via: browser cần trình duyệt Kite: pip install -e .[browser] rồi "
-                            "playwright install --with-deps chromium, restart kite-gateway")
+            state.detail = ("launch.via: browser cần trình duyệt Kite — cài trình duyệt cho Kite "
+                            "trên máy Kite (Playwright + Chromium) rồi khởi động lại gateway")
             return
         clicks = bool(self.auto_click(state.worker_id))
         try:
@@ -593,8 +607,8 @@ class KaggleLauncher:
                                 + (f": {why}" if why else f": {detail}" if detail else "")
                                 + ("; nếu lỗi Secret, đặt launch.token: per-launch"
                                    if state.spec.token == "kaggle-secret" and status == "error" else "")
-                                + (f"; đã lỗi {state.failures} lần liền: Kite ngừng tự bật, sửa xong chạy "
-                                   f"kite worker start {state.worker_id} --force" if state.failures >= MAX_FAILURES
+                                + (f"; đã lỗi {state.failures} lần liền: Kite ngừng tự bật, sửa xong khởi động lại "
+                                   f"worker {state.worker_id} ở trang Worker" if state.failures >= MAX_FAILURES
                                    else ""))
                 self._record(state, "failed", status=status, error=(why or detail)[:300])
                 self._tell("Kite: notebook worker bị lỗi",

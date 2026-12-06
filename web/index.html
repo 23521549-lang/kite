@@ -2,14 +2,72 @@
 <html lang="vi">
   <head>
     <meta charset="utf-8" />
+    <!-- Script boot ở đầu head, trước stylesheet: script chặn parser
+         ở cuối body phải chờ CSSOM (CSS về ~4,4s ở 400kbps) mới chạy
+         nên scheme áp muộn vài giây — nháy tối/sáng. Trong head trước
+         CSS, script chạy ngay khi về (~0,95s), scheme áp trước khung
+         hình đầu tiên, skeleton hiện ~1s không nháy (Pha 3 Việc 4). -->
+    <link rel="preload" as="script" href="/boot-skeleton.js" fetchpriority="high" />
+    <script src="/boot-skeleton.js" fetchpriority="high"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark light" />
     <meta name="referrer" content="no-referrer" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <title>Kite</title>
+    <!-- Boot skeleton (Pha 2 Việc 4): khung xương tĩnh hiện ngay khi HTML
+         về, trước khi bundle JS chạy — mạng chậm không còn màn trống đen
+         vài giây (đo 400kbps: 3s đầu trống). Hình khớp PageFallback của
+         App (rail theo trạng thái panel đã lưu + thanh tiêu đề + 2 khối +
+         khối rộng); React thay #root khi mount nên skeleton này tự biến
+         mất. Style inline được CSP cho phép (style-src 'unsafe-inline');
+         script chỉnh scheme/nav/ngôn ngữ là file ngoài /boot-skeleton.js
+         vì CSP script-src 'self' chặn script inline. -->
+    <style>
+      body { margin: 0; background: #070709; }
+      .kite-boot-skel { display: flex; gap: 16px; min-height: 100vh; box-sizing: border-box; font-family: system-ui, sans-serif; }
+      .kite-boot-rail { flex: 0 0 64px; background: #17171d; border-right: 1px solid #23232c; }
+      html[data-boot-nav='expanded'] .kite-boot-rail { flex-basis: 232px; }
+      .kite-boot-main { flex: 1; min-width: 0; padding: 22px 24px; display: flex; flex-direction: column; gap: 16px; box-sizing: border-box; }
+      .kite-boot-bar, .kite-boot-block { position: relative; overflow: hidden; background: #1a1a21; border: 1px solid #2a2a34; border-radius: 10px; }
+      .kite-boot-bar-title { width: 220px; height: 28px; }
+      .kite-boot-row { display: flex; gap: 16px; }
+      .kite-boot-row .kite-boot-block { flex: 1; height: 180px; }
+      .kite-boot-block-wide { height: 240px; }
+      .kite-boot-bar::after, .kite-boot-block::after { content: ''; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.05) 50%, transparent 70%); transform: translateX(-100%); animation: kite-boot-shimmer 1.4s ease-in-out infinite; }
+      @keyframes kite-boot-shimmer { to { transform: translateX(100%); } }
+      @media (prefers-reduced-motion: reduce) { .kite-boot-bar::after, .kite-boot-block::after { animation: none; } }
+      @media (max-width: 720px) {
+        .kite-boot-skel { flex-direction: column; }
+        .kite-boot-rail, html[data-boot-nav='expanded'] .kite-boot-rail { flex: 0 0 56px; border-right: 0; border-bottom: 1px solid #23232c; }
+      }
+      html[data-mantine-color-scheme='light'] body { background: #ffffff; }
+      html[data-mantine-color-scheme='light'] .kite-boot-rail { background: #ffffff; border-color: #e9ecef; }
+      html[data-mantine-color-scheme='light'] .kite-boot-bar, html[data-mantine-color-scheme='light'] .kite-boot-block { background: #f8f9fa; border-color: #dee2e6; }
+      html[data-mantine-color-scheme='light'] .kite-boot-bar::after, html[data-mantine-color-scheme='light'] .kite-boot-block::after { background: linear-gradient(100deg, transparent 30%, rgba(0,0,0,.05) 50%, transparent 70%); }
+      /* Thẻ lỗi watchdog (boot-skeleton.js): bundle không mount sau 30s
+         thì skeleton nhường chỗ cho lỗi + nút tải lại, không treo vô hạn. */
+      .kite-boot-error { max-width: 420px; margin: 48px auto; padding: 20px; border: 1px solid #2a2a34; border-radius: 12px; background: #17171d; color: #f2f2f5; font-family: system-ui, sans-serif; }
+      .kite-boot-error p { margin: 0 0 14px; line-height: 1.5; }
+      .kite-boot-error button { padding: 8px 16px; border: 1px solid #3a3a46; border-radius: 8px; background: #23232c; color: #f2f2f5; font-size: 14px; cursor: pointer; }
+      html[data-mantine-color-scheme='light'] .kite-boot-error { border-color: #dee2e6; background: #ffffff; color: #212529; }
+      html[data-mantine-color-scheme='light'] .kite-boot-error button { border-color: #ced4da; background: #f8f9fa; color: #212529; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="kite-boot-skel" role="status" aria-label="Đang tải…">
+        <div class="kite-boot-rail" aria-hidden="true"></div>
+        <div class="kite-boot-main" aria-hidden="true">
+          <div class="kite-boot-bar kite-boot-bar-title"></div>
+          <div class="kite-boot-row">
+            <div class="kite-boot-block"></div>
+            <div class="kite-boot-block"></div>
+          </div>
+          <div class="kite-boot-block kite-boot-block-wide"></div>
+        </div>
+      </div>
+    </div>
+    <noscript><p style="color:#f2f2f5;font-family:system-ui,sans-serif;padding:24px">Kite cần JavaScript để chạy. / Kite needs JavaScript to run.</p></noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

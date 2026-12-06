@@ -182,3 +182,81 @@ def test_registered_future_adapter_refreshes_only_configured_provider_and_enable
         assert yaml.safe_load(config.read_text(encoding="utf-8"))["providers"][0]["enabled"] is True
     finally:
         unregister_provider_adapter(adapter_id)
+
+
+# ---------------------------------------------------------------- V4-6 perf
+
+def test_gateway_timeout_reads_fail_fast_mutations_keep_their_budget():
+    from poc.kaggle_worker.cli import _gateway_timeout_seconds
+
+    # Page-load reads: a hung gateway must surface as "down" in seconds.
+    assert _gateway_timeout_seconds("GET", "/status") == 3.0
+    assert _gateway_timeout_seconds("GET", "/kite/browser/status") == 3.0
+    assert _gateway_timeout_seconds("GET", "/kite/browser/token") == 3.0
+    # Long-running starts keep the 600s budget; other mutations keep 30s.
+    assert _gateway_timeout_seconds("POST", "/kite/wake") == 600.0
+    assert _gateway_timeout_seconds("POST", "/kite/browser/open") == 600.0
+    assert _gateway_timeout_seconds("POST", "/kite/switch") == 30.0
+    assert _gateway_timeout_seconds("POST", "/kite/stop") == 30.0
+
+
+def test_quota_cache_cold_start_does_not_block_on_a_slow_read():
+    import asyncio
+    import time as time_module
+
+    from poc.kaggle_worker.cli import _QuotaCache
+
+    def slow_read():
+        time_module.sleep(1.0)
+        return {"kaggle-han": {"status": "ok", "detail": "còn 10h"}}
+
+    async def scenario():
+        cache = _QuotaCache(slow_read, cold_wait=0.1)
+        started = time_module.monotonic()
+        first = await cache.get()
+        cold_seconds = time_module.monotonic() - started
+        assert first == {}                      # capped: page never waits on Kaggle
+        assert cold_seconds < 0.6
+        await asyncio.sleep(1.2)                # background refresh lands
+        assert await cache.get() == {"kaggle-han": {"status": "ok", "detail": "còn 10h"}}
+
+    asyncio.run(scenario())
+
+
+def test_quota_cache_fast_read_answers_immediately_and_stale_is_served():
+    import asyncio
+
+    from poc.kaggle_worker.cli import _QuotaCache
+
+    readings = [{"v": 1}, {"v": 2}]
+
+    def read():
+        return readings.pop(0)
+
+    async def scenario():
+        now = [1000.0]
+        cache = _QuotaCache(read, ttl=600.0, cold_wait=1.5, clock=lambda: now[0])
+        assert await cache.get() == {"v": 1}    # fast cold read: real value at once
+        assert await cache.get() == {"v": 1}    # fresh cache: no second read
+        now[0] += 601.0                          # expired: stale served, refresh behind
+        assert await cache.get() == {"v": 1}
+        await asyncio.sleep(0.05)
+        assert await cache.get() == {"v": 2}
+
+    asyncio.run(scenario())
+
+
+def test_quota_cache_fast_failure_still_raises_like_the_uncapped_await():
+    import asyncio
+
+    from poc.kaggle_worker.cli import _QuotaCache
+
+    def broken_read():
+        raise RuntimeError("kaggle cli hỏng")
+
+    async def scenario():
+        cache = _QuotaCache(broken_read, cold_wait=1.5)
+        with pytest.raises(RuntimeError, match="kaggle cli hỏng"):
+            await cache.get()
+
+    asyncio.run(scenario())

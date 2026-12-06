@@ -243,6 +243,9 @@ class TemporalActivityJournal:
         The lease is renewed while the operation runs and released on all normal
         exits. If renewal fails, the operation is cancelled and the result is
         rejected so a worker that lost ownership cannot publish a success.
+        Ownership is also re-checked synchronously at the return point, so a
+        takeover that lands between the last renewal tick and completion is
+        rejected instead of returning the result.
         """
         if not isinstance(resource_key, str) or not resource_key.strip():
             raise ValueError("resource_key must be a non-empty string")
@@ -281,7 +284,15 @@ class TemporalActivityJournal:
                 await asyncio.gather(operation_task, return_exceptions=True)
                 raise JournalError(f"lost exclusive writer lease for {key!r}") from renewal_error
             result = await operation_task
-            if lease_lost.is_set():
+            # Fencing re-check at the return point: the renewal tick only
+            # observes a lost lease every lease/3, so an operation that
+            # finishes after a takeover but before the next tick would
+            # otherwise publish a success. Renewing synchronously here is
+            # atomic against a concurrent claim (SQLite serializes the
+            # writers): it succeeds only while this owner still holds the
+            # row, and extends the lease so no winner can start before the
+            # release in the finally block. Mirrors _finish in run().
+            if lease_lost.is_set() or not self._renew_resource(key, owner):
                 raise JournalError(f"lost exclusive writer lease for {key!r}")
             return result
         finally:

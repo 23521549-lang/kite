@@ -789,3 +789,83 @@ def test_a_chat_only_model_gets_its_own_tool_less_agent_in_the_chat(tmp_path):
     assert "## Agent suy luận" in files["AGENTS.md"] and "đừng gọi `start_task` với model này" in files["AGENTS.md"]
     ops = KiteOps(config, db_path=tmp_path / "s.sqlite3", state_dir=tmp_path, allowed_roots=[tmp_path])
     assert "r1-distill" not in ops.base_models()                         # tasks can never name it
+
+
+def _ops_with_clock(tmp_path, now):
+    return KiteOps(make_config(tmp_path), db_path=tmp_path / "state" / "scheduler.sqlite3",
+                   state_dir=tmp_path / "state", allowed_roots=[tmp_path],
+                   connect=lambda _e: (_ for _ in ()).throw(AssertionError("no temporal in this test")),
+                   gateway_status=lambda: {"workers": []}, clock=lambda: now[0])
+
+
+def test_update_kite_plan_is_cached_within_ttl(monkeypatch, tmp_path):
+    """GET /api/system/update chay `git fetch` (~2,4s) moi lan mo trang Cai dat nen TTI
+    cua trang vuot 2s. Ke hoach cap nhat chi de hien thi nen duoc cache theo TTL
+    (600s): goi lan 2 trong TTL khong fetch lai; het TTL thi fetch lai."""
+    now = [1_000_000.0]
+    ops = _ops_with_clock(tmp_path, now)
+    calls = []
+
+    def fake_plan():
+        calls.append(1)
+        return {"behind": 2, "head": "abc", "target": "def", "commits": ["c1"],
+                "dirty": [], "notebook_changed": False}
+
+    monkeypatch.setattr("poc.kaggle_worker.update.plan", fake_plan)
+    monkeypatch.setattr("poc.kaggle_worker.stack.in_compose", lambda: False)
+    first = asyncio.run(ops.update_kite(False))
+    second = asyncio.run(ops.update_kite(False))
+    assert first == second and first["confirm_needed"] is True
+    assert len(calls) == 1, "goi lan 2 trong TTL khong duoc fetch lai"
+    now[0] += 601  # qua TTL 600s
+    asyncio.run(ops.update_kite(False))
+    assert len(calls) == 2, "het TTL phai fetch lai ke hoach moi"
+
+
+def test_update_kite_plan_error_is_cached_briefly(monkeypatch, tmp_path):
+    """Viec 8: ke hoach loi tam thoi (fetch hong) cache 60s de trang Cai dat khong
+    tra ~2s fetch moi lan mo khi mang loi; het TTL thi thu lai, va refresh=True
+    (nut Kiem tra) ep fetch moi ngay. Loi no_upstream la cau hinh nhanh, khong
+    tu het, nen cache 600s nhu ket qua thanh cong."""
+    now = [1_000_000.0]
+    ops = _ops_with_clock(tmp_path, now)
+    calls = []
+
+    def fake_plan_error():
+        calls.append(1)
+        return {"error": "git fetch lỗi: network"}
+
+    monkeypatch.setattr("poc.kaggle_worker.update.plan", fake_plan_error)
+    monkeypatch.setattr("poc.kaggle_worker.stack.in_compose", lambda: False)
+    assert asyncio.run(ops.update_kite(False))["error"].startswith("git fetch lỗi")
+    assert asyncio.run(ops.update_kite(False))["error"].startswith("git fetch lỗi")
+    assert len(calls) == 1, "loi tam thoi phai duoc cache trong TTL ngan"
+    now[0] += 61  # qua TTL loi 60s
+    asyncio.run(ops.update_kite(False))
+    assert len(calls) == 2, "het TTL loi phai fetch lai"
+    asyncio.run(ops.update_kite(False, refresh=True))
+    assert len(calls) == 3, "refresh phai ep fetch moi bat ke cache"
+
+
+def test_update_kite_no_upstream_error_is_cached_like_success(monkeypatch, tmp_path):
+    """Viec 8: nhanh khong theo doi nhanh nao tren GitHub la loi cau hinh — deploy
+    do tra loi nay moi lan va truoc day khong bao gio cache, nen trang Cai dat
+    ton 1,9-2,3s moi lan mo. Cache 600s; refresh van ep fetch moi."""
+    now = [1_000_000.0]
+    ops = _ops_with_clock(tmp_path, now)
+    calls = []
+
+    def fake_plan_no_upstream():
+        calls.append(1)
+        return {"error": "nhánh hiện tại không theo dõi nhánh nào trên GitHub",
+                "error_code": "no_upstream"}
+
+    monkeypatch.setattr("poc.kaggle_worker.update.plan", fake_plan_no_upstream)
+    monkeypatch.setattr("poc.kaggle_worker.stack.in_compose", lambda: False)
+    first = asyncio.run(ops.update_kite(False))
+    second = asyncio.run(ops.update_kite(False))
+    assert first == second and first["error_code"] == "no_upstream"
+    assert len(calls) == 1, "no_upstream phai duoc cache trong TTL 600s"
+    now[0] += 601
+    asyncio.run(ops.update_kite(False))
+    assert len(calls) == 2, "het TTL phai fetch lai"

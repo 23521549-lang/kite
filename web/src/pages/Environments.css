@@ -1,0 +1,642 @@
+/* Trang Môi trường — style riêng của trang (không sửa app.css).
+   Giá trị đo từ demo moi-truong-kite (§2 demo-catalog.md):
+   nền #070709, panel #17171d, card #1a1a21, viền card #2a2a34,
+   accent #6c6ce5, xanh #3fb97c / #7ed6a8, vàng #e0a63e / #f0c169. */
+.env-page {
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background: #070709;
+}
+
+.env-page .env-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* F2 (SYN, sau merge shell): nút "Tạo môi trường" ở header — demo 145.8×40,
+   14.5px/600, nền #6c6ce5. Màu đã đúng nhờ theme shell (primaryColor kite);
+   Mantine sm mặc định chỉ cao 36px nên đặt chiều cao trực tiếp 40px. Giữ
+   font 14px của sm: đo A/B thật trên build đã ghép — 14px rộng 144.56px,
+   14.5px rộng 148.36px, demo 145.8px — giữ 14px lệch ít hơn (-1.24 so với
+   +2.56). */
+.env-page .env-create-btn {
+  --button-height: 40px;
+  height: 40px;
+}
+
+/* --- Thẻ môi trường (khớp demo .card) --- */
+.env-page .env-card {
+  background: #1a1a21;
+  border: 1px solid #2a2a34;
+  border-radius: 10px;
+  padding: 14px 16px 12px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.env-page .env-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.env-page .env-status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #55555f;
+  flex: 0 0 auto;
+}
+
+.env-page .env-status-dot.on {
+  background: #3fb97c;
+}
+
+.env-page .env-status-dot.dirty {
+  background: #e0a63e;
+}
+
+.env-page .env-name {
+  font-weight: 700;
+  font-size: 15.5px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Chip loại: GitHub tím viền accent; Mặc định vàng; Local xanh lá. */
+.env-page .env-kind-chip {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: #a5a5f5;
+  border: 1px solid #6c6ce5;
+  border-radius: 999px;
+  padding: 2px 7px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.env-page .env-kind-chip.default {
+  color: #f0c169;
+  border-color: #6b5420;
+  background: rgba(224, 166, 62, 0.08);
+}
+
+.env-page .env-kind-chip.local {
+  color: #8fd8b2;
+  border-color: #2f5a3e;
+}
+
+/* Chip trạng thái phải: nền #0c0c10, chữ SẠCH xanh / CHƯA SẠCH vàng. */
+.env-page .env-status-badge {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  background: #0c0c10;
+  border-radius: 6px;
+  padding: 3px 7px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.env-page .env-status-badge.clean {
+  color: #7ed6a8;
+}
+
+.env-page .env-status-badge.dirty {
+  color: #f0c169;
+}
+
+.env-page .env-repo-line {
+  margin-top: 10px;
+  min-height: 40px;
+}
+
+.env-page .env-repo-label {
+  color: #9a9aa8;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.env-page .env-repo-val {
+  font-size: 13px;
+  color: #e6e6ee;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.env-page .env-repo-val.empty {
+  color: #6d6d7c;
+  font-family: inherit;
+}
+
+.env-page .env-branch-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: #9a9aa8;
+}
+
+.env-page .env-bname {
+  color: #dcdce6;
+  font-weight: 600;
+  background: #1d1d25;
+  border: 1px solid #26262f;
+  border-radius: 6px;
+  padding: 2px 7px;
+}
+
+.env-page .env-head {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: #a5a5f5;
+}
+
+.env-page .env-clean-line {
+  margin-top: 8px;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.env-page .env-clean-line .env-cdot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.env-page .env-clean-line.clean {
+  color: #7ed6a8;
+}
+
+.env-page .env-clean-line.clean .env-cdot {
+  background: #3fb97c;
+}
+
+.env-page .env-clean-line.dirty {
+  color: #f0c169;
+}
+
+.env-page .env-clean-line.dirty .env-cdot {
+  background: #e0a63e;
+}
+
+/* Lưới 2×2 ô số liệu (nội dung giữ nguyên — gap 2.4 KHỚP). */
+.env-page .env-stat {
+  background: #1d1d25;
+  border: 1px solid #26262f;
+  border-radius: 8px;
+  padding: 8px 12px;
+  min-width: 0;
+}
+
+.env-page button.env-stat-btn {
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  background: #1d1d25;
+}
+
+.env-page button.env-stat-btn:hover {
+  border-color: #6c6ce5;
+  background: #23233a;
+}
+
+.env-page button.env-stat-btn:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+
+.env-page .env-stat-label {
+  display: block;
+  font-size: 12px;
+  color: var(--mantine-color-dimmed);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.env-page .env-stat-value {
+  display: block;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.env-page .env-spacer {
+  flex: 1;
+  min-height: 6px;
+}
+
+/* Chân thẻ: ghi chú trái + nút ⋯ góc dưới-phải. */
+.env-page .env-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  min-height: 36px;
+}
+
+.env-page .env-foot-meta {
+  font-size: 12px;
+  color: #6d6d7c;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.env-page .env-menu-wrap {
+  position: relative;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.env-page .env-btn-dots {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  padding: 0;
+  border: 1px solid #2a2a34;
+  background: #1d1d25;
+  color: #dcdce6;
+  font-size: 19px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.env-page .env-btn-dots:hover,
+.env-page .env-btn-dots[aria-expanded='true'] {
+  background: #26264a;
+  border-color: #34345e;
+  color: #fff;
+}
+
+.env-page .env-btn-dots:focus-visible {
+  outline: 2px solid #6c6ce5;
+  outline-offset: 2px;
+}
+
+/* Menu ⋯ (khớp demo .dots-menu): chỉ chữ, không icon; mở xuống dưới
+   khi đủ chỗ, ngược lên trên khi thiếu (logic trong openMenu). */
+.env-menu {
+  position: fixed;
+  z-index: 400;
+  width: 210px;
+  background: #1e1e28;
+  border: 1px solid #343442;
+  border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.env-menu button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #e6e6ee;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  min-height: 38px;
+  white-space: nowrap;
+  text-align: left;
+  cursor: pointer;
+}
+
+.env-menu button:hover:not(:disabled) {
+  background: #26264a;
+}
+
+.env-menu button:disabled {
+  opacity: 0.38;
+  color: #9a9aa8;
+  cursor: not-allowed;
+}
+
+.env-menu button.env-menu-danger:not(:disabled) {
+  color: #f08383;
+}
+
+.env-menu button.env-menu-danger:hover:not(:disabled) {
+  background: rgba(224, 82, 82, 0.12);
+  color: #ffb4b4;
+}
+
+.env-menu .env-menu-sep {
+  height: 1px;
+  background: #2e2e3a;
+  margin: 5px 4px;
+  flex: 0 0 auto;
+}
+
+/* Modal "Tạo môi trường" (khớp demo .modal): nền panel, bo 14px,
+   tiêu đề 20px/800, ô nhập nền #101016 viền #2e2e3a. */
+.env-modal-content {
+  background: #17171d;
+  border: 1px solid #2a2a34;
+  border-radius: 14px;
+}
+
+.env-modal-title {
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.env-modal-content .mantine-TextInput-input,
+.env-modal-content .mantine-PasswordInput-input,
+.env-modal-content .mantine-Select-input {
+  background: #101016;
+  border-color: #2e2e3a;
+}
+
+/* Dải header của modal Mantine có nền riêng (#242424 mặc định) nên phải
+   đặt lại cùng nền panel, nếu không modal thành 2 tông màu (D8/D9). */
+.env-modal-content .mantine-Modal-header {
+  background: #17171d;
+}
+
+/* Modal "Tạo môi trường" — khớp demo .modal (F3/D7), CHỈ modal này:
+   class env-create-modal gắn riêng ở CreateEnvironmentModal (4 modal khác
+   cũng dùng .env-modal-content nên không đặt ở đó).
+   - Ô nhập cao 40px (Mantine --input-height; Select cũng dùng biến này).
+   - Padding dọc 24px trên / 22px dưới như demo (ngang giữ 16px của Mantine).
+   - Footer như demo .modal-foot: cách trường cuối 19px (gap 9 + margin 10;
+     gap nén từ 12 để bù dòng ghi chú PAT — xem CreateEnvironmentModal),
+     đường kẻ trên, đệm 16px. */
+/* Ô nhập cao 40px như demo (Mantine mặc định sm = 36px). Đặt biến + chiều
+   cao TRỰC TIẾP trên <input>: biến --input-height đặt ở tổ tiên (kể cả
+   .mantine-Input-wrapper) không đổi được giá trị tính ra trên input — đã
+   đo bằng diag: rule tổ tiên khớp + specificity cao hơn vẫn trả 36px. */
+.env-create-modal .mantine-TextInput-input,
+.env-create-modal .mantine-Select-input {
+  --input-height: 40px;
+  height: 40px;
+}
+
+.env-create-modal .mantine-Modal-header {
+  padding-top: 24px;
+}
+
+.env-create-modal .mantine-Modal-body {
+  padding-bottom: 22px;
+}
+
+.env-create-modal .env-modal-foot {
+  margin-top: 10px;
+  padding-top: 16px;
+  border-top: 1px solid #26262f;
+}
+
+.env-modal-content .mantine-TextInput-input:focus,
+.env-modal-content .mantine-PasswordInput-input:focus,
+.env-modal-content .mantine-Select-input:focus {
+  border-color: #6c6ce5;
+}
+
+/* Hàng 2 cột Loại + Nhánh trong form tạo (demo .form-grid). Không nằm dưới
+   .env-page: modal Mantine render qua portal ngoài cây .env-page. */
+.env-form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 14px;
+}
+
+/* Hàng bấm được trong modal Ngữ cảnh. Không nằm dưới .env-page: modal
+   Mantine render qua portal ngoài cây .env-page (cùng họ lỗi .env-form-row
+   đã sửa — rule có scope .env-page không khớp phần tử nào, hàng rơi về
+   kiểu nút mặc định của trình duyệt, D10). */
+button.env-ctx-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.env-ctx-row:hover:not(:disabled) {
+  border-color: #6c6ce5;
+  background: rgba(108, 108, 229, 0.1);
+}
+
+button.env-ctx-row:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Khung cuộn của trang: không hiện thanh cuộn. */
+.env-page .env-scroll,
+.env-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.env-page .env-scroll::-webkit-scrollbar,
+.env-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.env-required {
+  color: #e03131;
+}
+
+/* Skeletons (Việc 4): pure-CSS shimmer bars shaped like the card grid /
+   detail panels they stand in for — same shimmer language as Chat's
+   .chat-skel, page-local names. Deliberately NOT scoped under .env-page:
+   the detail view and the modals (portal) render outside .env-page, the
+   same trap .env-ctx-row already documents above. Shown only while data
+   is in flight; the real (possibly empty) content replaces them the
+   render the data lands. */
+.env-skel {
+  display: block;
+  border-radius: 6px;
+  background: linear-gradient(100deg, #20202a 40%, #2c2c3a 50%, #20202a 60%);
+  background-size: 200% 100%;
+  animation: env-shimmer 1.5s ease-in-out infinite;
+}
+@keyframes env-shimmer {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
+}
+/* Bars inside a bordered card sit on #1a1a21 / Mantine card surfaces, so
+   they shimmer one step lighter (same pairing as Chat's bubble bars). */
+.env-skel-card .env-skel,
+.env-skel-panel .env-skel {
+  background: linear-gradient(100deg, #26262f 40%, #34343f 50%, #26262f 60%);
+  background-size: 200% 100%;
+}
+/* Card skeleton: mirrors .env-card geometry (head, repo, branch, clean,
+   2×2 stat grid, foot) so the grid does not jump when cards land. */
+.env-skel-card {
+  background: #1a1a21;
+  border: 1px solid #2a2a34;
+  border-radius: 10px;
+  padding: 14px 16px 12px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.env-skel-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.env-skel-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+}
+.env-skel-name {
+  height: 14px;
+}
+.env-skel-chip {
+  width: 52px;
+  height: 18px;
+  border-radius: 999px;
+  flex: none;
+}
+.env-skel-badge {
+  width: 46px;
+  height: 18px;
+  border-radius: 6px;
+  margin-left: auto;
+  flex: none;
+}
+.env-skel-repo {
+  margin-top: 10px;
+  min-height: 40px;
+}
+.env-skel-repolabel {
+  width: 34px;
+  height: 10px;
+  margin-bottom: 5px;
+}
+.env-skel-repoval {
+  height: 12px;
+}
+.env-skel-branch {
+  height: 22px;
+  width: 58%;
+  margin-top: 8px;
+}
+.env-skel-clean {
+  height: 11px;
+  width: 72%;
+  margin-top: 10px;
+}
+.env-skel-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 12px;
+}
+.env-skel-stat {
+  background: #1d1d25;
+  border: 1px solid #26262f;
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+.env-skel-statlabel {
+  height: 10px;
+  margin-bottom: 6px;
+}
+.env-skel-statval {
+  height: 16px;
+}
+.env-skel-card-foot {
+  display: flex;
+  align-items: center;
+  margin-top: 10px;
+  min-height: 36px;
+}
+.env-skel-footmeta {
+  height: 10px;
+  width: 44%;
+}
+.env-skel-dots {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  margin-left: auto;
+  flex: none;
+}
+/* Bars for the context-modal row frames and the session-moves cell.
+   Generic line/table loadings use the shared kite-skel variants
+   (components/skeleton.css) instead. */
+.env-skel-line {
+  height: 11px;
+}
+.env-skel-rowmain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.env-skel-title {
+  height: 22px;
+}
+/* Context-modal row frame (mirrors button.env-ctx-row geometry; a div, so
+   the skeleton never looks clickable). */
+.env-skel-ctxrow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+}
+.env-skel-panel {
+  border: 1px solid #2a2a34;
+  border-radius: 10px;
+  padding: 16px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .env-skel {
+    animation: none;
+  }
+}

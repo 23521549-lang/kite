@@ -1,0 +1,20 @@
+# Gitleaks config for Kite (Security S10, vòng 3 Pha 4).
+# Default rules stay on everywhere. The one allowlist below covers test
+# fixtures only: the suite plants fake keys (sk-PLANTED…, lane-tagged
+# sk-a2-/sk-a3-/sk-a5-…, the RFC 4226 TOTP test vector) to prove real
+# secrets never leak into config, logs or responses. It silences only
+# generic-api-key under tests/ — every other rule (AWS, GitHub, private
+# keys, …) still scans the tests, and generic-api-key still scans all
+# shipped code. Verified 2026-12-04: history + worktree scans report
+# 0 findings with this config; without it, 16 findings, all fixtures.
+# Run it from the repository root (or pass --config .gitleaks.toml):
+# `gitleaks dir <subdir>` alone does not discover this file.
+title = "Kite gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Planted fake keys in test fixtures (generic-api-key only)"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)tests/''']

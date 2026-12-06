@@ -1,0 +1,146 @@
+/* Khung xương dùng chung (Việc 4 vòng 3 — Agent V4-5): mọi trạng thái chờ
+   dữ liệu hiện khung xương khớp hình nội dung sắp tới, không vòng quay.
+   Cùng ngôn ngữ hình với .kite-skel của App shell (app.css): khối viền +
+   vệt sáng chạy ngang, tắt chuyển động khi người dùng chọn giảm chuyển
+   động. Nạp ở main.tsx để khung xương của cổng ngôn ngữ (i18n) cũng có
+   kiểu ngay từ khung hình đầu. */
+
+.kite-skel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.kite-skel-line,
+.kite-skel-cell,
+.kite-skel-input,
+.kite-skel-block-lg {
+  position: relative;
+  overflow: hidden;
+  background: var(--mantine-color-default);
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 8px;
+}
+
+.kite-skel-line::after,
+.kite-skel-cell::after,
+.kite-skel-input::after,
+.kite-skel-block-lg::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, var(--mantine-color-default-hover) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: kite-skel-shimmer 1.4s ease-in-out infinite;
+}
+
+.kite-skel-line {
+  height: 14px;
+}
+
+.kite-skel-line-title {
+  height: 24px;
+  border-radius: 10px;
+}
+
+.kite-skel-line-sm {
+  height: 11px;
+}
+
+.kite-skel-input {
+  height: 36px;
+  border-radius: 10px;
+}
+
+.kite-skel-block-lg {
+  border-radius: 10px;
+}
+
+.kite-skel-flexrow {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.kite-skel-cell {
+  height: 16px;
+  flex: 1;
+  min-width: 0;
+}
+
+.kite-skel-table-head {
+  height: 32px;
+  border-radius: 8px;
+}
+
+.kite-skel-kv-label {
+  flex: 0 0 150px;
+  max-width: 40%;
+}
+
+.kite-skel-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+}
+
+.kite-skel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 10px;
+}
+
+.kite-skel-page-row {
+  display: flex;
+  gap: 16px;
+}
+
+.kite-skel-page-row > .kite-skel-block-lg {
+  flex: 1;
+}
+
+/* Chấm bước đang chạy (modal quét Connect): nhấp nháy tại chỗ thay vòng
+   quay — vẫn đọc được là "đang làm bước này" mà không quay. */
+.kite-step-pulse {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--mantine-color-kite-5, #6c6ce5);
+  animation: kite-step-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes kite-skel-shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes kite-step-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.78);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kite-skel-line::after,
+  .kite-skel-cell::after,
+  .kite-skel-input::after,
+  .kite-skel-block-lg::after {
+    animation: none;
+  }
+
+  .kite-step-pulse {
+    animation: none;
+  }
+}

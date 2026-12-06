@@ -44,6 +44,11 @@ def _as_str(body: dict, field: str) -> str:
     value = body[field]
     if not isinstance(value, str):
         raise HTTPException(400, f"trường {field} phải là chuỗi")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        # Lone surrogate: 400 rõ nghĩa thay vì lỗi codec lúc ghi SQLite (A6/D4).
+        raise HTTPException(400, f"trường {field} phải là văn bản UTF-8 hợp lệ") from None
     return value
 
 
@@ -58,7 +63,11 @@ def _parse_weekdays(value: Any) -> tuple[int, ...]:
 
 
 def _schedule_or_404(store: ScheduleStore, schedule_id: str) -> Schedule:
-    schedule = store.get(schedule_id)
+    try:
+        schedule = store.get(schedule_id)
+    except StoreError as exc:
+        # Kho lịch hỏng: 409 rõ nghĩa, không 500 trần (A6/D14).
+        raise HTTPException(409, f"không đọc được kho lịch: {exc}") from exc
     if schedule is None:
         raise HTTPException(404, f"không có lịch {schedule_id}")
     return schedule
@@ -89,7 +98,8 @@ def create_router(
             # the Workspace page reads ``data.schedules``.
             return {"schedules": [schedule.to_dict() for schedule in owned_store.list()]}
         except StoreError as exc:
-            raise HTTPException(500, str(exc)) from exc
+            # Kho lịch hỏng: 409 như các đường ghi, không 500 trần (A6/D14).
+            raise HTTPException(409, f"không đọc được kho lịch: {exc}") from exc
 
     @router.post("/api/schedules")
     async def create_schedule(request: Request):
@@ -98,12 +108,15 @@ def create_router(
         for field in ("plan_path", "kind", "run_at"):
             if field not in body:
                 raise HTTPException(400, f"thiếu trường {field}")
-        schedule = owned_store.create(
-            plan_path=_as_str(body, "plan_path"),
-            kind=_as_str(body, "kind"),
-            run_at=_as_str(body, "run_at"),
-            weekdays=_parse_weekdays(body.get("weekdays")),
-        )
+        try:
+            schedule = owned_store.create(
+                plan_path=_as_str(body, "plan_path"),
+                kind=_as_str(body, "kind"),
+                run_at=_as_str(body, "run_at"),
+                weekdays=_parse_weekdays(body.get("weekdays")),
+            )
+        except StoreError as exc:
+            raise HTTPException(409, f"không tạo được lịch: {exc}") from exc
         audit(session, "schedule_create", schedule.id)
         return JSONResponse(status_code=201, content=schedule.to_dict())
 
@@ -133,7 +146,18 @@ def create_router(
             changes["weekdays"] = _parse_weekdays(body["weekdays"])
         if "status" in body:
             changes["status"] = _as_str(body, "status")
-        updated = owned_store.update(schedule_id, **changes)
+        try:
+            updated = owned_store.update(schedule_id, **changes)
+        except StoreError as exc:
+            # Lịch vừa bị xóa ở tab khác giữa kiểm tra và ghi → 404 đúng
+            # nghĩa; kho hỏng thật → 409 (A6/D14).
+            try:
+                still_there = owned_store.get(schedule_id)
+            except StoreError:
+                still_there = True
+            if still_there is None:
+                raise HTTPException(404, f"không có lịch {schedule_id}") from exc
+            raise HTTPException(409, f"không sửa được lịch: {exc}") from exc
         audit(session, "schedule_update", schedule_id)
         return updated.to_dict()
 
@@ -141,7 +165,10 @@ def create_router(
     async def delete_schedule(schedule_id: str, request: Request):
         session = auth(request)
         _schedule_or_404(owned_store, schedule_id)
-        owned_store.delete(schedule_id)
+        try:
+            owned_store.delete(schedule_id)
+        except StoreError as exc:
+            raise HTTPException(409, f"không xóa được lịch: {exc}") from exc
         audit(session, "schedule_delete", schedule_id)
         return {"deleted": True, "id": schedule_id}
 

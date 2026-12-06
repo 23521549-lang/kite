@@ -113,14 +113,16 @@ def test_inventory_returns_flat_display_fields(site):
     # F2 fix: inventory items carry the flat fields the cards read, plus the
     # derived status — verified here with the same shapes the live demo seeds.
     headers = _signed_in(site)
+    src = site["path"] / "mcp-src"
+    src.mkdir()
     created = site["client"].post(
         "/api/connect/mcp",
         json={"name": "local", "kind": "source",
-              "config": {"path": str(site["path"]), "command": ["python3", "server.py"]}},
+              "config": {"path": str(src), "command": ["python3", "server.py"]}},
         headers=headers).json()
     assert created["command"] == "python3"
     assert created["args"] == ["server.py"]
-    assert created["source"] == str(site["path"])
+    assert created["source"] == str(src)
     assert created["status"] == "pending_scan"
     inventory = site["client"].get("/api/connect/inventory", headers=headers).json()
     item = inventory["mcp"][0]
@@ -151,10 +153,12 @@ def test_create_remote_mcp_seals_auth_and_never_returns_it(site):
 
 def test_mcp_scan_enable_disable_delete_flow(site, monkeypatch):
     headers = _signed_in(site)
+    src = site["path"] / "mcp-src"
+    src.mkdir()
     created = site["client"].post(
         "/api/connect/mcp",
         json={"name": "local", "kind": "source",
-              "config": {"path": str(site["path"]), "command": ["python3", "server.py"]}},
+              "config": {"path": str(src), "command": ["python3", "server.py"]}},
         headers=headers).json()
     tool_id = created["id"]
     assert created["enabled"] is False
@@ -209,6 +213,64 @@ def test_skill_family_mirrors_mcp_scan_enable_delete(site):
     assert disabled.status_code == 200
     deleted = site["client"].delete(f"/api/connect/skills/{skill_id}", headers=headers)
     assert deleted.json() == {"deleted": skill_id}
+
+
+def test_skill_default_scanner_missing_binary_fails_closed(site, monkeypatch):
+    """Scanner mặc định (skillshield+argus) mà binary vắng mặt: quét thật
+    phải fail-closed (verdict fail + skill-scanner-missing, Bật bị khóa)
+    trên mọi máy — ép vắng mặt tường minh thay vì phụ thuộc máy chạy.
+    Scanner có mặt và sạch thì pass và bật được."""
+    headers = _signed_in(site)
+    skill_dir = site["path"] / "skill-default-scanner"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("# skill\n")
+    created = site["client"].post(
+        "/api/connect/skills",
+        json={"name": "default-scanner-skill", "path": str(skill_dir)},
+        headers=headers)
+    assert created.status_code == 200, created.text
+    skill_id = created.json()["id"]
+    assert created.json()["config"]["scanner"] == engine.DEFAULT_SKILL_SCANNER
+
+    real_which = engine.shutil.which
+
+    def fake_which(name, *args, **kwargs):
+        if name in ("skillshield", "argus", "npx"):
+            return None
+        return real_which(name, *args, **kwargs)
+
+    with monkeypatch.context() as no_scanner:
+        no_scanner.setattr(engine.shutil, "which", fake_which)
+        scanned = site["client"].post(f"/api/connect/skills/{skill_id}/scan",
+                                      headers=headers)
+        assert scanned.status_code == 200, scanned.text
+        assert scanned.json()["verdict"] == "fail"
+        assert "skill-scanner-missing" in [f["rule"] for f in scanned.json()["findings"]]
+        assert site["client"].post(f"/api/connect/skills/{skill_id}/enable",
+                                   headers=headers).status_code == 400
+
+    def shield_runner(command, timeout):
+        assert command[0] == "skillshield"
+        payload = {"results": [{"skill": "SKILL.md", "risk_level": "SAFE",
+                                "findings": []}], "unscanned": []}
+        return 0, json.dumps(payload), ""
+
+    def argus_runner(command, timeout):
+        return 0, json.dumps({"findings": [],
+                              "tool": {"version": engine.ARGUS_VERSION}}), ""
+
+    pair = engine.SkillPairScanner(
+        shield=engine.SkillShieldScanner(runner=shield_runner),
+        argus=engine.ArgusScanner(runner=argus_runner))
+    monkeypatch.setitem(engine.SKILL_SCANNERS, engine.DEFAULT_SKILL_SCANNER, pair)
+    rescanned = site["client"].post(f"/api/connect/skills/{skill_id}/scan",
+                                    headers=headers)
+    assert rescanned.status_code == 200, rescanned.text
+    assert rescanned.json()["verdict"] == "pass"
+    assert rescanned.json()["scanner"] == engine.DEFAULT_SKILL_SCANNER
+    enabled = site["client"].post(f"/api/connect/skills/{skill_id}/enable",
+                                  headers=headers)
+    assert enabled.status_code == 200 and enabled.json()["enabled"] is True
 
 
 def test_create_skill_rejects_missing_path(site):

@@ -9,6 +9,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 
 HARNESS2_REPOSITORY = "https://github.com/google-research/harness2.git"
@@ -116,10 +117,21 @@ def bootstrap(repo: Path, data_dir: Path, *, dry_run: bool = False,
             f"  cli: {json.dumps(config['harness2']['cli'])}\n"
             "providers: []\n"
         )
-        temp = config_path.with_suffix(".yaml.tmp")
-        temp.write_text(yaml_text, encoding="utf-8")
-        temp.replace(config_path)
+        # Unique temp (mkstemp: O_EXCL, 0600 from birth): a planted
+        # "<name>.tmp" symlink is never written through.
+        fd, temp_name = tempfile.mkstemp(dir=config_path.parent, prefix=f".{config_path.name}.",
+                                         suffix=".tmp")
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(yaml_text)
+            os.replace(temp, config_path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
     env_path = repo / "deploy" / ".env"
+    if env_path.is_symlink():
+        raise BootstrapError("deploy/.env is a symlink; it must be the real 0600 file")
     if not env_path.exists():
         import secrets
         fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

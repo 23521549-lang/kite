@@ -76,3 +76,18 @@ def test_the_tool_marks_results_as_data_and_kite_knowledge_reindex_rebuilds(tmp_
     config.write_text("{}")
     assert cli.main(["--config", str(config), "knowledge", "reindex"]) == 0
     assert json.loads(capsys.readouterr().out)["documents"] == 1
+
+
+def test_binary_converted_markdown_is_skipped_not_indexed_as_garbage(tmp_path):
+    # Same family as the tree index (A3 observation): a converted.md that is
+    # not UTF-8 must be skipped by the BM25 sync — dropped from the index,
+    # never indexed as replacement-char garbage — while valid documents in
+    # the same sync stay searchable.
+    good = ingest_document(tmp_path, "deploy.md", DEPLOY.encode())["doc_id"]
+    bad = ingest_document(tmp_path, "bench.md", BENCH.encode())["doc_id"]
+    converted = tmp_path / "knowledge" / bad / "converted.md"
+    converted.write_bytes(b"\x89PNG\xff\xfe McNemar garbage \x80\x81\x00")
+    os.utime(converted, ns=(converted.stat().st_mtime_ns + 10**9,) * 2)
+    assert ki.search(tmp_path, "McNemar") == []
+    assert ki.search(tmp_path, "mat khau 2FA")[0]["doc_id"] == good
+    assert ki.rebuild(tmp_path)["documents"] == 1

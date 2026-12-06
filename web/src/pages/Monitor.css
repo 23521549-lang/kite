@@ -1,0 +1,241 @@
+/* Trang Giám sát — CSS riêng (không sửa app.css). */
+.monitor-map {
+  /* Nền + viền + bo góc đúng demo (.monmap-wrap: radial-gradient
+   * #15151f → #0b0b10, viền #26262f, radius 10px). Canvas 3D trong suốt
+   * (MonitorMap3D alpha) nên gradient hiện qua; bản 2D SVG cũng nằm trên
+   * nền này như demo (.monmap-wrap2d cùng gradient). */
+  background: radial-gradient(ellipse at 50% 42%, #15151f 0%, #0b0b10 78%);
+  border: 1px solid #26262f;
+  border-radius: 10px;
+  /* V6-2: bỏ padding 8px — khung đen 8px quanh canvas chỉ thu hẹp cảnh
+   * (~16px mỗi chiều). Canvas/SVG lấp đầy tới viền; overflow hidden cắt
+   * góc canvas theo bo góc của wrapper. */
+  overflow: hidden;
+}
+
+/* V6-2 (thay D11 cao cố định 440px): chiều cao theo tỉ lệ khung nội dung.
+ * Đo chiếu cảnh ở camera mặc định (0,10,14.5)→(0,0,0.4), fov 45: 11 node +
+ * halo + nhãn chiếm tỉ lệ khung ~1,625 (rộng/cao) khi cả hai trục vừa khít.
+ * Cao cố định 440px ở bề rộng thẻ thật (~1110px panel mở, ~1260px panel thu)
+ * cho tỉ lệ 2,5–2,9 → cảnh chỉ lấp 33–39% bề ngang, phần còn lại là đen
+ * thừa hai bên (kể cả sau khi camera fit vừa một trục thì trục kia vẫn
+ * thừa ~50%). Tỉ lệ 8/5 = 1,6 bám sát 1,625 nên cả hai trục cùng vừa;
+ * trần 640px tránh bản đồ quá cao đẩy thẻ chi phí xuống sâu ở màn rộng
+ * (tỉ lệ khi chạm trần ~1,73–1,98, vẫn gần nội dung hơn hẳn 2,5–2,9);
+ * sàn 300px giữ cảnh đọc được ở cửa sổ hẹp. Demo cao ~440px ở bề rộng
+ * demo với góc camera thấp hơn (~19°) nên không bê nguyên số 440 sang
+ * camera dốc hiện tại được — giữ tỉ lệ vừa nội dung thay vì giữ số px. */
+.monitor-map-3d {
+  width: 100%;
+  aspect-ratio: 8 / 5;
+  max-height: 640px;
+  min-height: 300px;
+  touch-action: none;
+}
+
+.monitor-map-3d canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* Khung xương bản đồ 3D (Việc 4): shimmer cùng ngôn ngữ .ov-skel-office
+ * của Tổng quan + chấm node giữ chỗ đúng vùng cảnh sẽ vẽ. */
+.monitor-map-skel {
+  position: relative;
+  overflow: hidden;
+  background: #101016;
+}
+
+.monitor-map-skel::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, 0.04) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: monitor-map-skel-shimmer 1.4s ease-in-out infinite;
+}
+
+.monitor-map-skel-node {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  border: 2px solid #2c2c38;
+  background: #17171f;
+}
+
+@keyframes monitor-map-skel-shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .monitor-map-skel::after {
+    animation: none;
+  }
+}
+
+.monitor-map-2d {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.monitor-legend-dot {
+  /* 11px: demo chú giải 10px, chấm ở thẻ chi tiết 11px — dùng chung 11px. */
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+}
+
+/* D6/D10: chip trạng thái câu thường như demo ("Khỏe", "Chưa chạm") —
+ * Mantine Badge mặc định uppercase. Màu nền/viền/chữ chip đúng demo (.sev,
+ * nền trong suốt — D14) do prop `vars` ở Monitor.tsx quyết
+ * (STATUS_CHIP_VARS / THRESHOLD_CHIP_VARS), không phải class này: Mantine
+ * đặt 3 biến --badge-* bằng inline style nên CSS thường không thắng được. */
+.monitor-badge {
+  text-transform: none;
+}
+
+/* V6-6: chữ chip 11px mặc định của Mantine dưới ngưỡng đọc 12px trên mobile
+ * (đo thật 390px) — nâng nhãn chip lên 12px. */
+.monitor-badge .mantine-Badge-label {
+  font-size: 12px;
+}
+
+/* V6-3 (vòng 3): khoảng cách nhãn–vòng halo của bản 2D nay nằm trong
+ * MonitorMap2D.tsx (LABEL_DY = HALO_R + 1,08× cỡ chữ, viewBox tính từ bao
+ * hình node+nhãn) — bỏ luật D13 cũ đẩy nhãn font-size 13 xuống 6px bằng CSS
+ * transform, vì cỡ chữ/vị trí nhãn không còn cố định theo hằng số cũ. */
+.monitor-table-wrap {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.monitor-table-wrap::-webkit-scrollbar {
+  display: none;
+}
+
+/* Thẻ chi tiết node: 4 cột 1 hàng như demo (PHẢN HỒI · THỜI GIAN CHẠY ·
+ * CHI TIẾT · LỖI GẦN NHẤT); mobile 2 cột x 2 hàng như ảnh mobile demo. */
+.monitor-detail-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.7fr 1fr;
+  gap: 16px;
+}
+
+/* D7: ô grid phải co được thì nội dung dài mới cắt được (mặc định min-width
+ * của grid item là auto = không co). */
+.monitor-detail-grid > div {
+  min-width: 0;
+}
+
+.monitor-detail-label {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #9a9aa8;
+  margin-bottom: 4px;
+}
+
+.monitor-detail-value {
+  font-size: 14px;
+  color: #f2f2f5;
+  overflow-wrap: break-word;
+}
+
+/* D7: cột CHI TIẾT chỉ 1 dòng như demo — cắt bằng … khi nội dung BE dài hơn.
+ * Chỉ cột CHI TIẾT dùng class này; các cột khác giữ nguyên (ngắn, không tràn). */
+.monitor-detail-clamp {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 640px) {
+  /* ≤640px trang dùng bản đồ 2D (MonitorMap.tsx) nên khung 3D không hiện;
+   * chỉ hạ sàn chiều cao cho trường hợp khung 3D vẫn được mount (dự phòng),
+   * chiều cao vẫn theo aspect-ratio ở trên, không cố định 380px nữa. */
+  .monitor-map-3d {
+    min-height: 260px;
+  }
+
+  .monitor-detail-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  /* V6-6: D7 cắt CHI TIẾT 1 dòng + xem toàn văn bằng hover — màn cảm ứng
+   * không có hover nên nguyên nhân dài (ntfy, Trình duyệt Kaggle…) bị cắt
+   * "…" không đọc được. Mobile: CHI TIẾT + LỖI GẦN NHẤT chiếm trọn hàng và
+   * xuống dòng; desktop giữ nguyên D7. */
+  .monitor-detail-grid > div:nth-child(3),
+  .monitor-detail-grid > div:nth-child(4) {
+    grid-column: 1 / -1;
+  }
+
+  .monitor-detail-clamp {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  /* Pha 2 vòng 3 (thay V6-6): bảng chi phí mobile xếp chồng từng hàng
+   * thành thẻ — mỗi ô một hàng kèm nhãn cột (data-label ở Monitor.tsx).
+   * Cách cũ cuộn ngang + thanh cuộn mảnh hiện vi phạm luật không-thanh-
+   * cuộn của Thuận và vẫn cắt chữ ở mép phải trước khi vuốt; xếp chồng
+   * thì mọi chữ hiện trọn, không cuộn ngang, không thanh cuộn ở đâu cả.
+   * Desktop giữ nguyên bảng 5 cột như demo. */
+  .monitor-table-wrap {
+    overflow-x: visible;
+  }
+
+  .monitor-table-wrap table,
+  .monitor-table-wrap tbody,
+  .monitor-table-wrap tr,
+  .monitor-table-wrap td {
+    display: block;
+    width: 100%;
+  }
+
+  .monitor-table-wrap thead {
+    display: none;
+  }
+
+  .monitor-table-wrap tbody tr {
+    border: 1px solid #2a2a34;
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+
+  .monitor-table-wrap tbody tr:last-child {
+    margin-bottom: 0;
+  }
+
+  .monitor-table-wrap td {
+    border-bottom: none;
+    padding: 3px 0;
+    min-width: 0 !important;
+  }
+
+  .monitor-table-wrap td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #9a9aa8;
+    margin-bottom: 2px;
+  }
+
+  .monitor-table-wrap td.monitor-cost-name {
+    padding-bottom: 6px;
+  }
+}

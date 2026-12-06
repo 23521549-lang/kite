@@ -57,7 +57,7 @@ export default function MonitorAlerts() {
   const [checking, setChecking] = useState(false)
 
   const data = alerts.data
-  if (!data) return <Loading error={alerts.error} />
+  if (!data) return <Loading error={alerts.error} variant="table" rows={5} onRetry={alerts.reload} />
   const workerOptions = (workers.data?.workers ?? []).map((w) => ({ value: w.id, label: w.label || w.id }))
   const workerLabel = (id: string) => workers.data?.workers.find((w) => w.id === id)?.label || id
   const metricLabel = (m: string) => (METRIC_KEYS[m as Metric] ? t(METRIC_KEYS[m as Metric]) : m)
@@ -116,6 +116,7 @@ export default function MonitorAlerts() {
             value={workerId}
             onChange={setWorkerId}
             w={220}
+            required
           />
           <Select
             label={t('monitor.alerts.metric')}
@@ -133,6 +134,7 @@ export default function MonitorAlerts() {
             decimalScale={2}
             allowNegative={false}
             w={180}
+            required
           />
           <Button onClick={save} disabled={!workerId || threshold === ''}>
             {t('monitor.alerts.save')}
@@ -181,7 +183,7 @@ export default function MonitorAlerts() {
       <Card withBorder>
         <Group justify="space-between" mb="sm">
           <Title order={5}>{t('monitor.alerts.history-title')}</Title>
-          <Button onClick={checkNow} loading={checking}>
+          <Button onClick={checkNow} disabled={checking} aria-busy={checking}>
             {checking ? t('monitor.alerts.checking') : t('monitor.alerts.check-now')}
           </Button>
         </Group>

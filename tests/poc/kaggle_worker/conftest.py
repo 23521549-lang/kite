@@ -21,10 +21,15 @@ def pytest_configure(config):
 def _no_real_home(tmp_path_factory, monkeypatch):
     # Kite also looks in the home folder (bench folders for cleanup and bench history, the chat's
     # sessions for kite busy): on the machine that runs Kite (EC2) a test would see that machine's own.
-    # Playwright keeps finding the browsers installed under the real one (the web pages test).
+    # Playwright keeps finding the browsers installed under the real one (the web pages test), and
+    # so does Kite's Chromium fallback chain (the puppeteer cache under the real home): the
+    # collection-time browser_missing() skip in test_browser.py must agree with what a launch
+    # finds at run time, or a puppeteer-only machine un-skips tests its faked HOME then breaks.
     cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH",
                        os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path(cache) / "ms-playwright"))
+    monkeypatch.setenv("PUPPETEER_CACHE_DIR",
+                       os.environ.get("PUPPETEER_CACHE_DIR") or str(Path(cache) / "puppeteer"))
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
 
 
