@@ -667,7 +667,7 @@ def _bench_command(args: argparse.Namespace) -> int:
     system = chat_files(config, lead_model=models[0], kite_command=["kite"], allowed_roots=[Path.home()])["AGENTS.md"]
     run_code = None
     if "code" in suites or v1_by_id:
-        settings = sandbox_settings_from_config(config)
+        settings = sandbox_settings_from_config(config, state_dir=args.config.parent)
         if args.no_harness:
             settings = dataclasses.replace(settings, fix_rounds=0, self_review=False, code_map=False,
                                            quick_tests=False, fast_path=False)
@@ -760,7 +760,7 @@ def _bench_command(args: argparse.Namespace) -> int:
             return kite_run(task, model, repo, task.goal, task_id, out_dir)[1]
 
     log = lambda line: print(line, file=sys.stderr, flush=True)
-    harness_settings = sandbox_settings_from_config(config)
+    harness_settings = sandbox_settings_from_config(config, state_dir=args.config.parent)
     map_on = harness_settings.code_map and not args.no_code_map
     if map_on and sbx.codemap.graphify_cli() is None:
         log("cảnh báo: không thấy lệnh graphify (pip install graphifyy) - chạy không có bản đồ code")

@@ -56,9 +56,9 @@ DEPS_ENV = (
 
 PROBE = r"""
 import json, os, socket, urllib.error, urllib.parse, urllib.request
-def get(url):
+def get(url, headers=None):
     try:
-        with urllib.request.urlopen(url, timeout=8) as response:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=8) as response:
             return response.status
     except urllib.error.HTTPError as exc:
         return exc.code
@@ -71,8 +71,9 @@ def tcp(host, port):
     except OSError:
         return False
 gateway_host = urllib.parse.urlsplit(os.environ["KITE_GATEWAY_MODELS"]).hostname
+token = open("/work/.gateway-token").read().strip() if os.path.exists("/work/.gateway-token") else ""
 print(json.dumps({
-    "gateway": get(os.environ["KITE_GATEWAY_MODELS"]),
+    "gateway": get(os.environ["KITE_GATEWAY_MODELS"], {"X-Kite-Task-Token": token} if token else None),
     "internet": get("https://example.com"),
     "host_secrets_visible": os.path.exists("/var/lib/kite"),
     "uid": os.getuid(),
@@ -3099,8 +3100,13 @@ def doctor(settings: SandboxSettings, runner: Runner = default_runner) -> dict[s
     if not all(check["ok"] for check in checks.values()):
         return checks
 
+    token = read_sandbox_token(settings)
     with tempfile.TemporaryDirectory(prefix="kite-doctor-") as tmp:
         models_url = settings.gateway_url.rstrip("/") + "/models"
+        if token:
+            # The gateway's sandbox listener wants the same token a task's agent sends; a file in
+            # the throw-away workspace keeps it out of `docker run` arguments.
+            (Path(tmp) / ".gateway-token").write_text(token, encoding="utf-8")
         probe = runner(docker_run_args(settings, name=f"kite-doctor-{uuid.uuid4().hex[:8]}",
                                        workspace=Path(tmp), network=settings.network,
                                        extra_env=[("KITE_GATEWAY_MODELS", models_url)])
@@ -3114,7 +3120,11 @@ def doctor(settings: SandboxSettings, runner: Runner = default_runner) -> dict[s
         record("probe", False, (probe.stderr or probe.stdout or "no output").strip())
         return checks
     internet = data.get("internet")
-    record("gateway_reachable", data.get("gateway") == 200, data.get("gateway"))
+    gateway = data.get("gateway")
+    record("gateway_reachable", gateway == 200,
+           gateway if gateway == 200 or token else
+           f"{gateway}: no sandbox client token file (sandbox.sandbox_token_file or KITE_SANDBOX_TOKEN_FILE); "
+           "tasks get the same refusal")
     record("internet_blocked", not (isinstance(internet, int) and 200 <= internet < 400), internet)
     # The --internal network stops routed Internet, not the host itself: a sandbox container
     # must not reach the host's own services (SSH, the public HTTPS port) through the gateway

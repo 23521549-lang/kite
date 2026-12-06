@@ -50,6 +50,11 @@ def sandbox_token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def sandbox_token_file(state_dir: str | Path) -> Path:
+    """Where the gateway writes the sandbox client token and the sandbox side reads it."""
+    return Path(os.environ.get("KITE_SANDBOX_TOKEN_FILE") or Path(state_dir) / "secrets" / "sandbox_client_token")
+
+
 def issue_sandbox_client_token(path: str | Path) -> str:
     """Write a fresh sandbox client token to ``path`` (0600) and return only its SHA-256 digest.
 

@@ -1660,11 +1660,9 @@ async def _serve_gateway(args: argparse.Namespace, config) -> None:
     if config.sandbox is not None:
         # One sandbox client token per gateway boot: the plaintext goes to a 0600 file the
         # sandbox side reads; only its digest stays in this process (gateway.py).
-        from .gateway import issue_sandbox_client_token
+        from .gateway import issue_sandbox_client_token, sandbox_token_file
 
-        token_file = Path(os.environ.get("KITE_SANDBOX_TOKEN_FILE")
-                          or state_dir / "secrets" / "sandbox_client_token")
-        sandbox_digest = issue_sandbox_client_token(token_file)
+        sandbox_digest = issue_sandbox_client_token(sandbox_token_file(state_dir))
     # access_log=None: aiohttp's access log writes the request line, and the
     # browser screen socket carries its token in the query (?k=...) — the
     # token must never land in a log file if logging is ever turned up.
@@ -1917,8 +1915,8 @@ def _run_workflow_worker(args: argparse.Namespace, config) -> int:
     from .temporal_activities import TemporalKiteActivities
     from .temporal_state import TemporalActivityJournal
 
-    settings = sandbox_settings_from_config(config)
     state_dir = args.config.parent
+    settings = sandbox_settings_from_config(config, state_dir=state_dir)
     models = gateway_models(config)
     store = SQLiteSchedulerStore(_db_path(args), model_policy=model_policy_from_config(config))
     journal = TemporalActivityJournal(state_dir / "activities.sqlite3")
@@ -2155,7 +2153,7 @@ def _sandbox_command(args: argparse.Namespace) -> int:
     from . import sandbox as sbx
 
     config = _load_operator_config(args)
-    settings = sandbox_settings_from_config(config)
+    settings = sandbox_settings_from_config(config, state_dir=args.config.parent)
     if args.sandbox_command == "build":
         opencode = shutil.which("opencode") or str(Path.home() / ".opencode" / "bin" / "opencode")
         if not Path(opencode).is_file():

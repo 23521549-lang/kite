@@ -983,8 +983,13 @@ def gateway_models(config: KiteConfig) -> list[str]:
     return base + [name for name, spec in config.gateway.aliases.items() if spec["model"] in base]
 
 
-def sandbox_settings_from_config(config: KiteConfig):
-    """SandboxSettings for ``kite sandbox ...``; the agent reaches the gateway on the sandbox network."""
+def sandbox_settings_from_config(config: KiteConfig, *, state_dir: str | Path | None = None):
+    """SandboxSettings for ``kite sandbox ...``; the agent reaches the gateway on the sandbox network.
+
+    ``state_dir`` (the config file's folder) locates the token the gateway writes at boot, which
+    the agent must send on the sandbox listener; without it the agent runs with no token.
+    """
+    from .gateway import sandbox_token_file
     from .sandbox import SandboxSettings
 
     if config.sandbox is None:
@@ -1005,6 +1010,7 @@ def sandbox_settings_from_config(config: KiteConfig):
         model_output=model_outputs(config, gateway_models(config)),
         cascade=config.routing.cascade, cascade_max_seconds=config.routing.cascade_max_seconds,
         cascade_max_usd=config.routing.cascade_max_usd,
+        sandbox_token_file=str(sandbox_token_file(state_dir)) if state_dir is not None else "",
     )
 
 

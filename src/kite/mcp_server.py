@@ -970,7 +970,7 @@ class KiteOps:
             from .config import ConfigError, sandbox_settings_from_config
 
             try:
-                self._sandbox_settings = sandbox_settings_from_config(self.config)
+                self._sandbox_settings = sandbox_settings_from_config(self.config, state_dir=self.state_dir)
             except ConfigError as exc:
                 raise KiteToolError(f"chưa cấu hình sandbox: {exc}") from exc
         return self._sandbox_settings

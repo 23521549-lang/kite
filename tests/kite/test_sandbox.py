@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 import subprocess
@@ -361,6 +362,53 @@ def test_doctor_flags_a_host_port_the_sandbox_can_reach(tmp_path):
     assert "firewall" in checks["host_ports_blocked"]["detail"]
 
 
+def test_doctor_sends_the_sandbox_client_token_like_a_task(tmp_path):
+    token_file = tmp_path / "sandbox-token"
+    token_file.write_text("tok-123\n")
+    seen = {}
+
+    def fake(cmd, *, timeout=None):
+        cmd = list(cmd)
+        if cmd[1:3] == ["version", "--format"]:
+            return subprocess.CompletedProcess(cmd, 0, "29.0\n", "")
+        if cmd[1:3] in (["image", "inspect"], ["network", "inspect"]):
+            return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+        if cmd[-2:] == ["opencode", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "2.3.0\n", "")
+        if "python" in cmd:
+            work = Path(cmd[cmd.index("-v") + 1].split(":")[0])
+            seen["token"] = (work / ".gateway-token").read_text()
+            seen["argv"] = " ".join(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "gateway": 200, "internet": "URLError", "host_secrets_visible": False, "uid": 1000,
+                "host_ssh_reachable": False, "host_https_reachable": False}) + "\n", "")
+        raise AssertionError(cmd)
+
+    checks = sbx.doctor(dataclasses.replace(SETTINGS, sandbox_token_file=str(token_file)), runner=fake)
+    assert checks["gateway_reachable"]["ok"] is True
+    assert seen["token"] == "tok-123" and "tok-123" not in seen["argv"]
+
+
+def test_doctor_names_the_missing_token_when_the_gateway_refuses(monkeypatch):
+    monkeypatch.delenv("KITE_SANDBOX_TOKEN_FILE", raising=False)
+
+    def fake(cmd, *, timeout=None):
+        cmd = list(cmd)
+        if cmd[1:3] == ["version", "--format"]:
+            return subprocess.CompletedProcess(cmd, 0, "29.0\n", "")
+        if cmd[1:3] in (["image", "inspect"], ["network", "inspect"]):
+            return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+        if cmd[-2:] == ["opencode", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "2.3.0\n", "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "gateway": 401, "internet": "URLError", "host_secrets_visible": False, "uid": 1000,
+            "host_ssh_reachable": False, "host_https_reachable": False}) + "\n", "")
+
+    checks = sbx.doctor(dataclasses.replace(SETTINGS, sandbox_token_file=""), runner=fake)
+    assert checks["gateway_reachable"]["ok"] is False
+    assert "token" in checks["gateway_reachable"]["detail"]
+
+
 def _config(**sandbox):
     return {
         "schema_version": 1,
@@ -370,6 +418,19 @@ def _config(**sandbox):
         "providers": [],
         "sandbox": sandbox,
     }
+
+
+def test_the_agent_sends_the_token_the_gateway_wrote_at_boot(tmp_path, monkeypatch):
+    # Regression: the gateway wrote <state>/secrets/sandbox_client_token while the sandbox side
+    # only looked at an unset setting/env var, so every agent request got a 401.
+    from kite.gateway import issue_sandbox_client_token, sandbox_token_digest, sandbox_token_file
+
+    monkeypatch.delenv("KITE_SANDBOX_TOKEN_FILE", raising=False)
+    digest = issue_sandbox_client_token(sandbox_token_file(tmp_path))
+    settings = sandbox_settings_from_config(validate_config(_config()), state_dir=tmp_path)
+    config = sbx.agent_config(settings, model="qwen3.6", models=["qwen3.6"])
+    token = config["provider"]["kite"]["options"]["headers"]["X-Kite-Task-Token"]
+    assert sandbox_token_digest(token) == digest
 
 
 def test_sandbox_config_validation_and_settings():
