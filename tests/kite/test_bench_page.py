@@ -723,7 +723,7 @@ def test_kite_run_overall_is_mean_of_eight_unequal_axes(tmp_path):
     level 4 (Proficient). Chi phí is scored from the FIRST run (per-task
     budget, no baseline wait as in v1).
     """
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     state = tmp_path / "state"
     v1_tasks = _kite_v1_tasks(tmp_path)
@@ -789,7 +789,7 @@ def test_old_suite_run_has_no_axes_from_pass_rate(tmp_path):
     with no declared primary axis are skipped outright, so even
     ``Ổn định`` stays ``None`` — v2 has no run-level axis to fill it.
     """
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     state = tmp_path / "state"
     out = state / "bench" / "run-old"

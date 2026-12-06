@@ -310,3 +310,6 @@ export function loadBoolean(key: string, fallback: boolean): boolean {
   const raw = localStorage.getItem(key)
   return raw === null ? fallback : raw === 'true'
 }
+
+// The OpenCode 2 server behind Kite's chat proxy (Chat.tsx and ChatMessages.tsx).
+export const OC = '/api/opencode/api'

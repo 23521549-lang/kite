@@ -306,7 +306,7 @@ def test_run_bench_with_v1_tasks_and_without(tmp_path):
 # ---------------------------------------------------------------- driver vote identity (R4)
 def _stamp(tmp_path: Path, entry: dict, v1_tasks: dict, *, name: str = "out") -> dict:
     """One stamped criteria record from the real driver."""
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     out = tmp_path / name
     out.mkdir(parents=True, exist_ok=True)
@@ -652,7 +652,7 @@ def test_driver_previous_junk_shapes_are_skipped_not_fatal(tmp_path, capsys):
     counts only the valid previous runs."""
     import json as _json
 
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     bench_dir = tmp_path / "state" / "bench"
     (bench_dir / "junk-list").mkdir(parents=True)

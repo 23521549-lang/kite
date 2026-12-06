@@ -49,7 +49,7 @@ What is NEVER done here (cấm bịa quy đổi)
   Dreyfus level — there is no function in this module (or anywhere in
   Kite) that maps one percent onto eight axes, and none is added here.
 * A Kite run reports its axes/overall/level only from the criteria stamp
-  the real driver (``cli.write_bench_criteria``) wrote into the run's
+  the real driver (``bench_cli.write_bench_criteria``) wrote into the run's
   ``results.json`` — and only after the stamp passes the same
   anti-fabrication gate the store applies to a recorded run
   (:func:`validate_stamp_record`): a v2 stamp must carry

@@ -393,7 +393,7 @@ def test_write_bench_criteria_previous_keyless_stamps_stay_out_of_official(tmp_p
     normally and alone feeds the official."""
     import json
 
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     state = tmp_path / "state"
     previous = state / "bench" / "prev"

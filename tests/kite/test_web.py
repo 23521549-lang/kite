@@ -1379,7 +1379,7 @@ def test_large_assets_and_json_are_gzipped_but_the_opencode_proxy_is_not(site, t
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
 
-    from kite.web.app import _GZipMiddleware
+    from kite.web.middleware import _GZipMiddleware
 
     probe = FastAPI()
     probe.add_middleware(_GZipMiddleware, minimum_size=1024, compresslevel=6)

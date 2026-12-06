@@ -416,7 +416,7 @@ def test_imported_swe_tasks_stamp_v2_axes_counts(tmp_path):
     """Item 3 proof: import a SWE sample set -> every task carries an
     axis -> a mock run through the real driver stamps v2 axes_counts
     with the right Coding count."""
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     dest_root = tmp_path / "bench-tasks"
     base = tmp_path / "src"
@@ -994,7 +994,7 @@ def test_resolve_tb_axis_precedence():
 def test_imported_tb_tasks_stamp_v2_axes_counts(tmp_path):
     """Item 3 proof: import a TB sample set -> every task carries an
     axis -> a mock run through the real driver stamps v2 axes_counts."""
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     dest_root = tmp_path / "bench-tasks"
     for i in (1, 2, 3):

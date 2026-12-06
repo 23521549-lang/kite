@@ -321,7 +321,7 @@ def test_check_network_request_needs_ack_and_a_declared_host(tmp_path):
 # ------------------------------------------------------------------ v1 hidden tests (worker (b) follow-up)
 def test_v1_hidden_tests_come_from_the_task_folder_not_from_git(tmp_path):
     from kite import bench, bench_loader
-    from kite.cli import v1_hidden_test_files
+    from kite.bench_cli import v1_hidden_test_files
 
     task_dir = tmp_path / "bench-tasks" / "r1"
     (task_dir / "tests" / "tests").mkdir(parents=True)
@@ -488,7 +488,7 @@ def _criteria_results() -> dict:
 
 def test_write_bench_criteria_stamps_overall_and_excludes_network_runs(tmp_path):
     from kite import bench_criteria as bc
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
 
     state = tmp_path / "state"
     v1_tasks = {}
@@ -574,7 +574,7 @@ def test_write_bench_criteria_cost_usd_budget_from_spend_journal(tmp_path):
     the relay spend journal lines tagged with the task's run id (summed
     per task), and a task with no cost measurement fails with the
     missing measurement recorded in the stamp."""
-    from kite.cli import write_bench_criteria
+    from kite.bench_cli import write_bench_criteria
     from kite.journal import Journal
 
     state = tmp_path / "state"

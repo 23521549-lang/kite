@@ -30,7 +30,8 @@ from httpx import ASGITransport, AsyncClient  # noqa: E402
 
 from kite import confirm  # noqa: E402
 from kite.web import security as sec  # noqa: E402
-from kite.web.app import CSP, GatewayDown, WebContext, create_app  # noqa: E402
+from kite.web.app import GatewayDown, WebContext, create_app
+from kite.web.middleware import CSP  # noqa: E402
 from kite.web.db import Store, connect, sqlite_url  # noqa: E402
 
 from tests.kite.test_launcher import raw_config  # noqa: E402

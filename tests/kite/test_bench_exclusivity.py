@@ -19,7 +19,7 @@ import subprocess
 import pytest
 
 from kite import bench
-from kite.cli import check_no_leased_tasks
+from kite.bench_cli import check_no_leased_tasks
 from kite.config import ConfigError, validate_config
 from kite.mcp_server import KiteOps, KiteToolError
 from kite.store import SQLiteSchedulerStore
