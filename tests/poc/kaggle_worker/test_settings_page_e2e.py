@@ -35,6 +35,7 @@ import threading
 import time
 
 import pytest
+pytest.importorskip("playwright")  # job tests của CI không cài playwright; job web-pages có
 from playwright.sync_api import expect, sync_playwright
 
 pytestmark = pytest.mark.skipif(os.environ.get("KITE_WEB_PAGES") != "1",
