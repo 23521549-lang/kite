@@ -35,3 +35,10 @@ kite-export.tgz
 # Terraform crash logs can hold sensitive data
 crash.log
 crash.*.log
+
+# Lane scratch and evidence (not product code)
+.scratch-*
+/fix-ui-evidence/
+/pha4/
+/viec1/
+/viec4/
