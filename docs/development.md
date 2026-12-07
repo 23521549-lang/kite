@@ -22,7 +22,7 @@ Related documents:
 | Docker Engine + Compose | Required for the Temporal/PostgreSQL development stack, the sandbox, and the Compose deployment checks | `deploy/README.md`, `.github/workflows/ci.yml` |
 | Git | Any current version | — |
 
-The Python package is `kite-coding-agent` (version `0.1.0`). It installs two console scripts, `kite` and `kite-worker`, both pointing at `poc.kaggle_worker.cli:console_main`. Running `python -m poc.kaggle_worker.cli` is equivalent to `kite`.
+The Python package is `kite-coding-agent` (version `0.1.0`). It installs two console scripts, `kite` and `kite-worker`, both pointing at `kite.cli:console_main`. Running `python -m kite.cli` is equivalent to `kite`.
 
 Optional extras declared in `pyproject.toml`:
 
@@ -57,9 +57,9 @@ Notes:
 
 - **Always activate the venv** (`source .venv/bin/activate`) instead of calling `.venv/bin/python` directly. The quality gates invoke tools by bare name (`ruff`, `lint-imports`, `pytest`); with the venv activated, `PATH` contains `.venv/bin` and those names resolve to the venv's binaries. Calling `.venv/bin/python -m pytest` without activation leaves `PATH` unchanged and can pick up a different (or missing) tool.
 - `requirements.lock` is generated, never edited by hand. After changing dependencies in `pyproject.toml`, regenerate it with `make lock` (which runs `uv pip compile` for Python 3.12 on Linux x86_64) and commit the result; CI fails when the lock file is stale.
-- On a fresh Ubuntu 22.04/24.04 machine, `bash poc/kaggle_worker/bootstrap.sh` (or `make bootstrap` once `make` exists) installs system prerequisites, Docker, Python 3.12 via `uv`, the project dependencies, OpenCode, and starts PostgreSQL + Temporal. That path targets the EC2 control plane; a laptop checkout only needs the venv steps above. `make doctor` runs `kite doctor` against the installed configuration.
+- On a fresh Ubuntu 22.04/24.04 machine, `bash src/kite/bootstrap.sh` (or `make bootstrap` once `make` exists) installs system prerequisites, Docker, Python 3.12 via `uv`, the project dependencies, OpenCode, and starts PostgreSQL + Temporal. That path targets the EC2 control plane; a laptop checkout only needs the venv steps above. `make doctor` runs `kite doctor` against the installed configuration.
 
-Configuration: Kite reads a schema-versioned YAML/JSON config. Pass `--config <path>` before the subcommand to select it; the default is `.kite/config.yaml` beside the working directory, and the scheduler state (`scheduler.sqlite3`) lives beside the config. On the EC2 control plane the config is `/var/lib/kite/kite/config.yaml` (EBS-backed). `poc/kaggle_worker/config.example.yaml` shows the shape. Validate a config without contacting providers:
+Configuration: Kite reads a schema-versioned YAML/JSON config. Pass `--config <path>` before the subcommand to select it; the default is `.kite/config.yaml` beside the working directory, and the scheduler state (`scheduler.sqlite3`) lives beside the config. On the EC2 control plane the config is `/var/lib/kite/kite/config.yaml` (EBS-backed). `src/kite/config.example.yaml` shows the shape. Validate a config without contacting providers:
 
 ```sh
 kite provider validate
@@ -132,13 +132,13 @@ kite workflow start --task-id example-1 --goal "Inspect the project and propose 
 kite workflow status example-1
 ```
 
-Tasks pin a repository HEAD and an isolated branch; the returned patch is validated into a review bundle and is never applied or pushed automatically — applying and committing require the owner's confirmation code. For queue-only work without Temporal, `kite task add|list|show|prepare|cancel` and `kite review result` operate on the local SQLite store (see `poc/kaggle_worker/README.md`).
+Tasks pin a repository HEAD and an isolated branch; the returned patch is validated into a review bundle and is never applied or pushed automatically — applying and committing require the owner's confirmation code. For queue-only work without Temporal, `kite task add|list|show|prepare|cancel` and `kite review result` operate on the local SQLite store (see `src/kite/README.md`).
 
 ### 3.5 Workers
 
 A task needs a worker that serves its model. The three worker kinds:
 
-- **Pull workers (Kaggle):** `adapter: pull` in the config. The notebook (`poc/kaggle_worker/kaggle_model_worker.ipynb`, or the stub printed by `kite worker stub <id>`) heartbeats to the gateway and pulls jobs; with autostart configured, `kite worker start <id>` launches it. `kite worker status` reports one line per worker, including Kaggle queue state while a run starts.
+- **Pull workers (Kaggle):** `adapter: pull` in the config. The notebook (`src/kite/kaggle_model_worker.ipynb`, or the stub printed by `kite worker stub <id>`) heartbeats to the gateway and pulls jobs; with autostart configured, `kite worker start <id>` launches it. `kite worker status` reports one line per worker, including Kaggle queue state while a run starts.
 - **API workers (relay):** `kite worker add-api <id> --kind openai|anthropic --model NAME=PROVIDER_MODEL --price-in … --price-out … --daily-cap … --monthly-cap …` registers a provider API as a worker. Prices are USD per million tokens; usage is priced into the spend ledger (`kite worker spend`), and a worker at its daily or monthly spending cap stops taking jobs while the others continue.
 - **Rented GPU machines (RunPod):** `kite worker add-runpod <id> --pod-id … --model …`; Kite starts and stops the pod and bills its hours into the same spend ledger.
 
@@ -148,12 +148,12 @@ Restart the gateway after changing worker configuration (`sudo systemctl restart
 
 | Path | Role |
 |---|---|
-| `poc/kaggle_worker/` | The Python package: control plane (scheduler, store, routing), gateway, relay, sandbox runner, Temporal workflow/worker, bench, CLI (`cli.py`), and the Kaggle worker notebook |
-| `poc/kaggle_worker/web/` | Web back end: one `<page>_api.py` router + `<page>_store.py` store per page (bench, browser, chat, connect, environments, knowledge, monitor, overview, settings, workers), `app.py` as composition root, `db.py`, `security.py` |
+| `src/kite/` | The Python package: control plane (scheduler, store, routing), gateway, relay, sandbox runner, Temporal workflow/worker, bench (`bench.py`, `bench_cli.py`), CLI (`cli.py`), and the Kaggle worker notebook |
+| `src/kite/web/` | Web back end: one `<page>_api.py` router + `<page>_store.py` store per page (bench, browser, chat, connect, environments, knowledge, monitor, overview, settings, workers), `app.py` as composition root, `middleware.py` (security headers, session gate, body limits, gzip), `db.py`, `security.py` |
 | `web/` | Web front end (React/TypeScript/Vite); built output in `web/dist`, served by `kite web serve` |
 | `web/src/` | Front-end source: `pages/` (one folder entry per tab), `components/`, `office/` (3D office), `i18n/`, plus pure-logic modules (`*Logic.ts`) that the Node tests exercise |
 | `web/tests/` | Node tests (`node:test`) for the front end's pure logic |
-| `tests/poc/kaggle_worker/` | Python test suite (pytest); fake clocks/providers and temporary SQLite only — no Kaggle contact, no GPU quota |
+| `tests/kite/` | Python test suite (pytest); fake clocks/providers and temporary SQLite only — no Kaggle contact, no GPU quota |
 | `deploy/` | Deployment for the development/EC2 machine: Temporal + PostgreSQL Compose stack, systemd units (`kite-web`, `kite-gateway`, `kite-workflow-worker`, `kite-opencode`), Caddyfile, sandbox image context |
 | `deploy/stack/` | The self-updating Docker Compose deployment for a dedicated machine (`kite-stack`): Compose file, installer, Temporal/database setup scripts |
 | `infra/aws/` | Terraform for the AWS machine (checked in CI, applied by the manual infra workflow) |
@@ -180,7 +180,7 @@ ruff check .
 lint-imports .importlinter
 
 # 4. Python test suite (the CI command)
-python -m pytest tests/poc/kaggle_worker -q -p no:cacheprovider
+python -m pytest tests/kite -q -p no:cacheprovider
 
 # 5. Front end: type-check, build, Node tests
 (cd web && npm ci --no-audit --no-fund && npm run build)
@@ -191,7 +191,7 @@ Gate details:
 
 - **Ruff** (`ruff==0.16.9` in CI) selects only `F` (unused/undefined names, hiding redefinitions) and `E9` (syntax errors) — bugs, not style. `docs/benchmarks` and `*.ipynb` are excluded (benchmark task folders are kept as they are; the worker notebook's cells run one by one on Kaggle).
 - **Import boundaries** use the real `lint-imports` binary (`import-linter==2.17` in CI). **Never use `python -m importlinter.cli`** — it is a no-op that exits 0 and checks nothing. The four contracts in `.importlinter` enforce the router/store split on direct imports: stores import neither routers/`app` nor FastAPI, routers import no other router, and each router imports only its own page's store. The file's header documents the three known transitive knots (R1–R3) and why transitive checking stays off until they are untangled; do not paper over them with `ignore_imports`.
-- **pytest** is configured in `pyproject.toml` (`testpaths = ["tests"]`, `addopts = "-ra"`). CI runs `tests/poc/kaggle_worker` with the `test` and `web` extras installed from `requirements.lock`, so the back end's tests run instead of skipping for lack of FastAPI. CI also syntax-checks `poc/kaggle_worker/bootstrap.sh` with `bash -n`.
+- **pytest** is configured in `pyproject.toml` (`testpaths = ["tests"]`, `addopts = "-ra"`). CI runs `tests/kite` with the `test` and `web` extras installed from `requirements.lock`, so the back end's tests run instead of skipping for lack of FastAPI. CI also syntax-checks `src/kite/bootstrap.sh` with `bash -n`.
 - **Front end:** `npm run build` runs `tsc --noEmit -p .` and then `vite build`; `npm run check` runs the type-check alone. Node tests in `web/tests/` use the built-in `node:test` runner against the pure-logic modules in `web/src/`; run one file with `node --test web/tests/<name>.test.ts` from the repository root (each test file's header shows its exact command).
 - **Deployment files** are gated in CI and can be checked locally the same way: `docker compose … config --quiet` for `deploy/stack/compose.yaml`, `shellcheck -x` on the stack/sandbox/infra shell scripts, `python3 -m py_compile deploy/stack/kite_stack.py`, and `terraform fmt -check -recursive infra` plus `terraform validate` in `infra/aws` and `infra/aws/bootstrap`.
 
@@ -232,9 +232,9 @@ Model quality is measured with `kite bench`, scored by the [bench standard v2](b
 ### 6.4 Environment notes for tests
 
 - **PostgreSQL:** the Python suite runs on temporary SQLite databases and needs no external services. PostgreSQL enters through the web back end's database URL: `--web-db` / `KITE_WEB_DB` with a `postgresql+psycopg://…` URL (§3.1), and through the Temporal stack (§3.4). There is no separate test-database variable in the code; integration runs that need Postgres point `KITE_WEB_DB` at a throwaway database.
-- **Browser tests:** `tests/poc/kaggle_worker/test_web_pages.py` opens every tab of the built page in a real Chromium and fails on any JavaScript error. It runs only when `KITE_WEB_PAGES=1` (CI's `web-pages` job builds the page and installs Playwright's Chromium first). Set `KITE_PAGES_BROWSER=/path/to/chrome` to use your own Chromium (for example a Puppeteer-downloaded build) instead of Playwright's. The same variable drives the other page-level tests under `tests/poc/kaggle_worker/` (`test_*_e2e.py`, `test_tablet_768.py`, …). Separately, Kite's own browser for kaggle.com honors `KITE_BROWSER_EXECUTABLE` (`poc/kaggle_worker/browser.py`): when set to an executable Chromium it wins absolutely; otherwise the Playwright/Puppeteer fallback chain applies.
-- **Sandbox tests:** `tests/poc/kaggle_worker/test_sandbox.py` drives a fake `docker` executable, so the unit suite needs no Docker daemon and no special privileges. The real sandbox container is hardened by construction (`--cap-drop ALL`, `--security-opt no-new-privileges`, unprivileged user, internal network whose only reachable service is the gateway — see `docker_run_args` in `poc/kaggle_worker/sandbox.py`); it requests no added capabilities. Real-container coverage runs on CI through the `compose-smoke` and image jobs (§7).
-- **Isolation:** `tests/poc/kaggle_worker/conftest.py` keeps tests hermetic — a temporary `HOME`, no real code map (graphify) and no real gateway fast-path unless a test opts in with the `graphify`, `gateway_asker`, or `idle_helpers` markers.
+- **Browser tests:** `tests/kite/test_web_pages.py` opens every tab of the built page in a real Chromium and fails on any JavaScript error. It runs only when `KITE_WEB_PAGES=1` (CI's `web-pages` job builds the page and installs Playwright's Chromium first). Set `KITE_PAGES_BROWSER=/path/to/chrome` to use your own Chromium (for example a Puppeteer-downloaded build) instead of Playwright's. The same variable drives the other page-level tests under `tests/kite/` (`test_*_e2e.py`, `test_tablet_768.py`, …). Separately, Kite's own browser for kaggle.com honors `KITE_BROWSER_EXECUTABLE` (`src/kite/browser.py`): when set to an executable Chromium it wins absolutely; otherwise the Playwright/Puppeteer fallback chain applies.
+- **Sandbox tests:** `tests/kite/test_sandbox.py` drives a fake `docker` executable, so the unit suite needs no Docker daemon and no special privileges. The real sandbox container is hardened by construction (`--cap-drop ALL`, `--security-opt no-new-privileges`, unprivileged user, internal network whose only reachable service is the gateway — see `docker_run_args` in `src/kite/sandbox.py`); it requests no added capabilities. Real-container coverage runs on CI through the `compose-smoke` and image jobs (§7).
+- **Isolation:** `tests/kite/conftest.py` keeps tests hermetic — a temporary `HOME`, no real code map (graphify) and no real gateway fast-path unless a test opts in with the `graphify`, `gateway_asker`, or `idle_helpers` markers.
 
 ## 7. Continuous integration
 
@@ -242,7 +242,7 @@ Model quality is measured with `kite bench`, scored by the [bench standard v2](b
 
 | Job | What it does | Runs when |
 |---|---|---|
-| `tests` | Installs `.[test,web]` from `requirements.lock`; `bash -n` on `bootstrap.sh`; verifies `requirements.lock` is current (`make lock` + diff); Ruff; `lint-imports .importlinter`; `pytest tests/poc/kaggle_worker` | Every trigger |
+| `tests` | Installs `.[test,web]` from `requirements.lock`; `bash -n` on `bootstrap.sh`; verifies `requirements.lock` is current (`make lock` + diff); Ruff; `lint-imports .importlinter`; `pytest tests/kite` | Every trigger |
 | `web` | Installs Node via `nodejs-wheel`, then `npm ci && npm run build` in `web/` (type-check + Vite build) | Every trigger |
 | `web-pages` | Installs `.[test,web,browser,ui]` + Playwright Chromium, builds the page, runs `test_web_pages.py` with `KITE_WEB_PAGES=1` | Every trigger |
 | `deploy` | Validates `deploy/stack/compose.yaml` (`docker compose config --quiet`), shellchecks the stack/sandbox/infra scripts, byte-compiles `kite_stack.py` | Every trigger |

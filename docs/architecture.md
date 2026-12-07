@@ -10,7 +10,7 @@ bytes.
 
 This document describes the system as implemented in this repository. File
 paths are relative to the repository root; the Python package lives in
-`poc/kaggle_worker/`. Companion documents: [workers](workers.md) (worker
+`src/kite/`. Companion documents: [workers](workers.md) (worker
 kinds and provisioning), [deployment](deployment.md) (running the stack),
 [security](security.md) (threat model and controls),
 [development](development.md) (working on Kite itself),
@@ -58,10 +58,10 @@ project [README](../README.md).
 ```mermaid
 flowchart TB
     owner([Owner]) --> fe[React frontend<br/>web/src/pages]
-    fe -->|HTTPS / WebSocket| web[Web backend<br/>FastAPI, poc/kaggle_worker/web]
+    fe -->|HTTPS / WebSocket| web[Web backend<br/>FastAPI, src/kite/web]
     web -->|proxy: chat routes only| oc[OpenCode server<br/>lead agent]
     oc -->|MCP tools| mcp[MCP server<br/>mcp_server.py]
-    mcp -->|start workflow| tw[Temporal workflow worker<br/>temporal_worker.py]
+    mcp -->|start workflow| tw[Temporal workflow worker<br/>kite workflow worker]
     tw -->|activities| be[Task backend<br/>backend.py]
     be --> sb[Sandbox<br/>sandbox.py: clone + Docker]
     sb -->|OpenAI-compatible API| gw[Gateway<br/>gateway.py, port 8787]
@@ -85,7 +85,7 @@ Temporal, and `config.yaml`.
 
 ### Web backend
 
-`poc/kaggle_worker/web/app.py` is a FastAPI application serving the built
+`src/kite/web/app.py` is a FastAPI application serving the built
 frontend (`web/dist`), the JSON APIs for every tab, an events WebSocket, and
 two narrow proxies: one to the OpenCode server for the Chat tab, one to the
 gateway for the integrated browser. The OpenCode proxy is an allowlist, not a
@@ -93,7 +93,9 @@ tunnel: only the session, message, prompt, permission, and form routes the
 Chat tab needs are reachable, each with a fixed set of body fields, and a new
 OpenCode session is always created inside the chat folder of its Kite session.
 
-Route groups live in sibling modules, one per tab or concern:
+Cross-cutting HTTP behavior — security headers, the session gate, request
+body limits, and gzip — lives in `middleware.py`. Route groups live in
+sibling modules, one per tab or concern:
 `chat_api.py`, `environments_api.py`, `workers_api.py`, `connect_api.py`,
 `knowledge_api.py`, `bench_api.py`, `browser_api.py`, `monitor_api.py`,
 `overview_api.py`, `schedules_api.py`, `secretary_api.py`, `settings_api.py`,
@@ -115,7 +117,7 @@ and makes no model calls.
 
 ### Gateway
 
-`poc/kaggle_worker/gateway.py` is the single OpenAI-compatible endpoint
+`src/kite/gateway.py` is the single OpenAI-compatible endpoint
 (default port 8787, `GatewayConfig.port` in `config.py`) through which all
 model traffic flows: `POST /v1/chat/completions` and `GET /v1/models` for
 clients, plus the worker-facing routes `POST /worker/heartbeat`,
@@ -136,13 +138,13 @@ uniform model API regardless of where the tokens are produced. See
 
 ### Temporal workflow worker
 
-Task execution is durable. `poc/kaggle_worker/temporal_workflow.py` defines
+Task execution is durable. `src/kite/temporal_workflow.py` defines
 `KiteCodingTaskWorkflow`: it waits for a worker (with backoff, continuing as
 new before Temporal's event limit), then drives the coding activity while
 listening for signals — `pause`, `resume_with_instruction`, `cancel`,
 `reject`, and `worker_available` — with `current_status` as a query.
-`poc/kaggle_worker/temporal_worker.py` runs the worker process, and
-`poc/kaggle_worker/temporal_activities.py` implements the activities:
+`kite workflow worker` (`src/kite/cli.py`) runs the worker process, and
+`src/kite/temporal_activities.py` implements the activities:
 `kite_validate_task`, `kite_prepare_workspace`, `kite_reserve_route`,
 `kite_prepare_opencode_session`, `kite_run_opencode`,
 `kite_checkpoint_and_stop`, `kite_interrupt_opencode`,
@@ -154,7 +156,7 @@ trace, and the handoff to the sandbox.
 
 ### Sandbox
 
-`poc/kaggle_worker/sandbox.py` is where model-written code is allowed to run.
+`src/kite/sandbox.py` is where model-written code is allowed to run.
 `prepare_clone` clones the environment's repo with `git clone --no-hardlinks`
 into the task's own workspace, checks out the task's pinned commit, removes
 the `origin` remote, and sanitizes `.git` (hooks, fsmonitor, and other
@@ -182,7 +184,7 @@ fast-path localization.
 
 The lead agent is an OpenCode session (`opencode.py` is Kite's client for
 the OpenCode HTTP API). It does not touch repositories directly; it acts
-through the MCP server in `poc/kaggle_worker/mcp_server.py`, whose
+through the MCP server in `src/kite/mcp_server.py`, whose
 `build_server` registers **34 tools** (counted from the `@server.tool`
 registrations in that function). Grouped by purpose:
 
@@ -206,7 +208,7 @@ them from model output.
 
 ### Integrated browser
 
-`poc/kaggle_worker/browser.py` implements `KiteBrowser`, a Chromium instance
+`src/kite/browser.py` implements `KiteBrowser`, a Chromium instance
 (driven through Playwright) that the owner uses inside Kite, principally to
 sign in to Kaggle and press Save Version on worker notebooks — a step Kite
 deliberately leaves to the owner. The gateway mounts its routes
@@ -225,7 +227,7 @@ permitted hosts.
 ### Muse sidecar
 
 Muse models are reached through a CLIProxyAPI sidecar managed by
-`poc/kaggle_worker/web/muse_sidecar.py`. Kite manages the binary's lifecycle
+`src/kite/web/muse_sidecar.py`. Kite manages the binary's lifecycle
 — download of the pinned upstream release (`router-for-me/CLIProxyAPI`),
 SHA-256 verification, start/stop, health checks — but never its code. The
 sidecar listens on `127.0.0.1:8317` and exposes an OpenAI-compatible base URL

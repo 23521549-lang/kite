@@ -7,12 +7,12 @@
 > worker readiness is derived, and what the connection test proves.
 >
 > **Sources.** Every number, URL, price, and command in this document was read from the code in
-> this repository: `poc/kaggle_worker/web/presets.py` (catalog), `poc/kaggle_worker/web/workers.py`
-> and `poc/kaggle_worker/web/workers_api.py` (web writes and probes), `poc/kaggle_worker/web/app.py`
-> (routes), `poc/kaggle_worker/cli.py` (`kite worker …`), `poc/kaggle_worker/gateway.py`,
-> `poc/kaggle_worker/relay.py`, `poc/kaggle_worker/spend_ledger.py`, `poc/kaggle_worker/launcher.py`,
-> `poc/kaggle_worker/pods.py`, `poc/kaggle_worker/web/muse_sidecar.py`, and
-> `poc/kaggle_worker/kaggle_model_worker.ipynb`. Where this document and the code disagree, the
+> this repository: `src/kite/web/presets.py` (catalog), `src/kite/web/workers.py`
+> and `src/kite/web/workers_api.py` (web writes and probes), `src/kite/web/app.py`
+> (routes), `src/kite/cli.py` (`kite worker …`), `src/kite/gateway.py`,
+> `src/kite/relay.py`, `src/kite/spend_ledger.py`, `src/kite/launcher.py`,
+> `src/kite/pods.py`, `src/kite/web/muse_sidecar.py`, and
+> `src/kite/kaggle_model_worker.ipynb`. Where this document and the code disagree, the
 > code wins and the disagreement is a defect to report to the **lead agent**.
 >
 > Related documents: [Architecture](architecture.md) · [Deployment](deployment.md) ·
@@ -29,7 +29,7 @@ sandbox bound to an **environment** (a repository the owner registered) and belo
 tree. When a task finishes, its patch comes back as a review bundle. No worker ever pushes or
 merges: applying or committing a patch is an **approval gate** action that requires a one-time
 **confirmation code** bound to (action, task, patch SHA-256), valid for 15 minutes and consumed on
-first use (`poc/kaggle_worker/confirm.py`). Owner corrections become **lessons**, and approved
+first use (`src/kite/confirm.py`). Owner corrections become **lessons**, and approved
 **knowledge** documents are distilled from them; lessons and knowledge are context for future
 tasks, not worker configuration, and are covered in [Architecture](architecture.md).
 
@@ -62,7 +62,7 @@ not be confused:
 
 ## 2. Provider catalog
 
-The web form's brand grid is driven by `PROVIDER_PRESETS` in `poc/kaggle_worker/web/presets.py`,
+The web form's brand grid is driven by `PROVIDER_PRESETS` in `src/kite/web/presets.py`,
 served at `GET /api/workers/presets` (alias of `GET /api/provider-presets`). Picking a brand
 prefills the base URL, a few well-known models, and reference prices so the owner does not type an
 OpenAI-compatible address from memory. The catalog is static data: **Kite never fetches prices or
@@ -306,7 +306,7 @@ The restart is gated on running work:
 
 ## 4. Kaggle workers
 
-A Kaggle worker is a pull worker: the notebook `poc/kaggle_worker/kaggle_model_worker.ipynb` runs
+A Kaggle worker is a pull worker: the notebook `src/kite/kaggle_model_worker.ipynb` runs
 `llama-server` (llama.cpp, GGUF models) on Kaggle's GPU and a pull-worker loop beside it. The
 worker heartbeats the gateway every 20 seconds by default, long-polls `GET /worker/jobs`, loads
 the requested model if needed, serves the request against the loopback server, and posts the
@@ -316,7 +316,9 @@ the gateway's public `/worker/*` address.
 ### 4.1 The notebook and the model roster
 
 The notebook has **22 cells (11 Markdown, 11 code)**, organized as: GPU/disk check; build
-`llama-server` (CUDA `sm_75` for T4, pinned llama.cpp ref `9048bad`, prebuilt binary preferred);
+`llama-server` (CUDA `sm_75` for T4, pinned llama.cpp ref `9048bad`; a prebuilt binary from the
+`kite-llama-bin` dataset is preferred — found at any depth in the dataset and trusted by its
+pinned SHA-256 — with a from-source build of the pinned ref as fallback);
 roster and task definition; model selection from attached datasets; `llama-server` startup on
 `127.0.0.1:8080` only; an optional context-measurement cell (off by default); task execution;
 result export for manual runs; worker mode (the pull-worker loop plus the Kaggle Secrets read);
@@ -742,23 +744,23 @@ any text reaches the form, the journal, or an audit record.
 
 | Concern | File |
 |---|---|
-| Brand catalog, reference prices | `poc/kaggle_worker/web/presets.py` |
-| Worker reads/writes, restart-pending state, connection tests | `poc/kaggle_worker/web/workers.py` |
-| Muse sidecar routes, Kaggle token route, presets alias | `poc/kaggle_worker/web/workers_api.py` |
-| HTTP routes (workers, restart, spend) | `poc/kaggle_worker/web/app.py` |
+| Brand catalog, reference prices | `src/kite/web/presets.py` |
+| Worker reads/writes, restart-pending state, connection tests | `src/kite/web/workers.py` |
+| Muse sidecar routes, Kaggle token route, presets alias | `src/kite/web/workers_api.py` |
+| HTTP routes (workers, restart, spend) | `src/kite/web/app.py` |
 | Form modal, verdict presentation | `web/src/pages/WorkerForm.tsx`, `web/src/pages/testResultLogic.ts` |
-| CLI (`kite worker …`) | `poc/kaggle_worker/cli.py` |
-| Gateway queue, heartbeat readiness, free-first | `poc/kaggle_worker/gateway.py` |
-| Relay calls, reserve/settle, cap enforcement | `poc/kaggle_worker/relay.py` |
-| Durable spend store, pod billing cursors | `poc/kaggle_worker/spend_ledger.py` |
-| Kaggle autostart, per-launch tokens, failure breaker | `poc/kaggle_worker/launcher.py` |
-| Kaggle notebook, model roster | `poc/kaggle_worker/kaggle_model_worker.ipynb` |
-| Pull-worker loop | `poc/kaggle_worker/pull_worker.py` |
-| RunPod client and pod controller | `poc/kaggle_worker/pods.py` |
-| CLIProxyAPI sidecar lifecycle and login | `poc/kaggle_worker/web/muse_sidecar.py` |
-| Scheduler routing and eligibility | `poc/kaggle_worker/routing.py` |
-| Config schema and validation | `poc/kaggle_worker/config.py` |
-| Confirmation codes (approval gate) | `poc/kaggle_worker/confirm.py` |
+| CLI (`kite worker …`) | `src/kite/cli.py` |
+| Gateway queue, heartbeat readiness, free-first | `src/kite/gateway.py` |
+| Relay calls, reserve/settle, cap enforcement | `src/kite/relay.py` |
+| Durable spend store, pod billing cursors | `src/kite/spend_ledger.py` |
+| Kaggle autostart, per-launch tokens, failure breaker | `src/kite/launcher.py` |
+| Kaggle notebook, model roster | `src/kite/kaggle_model_worker.ipynb` |
+| Pull-worker loop | `src/kite/pull_worker.py` |
+| RunPod client and pod controller | `src/kite/pods.py` |
+| CLIProxyAPI sidecar lifecycle and login | `src/kite/web/muse_sidecar.py` |
+| Scheduler routing and eligibility | `src/kite/routing.py` |
+| Config schema and validation | `src/kite/config.py` |
+| Confirmation codes (approval gate) | `src/kite/confirm.py` |
 
 Quality of a worker's models is measured, not asserted: see [Bench standard v2](bench-standard-v2.md)
 for how bench results become routing scores, and [Development](development.md) for running the

@@ -491,11 +491,11 @@ short version (the full guide, including tests and the web build, is
 ```sh
 git clone https://github.com/23521549-lang/kite.git
 cd kite
-bash poc/kaggle_worker/bootstrap.sh   # Ubuntu 22.04/24.04: Docker, uv + Python 3.12, .venv, services
+bash src/kite/bootstrap.sh   # Ubuntu 22.04/24.04: Docker, uv + Python 3.12, .venv, services
 # (equivalently `make bootstrap` when make is installed)
 ```
 
-The bootstrap script (`poc/kaggle_worker/bootstrap.sh`) requires
+The bootstrap script (`src/kite/bootstrap.sh`) requires
 `KITE_DATA_DIR` (default `/var/lib/kite`) to be a mounted, writable,
 persistent directory with at least 20 GiB free, installs Docker and a pinned
 uv with Python 3.12, and creates the `.venv` with the project's libraries at

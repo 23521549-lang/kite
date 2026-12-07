@@ -343,11 +343,11 @@ kite memory approve <id>      # approve one: it becomes effective for future tas
 
 | Path | What lives there |
 |---|---|
-| `poc/kaggle_worker/` | The Kite control plane in Python: CLI (`cli.py`), Temporal workflows, model gateway, API relays and spend ledger, Kaggle pull-workers and autostart, RunPod pods, the per-task Docker sandbox, the MCP server for the lead agent, bench, journal, memory and knowledge stores, and the web back end (`web/`) |
+| `src/kite/` | The Kite control plane in Python: CLI (`cli.py`), Temporal workflows, model gateway, API relays and spend ledger, Kaggle pull-workers and autostart, RunPod pods, the per-task Docker sandbox, the MCP server for the lead agent, bench, journal, memory and knowledge stores, and the web back end (`web/`) |
 | `web/` | The web front end: React + Vite + Mantine (`src/`), pages for chat, tasks, workers, environments, knowledge, bench, monitoring, and settings; node tests in `web/tests/`; built output in `web/dist/` |
 | `deploy/` | Deployment: the Docker Compose stack and `kite-stack` installer/updater (`deploy/stack/`), the sandbox image (`deploy/sandbox/`), systemd units and the Caddy front for the development-machine layout |
 | `docs/` | Design documents, feasibility studies, the bench standards (`bench-standard-v1.md`, `bench-standard-v2.md`), benchmark task sets, and reviews |
-| `tests/` | The pytest suite (`tests/poc/kaggle_worker/`): unit, contract, API, security, bench, and end-to-end tests, including a real-browser pass over every web tab |
+| `tests/` | The pytest suite (`tests/kite/`): unit, contract, API, security, bench, and end-to-end tests, including a real-browser pass over every web tab |
 | `infra/` | AWS infrastructure as code (Terraform): machine, data disk, address, and first-boot install |
 | `pyproject.toml` | Package definition (`kite-coding-agent`), extras (`test`, `web`, `ui`, `browser`, `kaggle`, `codemap`, `docling`), the `kite` entry point, and ruff configuration |
 
@@ -364,7 +364,7 @@ Then:
 
 ```sh
 # Python test suite
-.venv/bin/python -m pytest tests/poc/kaggle_worker -q -p no:cacheprovider
+.venv/bin/python -m pytest tests/kite -q -p no:cacheprovider
 
 # Lint: unused/undefined names and syntax errors (ruff, pyflakes + E9)
 .venv/bin/ruff check .
