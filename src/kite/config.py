@@ -273,8 +273,9 @@ class LaunchConfig:
     # (stub.py), so a run never has old code; "full" is this repository's whole notebook.
     notebook: str = "stub"
     # SHA-256 of the prebuilt llama-server binary in the owner's kite-llama-bin dataset. The notebook
-    # only runs the prebuilt when the file it finds hashes to this; unset or mismatched means it
-    # builds from source (pinned commit) instead of executing an unverified binary.
+    # only runs the prebuilt when the file it finds hashes to this; mismatched means it builds from
+    # source (pinned commit) instead of executing an unverified binary. Unset: the notebook's own
+    # LLAMA_BIN_SHA256 (the public hhuynhthi/kite-llama-bin build) applies.
     llama_server_sha256: str | None = None
     warm: WarmWindow | None = None      # off unless the owner sets a window (kite worker warm)
 

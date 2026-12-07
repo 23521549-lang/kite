@@ -29,7 +29,7 @@ from typing import Any, Callable
 # as ``WORKER_VERSION = ""``). The worker reports it in its heartbeat, so EC2 can tell when a notebook
 # started by hand runs older code than the repository (``kite doctor``, ``kite worker status``).
 # tests/kite/test_launcher.py checks it and prints the right value when a cell changes.
-WORKER_VERSION = "5d039dd354fa"
+WORKER_VERSION = "c11d840df389"
 
 
 class PullWorker:

@@ -161,6 +161,20 @@ def test_the_prebuilt_llama_server_is_found_in_a_subfolder_of_its_dataset_only(t
     assert found == ["datasets/han/kite-llama-bin/llama-bin/llama-server", "kite-llama-bin/llama-server"]
 
 
+def test_the_notebook_trusts_the_public_llama_bin_hash_when_nothing_is_declared():
+    import re
+
+    build = next(s for s in notebook_cells() if "LLAMA_CPP_REF" in s)
+    pinned = re.search(r'^LLAMA_BIN_SHA256 = "([0-9a-f]{64})"$', build, flags=re.M)
+    assert pinned is not None
+    part = build[build.index("LLAMA_SERVER_SHA256 = "):build.index("def _sha256_of")]
+    for declared, expected in (({}, pinned.group(1)), ({"KITE_LLAMA_SERVER_SHA256": "cd" * 32}, "cd" * 32),
+                               ({"KITE_LAUNCH": {"llama_server_sha256": "ef" * 32}}, "ef" * 32)):
+        namespace = {"LLAMA_BIN_SHA256": pinned.group(1), **declared}
+        exec(part, namespace)
+        assert namespace["LLAMA_SERVER_SHA256"] == expected
+
+
 def test_the_bundle_is_the_notebook_code_and_its_version():
     bundle = worker_bundle(launch_for("kaggle-han", now=1000.0, model="qwen3.6", gateway_url=GATEWAY))
     nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
