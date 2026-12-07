@@ -132,6 +132,35 @@ def test_the_notebook_setup_cell_takes_the_stub_values_for_a_saved_run_only(monk
     assert 'globals().get("KITE_TOKEN")' in worker and 'globals().get("KITE_GATEWAY")' in worker
 
 
+def test_a_saved_run_keeps_the_owner_declared_llama_server_sha256(monkeypatch):
+    import os
+    import time
+
+    setup = next(s for s in notebook_cells() if "KITE_LAUNCH = {}" in s)
+    lines = setup.splitlines()
+    part = "\n".join(lines[next(i for i, line in enumerate(lines) if line.startswith("KITE_LAUNCH = {}")):
+                           next(i for i, line in enumerate(lines) if line.startswith("assert shutil"))])
+    monkeypatch.setenv("KAGGLE_KERNEL_RUN_TYPE", "Batch")
+    # A Kite-pushed notebook saved again by hand: the launch expired, the owner's hash stays.
+    namespace = {"os": os, "time": time, "KITE_STUB_LAUNCH": {"expires": time.time() - 1,
+                                                             "llama_server_sha256": "ab" * 32}}
+    exec(part, namespace)
+    assert namespace["KITE_LAUNCH"] == {} and namespace["KITE_LLAMA_SERVER_SHA256"] == "ab" * 32
+
+
+def test_the_prebuilt_llama_server_is_found_in_a_subfolder_of_its_dataset_only(tmp_path):
+    import re
+
+    build = next(s for s in notebook_cells() if "LLAMA_CPP_REF" in s)
+    pattern = re.search(r'glob\(f"([^"]+)"\)', build).group(1).replace("{LLAMA_BIN_DATASET}", "kite-llama-bin")
+    for path in ("datasets/han/kite-llama-bin/llama-bin/llama-server",   # 7 Dec: the owner's layout
+                 "kite-llama-bin/llama-server", "other/llama-server", "kite-llama-bin-x/llama-server"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("x")
+    found = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.glob(pattern))
+    assert found == ["datasets/han/kite-llama-bin/llama-bin/llama-server", "kite-llama-bin/llama-server"]
+
+
 def test_the_bundle_is_the_notebook_code_and_its_version():
     bundle = worker_bundle(launch_for("kaggle-han", now=1000.0, model="qwen3.6", gateway_url=GATEWAY))
     nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
