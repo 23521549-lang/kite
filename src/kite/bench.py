@@ -1246,6 +1246,8 @@ def run_polyglot(task: PolyglotTask, repo: Path, task_id: str,
     log(f"{task.id}: lần 1 trượt test của bài, chạy lần 2 kèm lỗi test")
     first = {k: result.get(k) for k in ("wall_seconds", "agent_status", "fast_path", "repro", "fast_attempts",
                                         "hidden_exit_code", "task_id")}
+    # The first try's test errors: why it failed (Kite's own repro test vs. the exercise's tests).
+    first["hidden_output_tail"] = (result.get("hidden_output_tail") or "")[-1500:] or None
     _, second = attempt(polyglot_retry_goal(task, result.get("hidden_output_tail") or "Tests timed out!"),
                         f"{task_id}-t2")
     second.update(tries=2, pass_1=False, first_try=first,

@@ -475,6 +475,7 @@ def test_polyglot_second_try_starts_from_the_first_and_sees_the_test_errors(tmp_
     assert result["tries"] == 2 and result["pass_1"] is False and result["wall_seconds"] == 30.0
     assert result["usd"] == 0.03 and result["gpu_seconds"] is None        # both tries cost; none ran on Kaggle
     assert result["first_try"]["hidden_exit_code"] == 1 and bench.score_code(task, result)["passed"]
+    assert result["first_try"]["hidden_output_tail"] == "E   assert 1 == 'One for you, one for me.'"
 
     calls.clear()
     once = bench.run_polyglot(task, bench.make_polyglot_fixture(task, tmp_path / "out2"), "t",
