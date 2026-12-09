@@ -188,6 +188,29 @@ def test_llama_server_defaults_to_each_model_s_recommended_sampling():
     assert re.search(r'"--jinja", "--no-webui", \*sampling_args\(spec\)', cell)
 
 
+def test_a_hand_run_notebook_takes_the_gateway_from_the_kaggle_secret():
+    cell = next(s for s in notebook_cells() if "GATEWAY_URL = (" in s)
+    part = cell[cell.index("def _secret("):cell.index("SESSION_HOURS")]
+
+    class Secrets:
+        def __init__(self, values): self.values = values
+        def get_secret(self, name):
+            if name not in self.values:
+                raise KeyError(name)       # Kaggle raises when the secret is missing or not attached
+            return self.values[name]
+
+    def run(launch, secrets, **cell_vars):
+        namespace = {"KITE_LAUNCH": launch, "UserSecretsClient": lambda: Secrets(secrets), **cell_vars}
+        exec(part, namespace)
+        return namespace["GATEWAY_URL"]
+
+    assert run({}, {"KITE_GATEWAY": " https://gw.example:8443/ "}) == "https://gw.example:8443"
+    assert run({}, {"KITE_GATEWAY": "https://secret"}, KITE_GATEWAY="https://cell") == "https://cell"
+    assert run({"gateway_url": "https://launch"}, {"KITE_GATEWAY": "https://secret"}) == "https://launch"
+    with pytest.raises(RuntimeError, match="Secret KITE_GATEWAY"):
+        run({}, {})
+
+
 def test_the_bundle_is_the_notebook_code_and_its_version():
     bundle = worker_bundle(launch_for("kaggle-han", now=1000.0, model="qwen3.6", gateway_url=GATEWAY))
     nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
