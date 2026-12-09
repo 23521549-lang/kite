@@ -175,6 +175,19 @@ def test_the_notebook_trusts_the_public_llama_bin_hash_when_nothing_is_declared(
         assert namespace["LLAMA_SERVER_SHA256"] == expected
 
 
+def test_llama_server_defaults_to_each_model_s_recommended_sampling():
+    import re
+
+    cell = next(s for s in notebook_cells() if "def sampling_args" in s)
+    part = cell[cell.index("SAMPLING_FLAGS = "):cell.index("def launch(")]
+    namespace = {}
+    exec(part, namespace)
+    args = namespace["sampling_args"]({"sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 1}})
+    assert args == ["--temp", "0.6", "--top-p", "0.95", "--top-k", "20"]     # unknown keys are not flags
+    assert namespace["sampling_args"]({}) == []
+    assert re.search(r'"--jinja", "--no-webui", \*sampling_args\(spec\)', cell)
+
+
 def test_the_bundle_is_the_notebook_code_and_its_version():
     bundle = worker_bundle(launch_for("kaggle-han", now=1000.0, model="qwen3.6", gateway_url=GATEWAY))
     nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))

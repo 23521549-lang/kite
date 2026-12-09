@@ -930,9 +930,9 @@ def test_agent_config_carries_the_sandbox_token_when_the_token_file_exists(tmp_p
     assert "X-Kite-Task-Token" not in config["provider"]["kite"]["options"]["headers"]
     # Nothing configured at all: no header either.
     config = sbx.agent_config(sbx.SandboxSettings(), model="m", models=["m"], task_tag="sbx-1")
-    assert "agent" not in config
-    assert sbx.agent_config(sbx.SandboxSettings(temperature=0.0), model="m", models=["m"])["agent"] == {
-        "build": {"temperature": 0.0}}
+    assert "options" not in config["provider"]["kite"]["models"]["m"]
+    set_ = sbx.agent_config(sbx.SandboxSettings(temperature=0.0), model="m", models=["m", "n"])
+    assert [e["options"] for e in set_["provider"]["kite"]["models"].values()] == [{"temperature": 0.0}] * 2
     assert "X-Kite-Task-Token" not in config["provider"]["kite"]["options"]["headers"]
 
 

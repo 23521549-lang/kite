@@ -168,8 +168,8 @@ class SandboxSettings:
     # With another worker idle on the same model, ask it for a second candidate at the same time.
     fast_parallel: bool = True
     # Sampling temperature sent with every model call of a task (fast path, review, OpenCode agent).
-    # None = send none: llama-server then uses its own default (0.8), a different setting from Aider's
-    # benchmark, which sends 0 (bench run --temperature).
+    # None = send none: the worker's llama-server default, i.e. the model's recommended sampling (notebook
+    # ROSTER "sampling"). Aider's benchmark sends 0; bench run --temperature 0 matches it.
     temperature: float | None = None
     # Context window per served model (aliases included), told to OpenCode; missing models: 32768.
     model_context: dict[str, int] = field(default_factory=dict)
@@ -498,8 +498,11 @@ def agent_config(settings: SandboxSettings, *, model: str, models, small_model: 
     # The container is the safety boundary: inside it the agent may edit and run commands without
     # asking. An unanswered permission prompt used to hang the whole task (defect E1).
     config["permission"] = {"edit": "allow", "bash": "allow", "webfetch": "deny"}
-    if settings.temperature is not None:   # `opencode run` uses the build agent
-        config["agent"] = {"build": {"temperature": settings.temperature}}
+    if settings.temperature is not None:
+        # OpenCode 2.x sends an openai-compatible model's unknown `options` verbatim in the request body
+        # (core/src/v1/config/provider-options.ts); an agent's `temperature` is not sent at all.
+        for entry in config["provider"]["kite"]["models"].values():
+            entry["options"] = {"temperature": settings.temperature}
     return config
 
 
