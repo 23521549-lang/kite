@@ -1209,6 +1209,7 @@ def make_polyglot_fixture(task: PolyglotTask, root: Path) -> Path:
 
 
 POLYGLOT_TEST_TIMEOUT = 180     # Aider: 3 minutes, then "Tests timed out!"
+POLYGLOT_RETRY_CHARS = 20000    # test output shown to the second try (Aider: all of it; this caps a runaway)
 
 
 def carry_solution(task: PolyglotTask, workspace: Path, repo: Path) -> bool:
@@ -1230,7 +1231,10 @@ def carry_solution(task: PolyglotTask, workspace: Path, repo: Path) -> bool:
 def polyglot_retry_goal(task: PolyglotTask, output: str) -> str:
     """Aider's second try: the test errors, then its test_failures text (the instructions stay)."""
     files = " ".join(Path(f).name for f in task.solution)
-    return f"{task.goal}\n{output.strip()[-4000:]}\n{POLYGLOT_TEST_FAILURES.format(file_list=files)}"
+    # Aider passes the whole pytest output; keep its head (the first failures, with their assertions)
+    # rather than its tail, where pytest's short summary cuts each message off.
+    return (f"{task.goal}\n{output.strip()[:POLYGLOT_RETRY_CHARS]}\n"
+            f"{POLYGLOT_TEST_FAILURES.format(file_list=files)}")
 
 
 def run_polyglot(task: PolyglotTask, repo: Path, task_id: str,
@@ -1248,7 +1252,8 @@ def run_polyglot(task: PolyglotTask, repo: Path, task_id: str,
                                         "hidden_exit_code", "task_id")}
     # The first try's test errors: why it failed (Kite's own repro test vs. the exercise's tests).
     first["hidden_output_tail"] = (result.get("hidden_output_tail") or "")[-1500:] or None
-    _, second = attempt(polyglot_retry_goal(task, result.get("hidden_output_tail") or "Tests timed out!"),
+    _, second = attempt(polyglot_retry_goal(task, result.get("hidden_output") or result.get("hidden_output_tail")
+                                            or "Tests timed out!"),
                         f"{task_id}-t2")
     second.update(tries=2, pass_1=False, first_try=first,
                   wall_seconds=round((first["wall_seconds"] or 0) + (second.get("wall_seconds") or 0), 1))

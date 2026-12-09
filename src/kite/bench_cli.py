@@ -739,6 +739,8 @@ def _bench_command(args: argparse.Namespace) -> int:
                                              deps=workspace.parent / "deps")
                     + ["sh", "-c", bench.hidden_command(task)])
                 result["hidden_output_tail"] = sbx._tail(output)
+                if polyglot_task:   # the second try sees the whole output, as Aider's does
+                    result["hidden_output"] = sbx.clean_output(output)[:bench.POLYGLOT_RETRY_CHARS]
             return run, result
 
         def run_code(task, model, out_dir):
