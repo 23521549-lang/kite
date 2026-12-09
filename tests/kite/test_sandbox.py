@@ -930,6 +930,9 @@ def test_agent_config_carries_the_sandbox_token_when_the_token_file_exists(tmp_p
     assert "X-Kite-Task-Token" not in config["provider"]["kite"]["options"]["headers"]
     # Nothing configured at all: no header either.
     config = sbx.agent_config(sbx.SandboxSettings(), model="m", models=["m"], task_tag="sbx-1")
+    assert "agent" not in config
+    assert sbx.agent_config(sbx.SandboxSettings(temperature=0.0), model="m", models=["m"])["agent"] == {
+        "build": {"temperature": 0.0}}
     assert "X-Kite-Task-Token" not in config["provider"]["kite"]["options"]["headers"]
 
 
@@ -1554,6 +1557,9 @@ def test_gateway_asker_sends_one_tagged_request(monkeypatch):
     assert ask("hi") == FIX and seen["url"] == "http://127.0.0.1:8787/v1/chat/completions"
     assert seen["headers"]["X-kite-task"] == "t-1" and seen["headers"]["X-kite-worker"] == "kaggle-han"
     assert seen["body"]["model"] == "qwen3.6" and seen["body"]["max_tokens"] == sbx.FAST_MAX_TOKENS == 16384
+    assert "temperature" not in seen["body"]          # unset: the worker's own default
+    real(replace(SETTINGS, host_gateway_url="http://127.0.0.1:8787/v1", temperature=0.0), "qwen3.6", tag="t")("hi")
+    assert seen["body"]["temperature"] == 0.0         # bench run --temperature 0, as Aider's benchmark
 
     # All the tokens went to thinking (bench v4: 3 of 17 requests): say so instead of an empty answer.
     def thought_only(request, timeout):

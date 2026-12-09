@@ -167,6 +167,10 @@ class SandboxSettings:
     fast_retries: int = 0
     # With another worker idle on the same model, ask it for a second candidate at the same time.
     fast_parallel: bool = True
+    # Sampling temperature sent with every model call of a task (fast path, review, OpenCode agent).
+    # None = send none: llama-server then uses its own default (0.8), a different setting from Aider's
+    # benchmark, which sends 0 (bench run --temperature).
+    temperature: float | None = None
     # Context window per served model (aliases included), told to OpenCode; missing models: 32768.
     model_context: dict[str, int] = field(default_factory=dict)
     # Longest answer per served model (config.model_outputs), told to OpenCode; missing models: 8192.
@@ -494,6 +498,8 @@ def agent_config(settings: SandboxSettings, *, model: str, models, small_model: 
     # The container is the safety boundary: inside it the agent may edit and run commands without
     # asking. An unanswered permission prompt used to hang the whole task (defect E1).
     config["permission"] = {"edit": "allow", "bash": "allow", "webfetch": "deny"}
+    if settings.temperature is not None:   # `opencode run` uses the build agent
+        config["agent"] = {"build": {"temperature": settings.temperature}}
     return config
 
 
@@ -945,6 +951,8 @@ def gateway_asker(settings: SandboxSettings, model: str, *, tag: str, pin: str |
 
     def ask(prompt: str) -> str:
         body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": FAST_MAX_TOKENS}
+        if settings.temperature is not None:
+            body["temperature"] = settings.temperature
         request = urllib.request.Request(url, json.dumps(body).encode(), headers)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:

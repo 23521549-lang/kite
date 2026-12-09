@@ -440,6 +440,9 @@ def _parser() -> argparse.ArgumentParser:
                            help="harness on, but without the graphify code map (to measure what it adds)")
     bench_run.add_argument("--no-fast-path", action="store_true",
                            help="harness on, but without the one-call fast path (to measure what it adds)")
+    bench_run.add_argument("--temperature", type=float, default=None,
+                           help="sampling temperature for every model call of the code tasks (Aider's "
+                                "benchmark sends 0; unset: the worker's default)")
     bench_run.add_argument("--worker", default="",
                            help="send every request to this worker (e.g. kaggle-han): comparable timings, and "
                                 "the other worker stays free for real tasks")
