@@ -43,7 +43,7 @@ Runner = Callable[..., subprocess.CompletedProcess]
 TASK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 JUNK_PATTERNS = ("__pycache__/", "*.pyc", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/",
-                 ".coverage", "node_modules/", ".venv/", ".opencode/", "*.egg-info/")
+                 ".coverage", "node_modules/", ".venv/", ".opencode/", "*.egg-info/", ".aider*")
 TAIL_CHARS = 4000
 # Shared by every step: pip installs into /deps (user site), caches stay out of the repository.
 DEPS_ENV = (
@@ -171,6 +171,10 @@ class SandboxSettings:
     # None = send none: the worker's llama-server default, i.e. the model's recommended sampling (notebook
     # ROSTER "sampling"). Aider's benchmark sends 0; bench run --temperature 0 matches it.
     temperature: float | None = None
+    # The coding agent in the container: "opencode", or "aider" (Aider's CLI, one message per step).
+    # Bench 2026-12-12, 8 polyglot exercises at temperature 0: stock Aider passed 6 on the first try,
+    # Kite's OpenCode agent 2 (1 with Kite's harness on top).
+    engine: str = "opencode"
     # Context window per served model (aliases included), told to OpenCode; missing models: 32768.
     model_context: dict[str, int] = field(default_factory=dict)
     # Longest answer per served model (config.model_outputs), told to OpenCode; missing models: 8192.
@@ -414,7 +418,7 @@ def proxy_env(proxy_url: str, gateway_url: str) -> list[tuple[str, str]]:
 
 def docker_run_args(settings: SandboxSettings, *, name: str, workspace: Path, network: str,
                     config_file: Path | None = None, deps: Path | None = None,
-                    extra_env=(), deps_readonly: bool = False) -> list[str]:
+                    extra_env=(), deps_readonly: bool = False, aider_file: Path | None = None) -> list[str]:
     """``docker run`` prefix for a hardened, throw-away sandbox container (image name last)."""
     args = [
         *settings.docker_command, "run", "--rm", "--name", name,
@@ -438,8 +442,42 @@ def docker_run_args(settings: SandboxSettings, *, name: str, workspace: Path, ne
         args += ["-e", f"{key}={value}"]
     if config_file is not None:
         args += ["-v", f"{Path(config_file).resolve()}:/home/kite/.config/opencode/opencode.json:ro"]
+    if aider_file is not None:
+        args += ["-v", f"{Path(aider_file).resolve()}:{AIDER_SETTINGS}:ro"]
     args.append(settings.image)
     return args
+
+
+AIDER_SETTINGS = "/home/kite/.config/aider/model-settings.yml"
+
+
+def aider_settings(settings: SandboxSettings, *, model: str, task_tag: str | None = None,
+                   worker_pin: str | None = None) -> str:
+    """Aider's --model-settings-file for one task: the same headers OpenCode sends (agent_config).
+
+    Aider sends temperature 0 unless told otherwise (aider/models.py), as in its benchmark.
+    """
+    headers = {k: v for k, v in (("X-Kite-Task", task_tag), ("X-Kite-Worker", worker_pin),
+                                 ("X-Kite-Task-Token", read_sandbox_token(settings))) if v}
+    # No edit_format: Aider picks its own for the model ("whole" for an unknown one), as its benchmark does.
+    entry = {"name": f"openai/{model}", "extra_params": {"extra_headers": headers}}
+    if settings.temperature is not None:
+        entry["use_temperature"] = settings.temperature
+    return json.dumps([entry], indent=2)       # JSON is YAML
+
+
+def agent_command(settings: SandboxSettings, model: str, prompt: str, files=()) -> list[str]:
+    """The coding agent's command in the container (after the image name)."""
+    if settings.engine == "aider":
+        base = settings.gateway_url.rstrip("/")
+        return ["env", f"OPENAI_API_BASE={base if base.endswith('/v1') else base + '/v1'}",
+                "OPENAI_API_KEY=kite", "LITELLM_LOCAL_MODEL_COST_MAP=True",
+                "aider", "--model", f"openai/{model}", "--model-settings-file", AIDER_SETTINGS,
+                "--yes-always", "--no-auto-commits", "--no-dirty-commits",
+                "--no-gitignore", "--no-check-update", "--no-analytics", "--no-show-model-warnings",
+                "--no-pretty", "--no-fancy-input", "--input-history-file", "/tmp/aider.input",
+                "--chat-history-file", "/tmp/aider.chat.md", "--message", prompt, *files]
+    return ["opencode", "run", "-m", f"kite/{model}", prompt]
 
 
 def sandbox_token_path(settings: SandboxSettings) -> Path | None:
@@ -754,6 +792,12 @@ def _span(lines: list[str], line: int, max_lines: int = 400) -> tuple[int, list[
     return start + 1, lines[start:end]
 
 
+def goal_files(workspace: Path, goal: str) -> list[str]:
+    """The repository files the goal names, by path or by file name."""
+    files = [f for f in _git(Path(workspace), "ls-files", check=False).splitlines() if f and not _is_noise(f)]
+    return [f for f in files if f in goal or re.search(rf"(?<![\w./-]){re.escape(Path(f).name)}(?![\w-])", goal)]
+
+
 def fast_context(workspace: Path, goal: str, graph: codemap.CodeGraph | None = None,
                  max_chars: int = FAST_CONTEXT_CHARS) -> str:
     """The code a one-shot fix needs, verbatim (no line numbers: SEARCH blocks copy it).
@@ -764,9 +808,7 @@ def fast_context(workspace: Path, goal: str, graph: codemap.CodeGraph | None = N
     merged. "" when nothing could be located: then the agent explores on its own.
     """
     workspace = Path(workspace)
-    files = [f for f in _git(workspace, "ls-files", check=False).splitlines() if f and not _is_noise(f)]
-    mentioned = [f for f in files if f in goal or re.search(
-        rf"(?<![\w./-]){re.escape(Path(f).name)}(?![\w-])", goal)]
+    mentioned = goal_files(workspace, goal)
     names = codemap.goal_names(goal)
     symbols: list = []
     if graph is not None:
@@ -2754,12 +2796,22 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
     config_file.write_text(json.dumps(agent_config(settings, model=model, models=models, small_model=small_model,
                                                    task_tag=task_id, worker_pin=worker_pin), indent=2),
                            encoding="utf-8")
+    aider_file = None
+    if settings.engine == "aider":
+        aider_file = root / "aider-settings.yml"
+        aider_file.write_text(aider_settings(settings, model=model, task_tag=task_id, worker_pin=worker_pin),
+                              encoding="utf-8")
+    # Aider edits the files it is given (like its benchmark: the goal's solution files), never the tests.
+    agent_files = [f for f in goal_files(workspace, goal) if not codemap.is_test_path(f)] \
+        if settings.engine == "aider" else []
     graph = code_graph(settings, workspace, root / "graph", lambda m: log(f"[{task_id}] {m}")) if with_context else None
     template = quick_template(settings, run.test_command)
     run.check_command = settings.check_command if run.test_command else ""
     prompt = agent_prompt(goal, run.test_command, task_type=task_type,
                           context=repo_context(workspace, goal, graph=graph) if with_context else "", quick=template,
                           check=run.check_command)
+    if settings.engine == "aider":
+        prompt = goal       # Aider wraps the goal in its own prompts and gets the files themselves
     agent_log, test_log = [], []
 
     def count_tools(output: str) -> None:
@@ -2875,8 +2927,9 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
         run.agent_exit_code, output = _run_step(
             settings, runner, name=name, timeout=settings.agent_timeout_seconds, watch=watch,
             args=docker_run_args(settings, name=name, workspace=workspace, network=settings.network,
-                                 config_file=config_file, deps=deps, extra_env=proxy_extra, deps_readonly=True)
-            + ["opencode", "run", "-m", f"kite/{model}", prompt])
+                                 config_file=config_file, deps=deps, extra_env=proxy_extra, deps_readonly=True,
+                                 aider_file=aider_file)
+            + agent_command(settings, model, prompt, agent_files))
         run.agent_status = AGENT_STATUS.get(run.agent_exit_code, "failed")
         if run.agent_status == "stuck":
             run.stuck_stops += 1
@@ -2947,12 +3000,14 @@ def run_task(settings: SandboxSettings, *, repo: Path, goal: str, model: str, mo
             review_code, output = _run_step(
                 settings, runner, name=name, timeout=settings.agent_timeout_seconds, watch=StuckWatch(),
                 args=docker_run_args(settings, name=name, workspace=workspace, network=settings.network,
-                                     config_file=config_file, deps=deps, extra_env=proxy_extra, deps_readonly=True)
-                + ["opencode", "run", "-m", f"kite/{model}",
-                   review_prompt(goal, run.test_command,
-                                 codemap.impact(graph, workspace, run.patch_base) if graph is not None else "",
-                                 quick=template, edited=edited_tests(workspace, run.patch_base),
-                                 check=run.check_command, scratch=scratch_files(workspace, run.patch_base))])
+                                     config_file=config_file, deps=deps, extra_env=proxy_extra, deps_readonly=True,
+                                     aider_file=aider_file)
+                + agent_command(settings, model,
+                                review_prompt(goal, run.test_command,
+                                              codemap.impact(graph, workspace, run.patch_base) if graph is not None
+                                              else "", quick=template, edited=edited_tests(workspace, run.patch_base),
+                                              check=run.check_command, scratch=scratch_files(workspace, run.patch_base)),
+                                agent_files))
         run.agent_seconds = round(run.agent_seconds + time.monotonic() - started, 1)
         agent_log.append(f"===== review ({run.review_mode}) exit={review_code} =====\n{output}")
         if run.review_mode == "agent":

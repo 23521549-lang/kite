@@ -678,6 +678,8 @@ def _bench_command(args: argparse.Namespace) -> int:
                 settings = dataclasses.replace(settings, fast_path=False)
         if args.temperature is not None:
             settings = dataclasses.replace(settings, temperature=args.temperature)
+        if args.engine:
+            settings = dataclasses.replace(settings, engine=args.engine)
 
         status_url = f"http://{config.gateway.host}:{config.gateway.port}/status"
         bench_journal = Journal(args.config.parent / "journal")
@@ -773,7 +775,8 @@ def _bench_command(args: argparse.Namespace) -> int:
         (f"bật ({harness_settings.fix_rounds} vòng sửa, rà soát {'bật' if harness_settings.self_review else 'tắt'}, "
          f"có ngữ cảnh repo, bản đồ code graphify {'bật' if map_on else 'tắt'}, đường nhanh "
          f"{'bật' if harness_settings.fast_path and not args.no_fast_path else 'tắt'}"
-         f"{'' if args.temperature is None else f', temperature {args.temperature}'})")
+         f"{'' if args.temperature is None else f', temperature {args.temperature}'}"
+         f"{f', engine {args.engine}' if args.engine else ''})")
     # Network approval for the direct path (same rule as bench_start): hosts only with
     # the owner's ack, and only hosts declared in task.yaml when a declaration exists.
     from .mcp_server import check_network_request, declared_network_hosts

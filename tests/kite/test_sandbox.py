@@ -157,6 +157,39 @@ def test_run_task_collects_patch_and_verifies_with_its_own_test_run(tmp_path):
     assert json.loads((tmp_path / "state" / "t1" / "result.json").read_text())["verified"] is True
 
 
+def test_the_aider_engine_edits_the_goal_files_with_the_kite_headers_and_leaves_no_trace(tmp_path):
+    from dataclasses import replace
+
+    class AiderDocker(FakeDocker):
+        def __call__(self, cmd, *, timeout=None):
+            result = super().__call__(cmd, timeout=timeout)
+            if list(cmd)[1:2] != ["network"] and self.kind(list(cmd)) == "agent":
+                workspace = Path(value_after(list(cmd), "-v").rsplit(":/work", 1)[0])
+                (workspace / ".aider.tags.cache.v4").mkdir()
+                (workspace / ".aider.tags.cache.v4" / "cache.db").write_bytes(b"x")
+            return result
+
+    fake = AiderDocker()
+    token = tmp_path / "token"
+    token.write_text("tok\n")
+    settings = replace(SETTINGS, engine="aider", temperature=0.0, sandbox_token_file=str(token))
+    run = sbx.run_task(settings, repo=make_repo(tmp_path), goal="Sửa average trong calc.py", model="qwen3.6",
+                       models=["qwen3.6"], state_dir=tmp_path / "state", task_id="ta", runner=fake,
+                       log=lambda _m: None)
+    agent = fake.call("agent")
+    assert value_after(agent, "--model") == "openai/qwen3.6" and "OPENAI_API_BASE=http://172.19.0.1:8787/v1" in agent
+    assert value_after(agent, "--message") == "Sửa average trong calc.py"      # the goal alone, as Aider's bench
+    assert agent[-1] == "calc.py" and "--no-auto-commits" in agent              # the goal's file, never a test
+    settings_file = tmp_path / "state" / "ta" / "aider-settings.yml"
+    assert f"{settings_file.resolve()}:{sbx.AIDER_SETTINGS}:ro" in agent
+    entry = json.loads(settings_file.read_text())[0]
+    assert entry["extra_params"]["extra_headers"] == {"X-Kite-Task": "ta", "X-Kite-Task-Token": "tok"}
+    assert entry["use_temperature"] == 0.0 and "edit_format" not in entry
+    assert run.changed_files == ["calc.py"]                                     # .aider* is not part of the patch
+    assert sbx.agent_command(SETTINGS, "m", "do it")[:4] == ["opencode", "run", "-m", "kite/m"]
+    assert "use_temperature" not in json.loads(sbx.aider_settings(SETTINGS, model="m"))[0]   # Aider's own 0
+
+
 def test_setup_runs_first_with_network_and_its_files_stay_out_of_the_patch(tmp_path):
     from dataclasses import replace
 
